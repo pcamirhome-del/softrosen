@@ -100,6 +100,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                 setData([]);
             }
         });
+        return () => unsub();
     }, [user, markets]);
 
     // الاستماع إلى مبيعات سجل المبيعات

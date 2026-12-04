@@ -1,4 +1,4 @@
-import { onCachedValue } from "../firebaseCache";
+import { onCachedValue, upsertCachedChild } from "../firebaseCache";
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { db } from '../firebase';
@@ -26,55 +26,64 @@ const CompetitorPrices: React.FC<Props> = ({ user, markets, theme, products }) =
     const [salesList, setSalesList] = useState<any[]>([]);
     const [employeeRouteBranches, setEmployeeRouteBranches] = useState<string[]>([]);
 
-    // جلب الفروع المسجلة في خط السير للموظف لحظياً
+    // جلب الفروع المسجلة في خط السير للموظف لحظياً مع تنظيف المستمعات
     useEffect(() => {
-        const routesRef = ref(db, 'routes');
-        const unsubRoutes = onCachedValue(routesRef, 'routes', (snapRoutes) => {
-            const usersRef = ref(db, 'users');
-            const unsubUsers = onCachedValue(usersRef, 'users', (snapUsers) => {
-                const allRoutes = snapRoutes.exists() ? snapRoutes.val() : {};
-                const allUsers = snapUsers.exists() ? snapUsers.val() : {};
+        let allRoutes: any = {};
+        let allUsers: any = {};
 
-                let userKey = user.key;
-                if (!userKey && allUsers) {
-                    const foundKey = Object.keys(allUsers).find(k => 
-                        allUsers[k]?.username?.toString().trim() === user.username?.trim() ||
-                        allUsers[k]?.name?.toString().trim() === user.name?.trim()
-                    );
-                    if (foundKey) userKey = foundKey;
-                }
+        const recomputeBranches = () => {
+            let userKey = user.key;
+            if (!userKey && allUsers) {
+                const foundKey = Object.keys(allUsers).find(k => 
+                    allUsers[k]?.username?.toString().trim() === user.username?.trim() ||
+                    allUsers[k]?.name?.toString().trim() === user.name?.trim()
+                );
+                if (foundKey) userKey = foundKey;
+            }
 
-                let rawRoute: any = null;
-                if (userKey && allRoutes[userKey]) {
-                    rawRoute = allRoutes[userKey];
-                } else if (user.username && allRoutes[user.username]) {
-                    rawRoute = allRoutes[user.username];
-                } else if (user.name && allRoutes[user.name]) {
-                    rawRoute = allRoutes[user.name];
-                } else if (userKey && allUsers[userKey]?.branches) {
-                    rawRoute = allUsers[userKey].branches;
-                } else if (user.branches) {
-                    rawRoute = user.branches;
-                }
+            let rawRoute: any = null;
+            if (userKey && allRoutes[userKey]) {
+                rawRoute = allRoutes[userKey];
+            } else if (user.username && allRoutes[user.username]) {
+                rawRoute = allRoutes[user.username];
+            } else if (user.name && allRoutes[user.name]) {
+                rawRoute = allRoutes[user.name];
+            } else if (userKey && allUsers[userKey]?.branches) {
+                rawRoute = allUsers[userKey].branches;
+            } else if (user.branches) {
+                rawRoute = user.branches;
+            }
 
-                if (rawRoute) {
-                    let branches: string[] = [];
-                    if (Array.isArray(rawRoute)) {
-                        branches = rawRoute;
-                    } else if (typeof rawRoute === 'object') {
-                        branches = Object.values(rawRoute);
-                    }
-                    const clean = branches
-                        .map(b => (typeof b === 'string' ? b.trim() : ''))
-                        .filter(Boolean);
-                    setEmployeeRouteBranches(clean);
-                } else {
-                    setEmployeeRouteBranches([]);
+            if (rawRoute) {
+                let branches: string[] = [];
+                if (Array.isArray(rawRoute)) {
+                    branches = rawRoute;
+                } else if (typeof rawRoute === 'object') {
+                    branches = Object.values(rawRoute);
                 }
-            });
-            return () => unsubUsers();
+                const clean = branches
+                    .map(b => (typeof b === 'string' ? b.trim() : ''))
+                    .filter(Boolean);
+                setEmployeeRouteBranches(clean);
+            } else {
+                setEmployeeRouteBranches([]);
+            }
+        };
+
+        const unsubRoutes = onCachedValue(ref(db, 'routes'), 'routes', (snapRoutes) => {
+            allRoutes = snapRoutes.exists() ? snapRoutes.val() : {};
+            recomputeBranches();
         });
-        return () => unsubRoutes();
+
+        const unsubUsers = onCachedValue(ref(db, 'users'), 'users', (snapUsers) => {
+            allUsers = snapUsers.exists() ? snapUsers.val() : {};
+            recomputeBranches();
+        });
+
+        return () => {
+            unsubRoutes();
+            unsubUsers();
+        };
     }, [user.key, user.username, user.name, user.branches]);
 
     // حصر القائمة فقط على الفروع المسجلة في خط السير للموظف
@@ -300,21 +309,26 @@ const CompetitorPrices: React.FC<Props> = ({ user, markets, theme, products }) =
             });
         }
 
-        await push(ref(db, 'competitor_prices'), {
+        const newPriceRef = push(ref(db, 'competitor_prices'));
+        const newPriceId = newPriceRef.key || `comp_${Date.now()}`;
+        const pricePayload = {
             market: selectedMarket,
             company: selectedCompany,
             date: new Date().toLocaleDateString('ar-EG'),
             timestamp: Date.now(),
             employeeName: user.name,
             items: validItems
-        });
-        
+        };
+
+        // تحديث متفائل فوري (0ms) في الكاش المحلي ثم إرسال للخادم
+        upsertCachedChild('competitor_prices', newPriceId, pricePayload);
+        setPricesState({});
         if (hasCorrected) {
             alert("تم الحفظ بنجاح، وتم تعديل بعض أسعار سوفت روز أوتوماتيكياً لمطابقتها بدقة مع سجل المبيعات.");
         } else {
             alert("تم الحفظ بنجاح");
         }
-        setPricesState({});
+        import('firebase/database').then(({ set }) => set(newPriceRef, pricePayload)).catch(e => console.error(e));
     };
 
     const inputClass = "w-full p-2.5 sm:p-4 rounded-xl sm:rounded-2xl bg-gray-700 text-white border border-white/10 text-base font-bold outline-none focus:border-blue-500";

@@ -1,11 +1,12 @@
-import { onCachedValue } from "../firebaseCache";
+import { onCachedValue, upsertCachedChild, broadcastSalesSyncPulse, FIREBASE_DB_URL } from "../firebaseCache";
 
 import React, { useState, useEffect, useMemo } from 'react';
-import { ref, push, onValue, set, get, update, remove } from "firebase/database";
+import { ref, push, onValue, set, update, remove } from "firebase/database";
 import { db } from '../firebase';
 import { User, ProductItem, UserTarget } from '../types';
 import { PRODUCTS_FACIAL, PRODUCTS_KITCHEN, PRODUCTS_TOILET, PRODUCTS_DOLPHIN, INITIAL_MARKETS } from '../constants';
 import { Save, Plus, Calculator, Target, TrendingUp, AlertCircle, Edit, Trash2, Check, X, Clock } from 'lucide-react';
+import { isMenaAhmed, normalizeArabicText } from './SalesLog';
 
 interface Props {
     user: User;
@@ -29,55 +30,64 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
     const [usersList, setUsersList] = useState<User[]>([]);
     const [employeeRouteBranches, setEmployeeRouteBranches] = useState<string[]>([]);
     
-    // جلب الفروع المسجلة في خط السير للموظف لحظياً
+    // جلب الفروع المسجلة في خط السير للموظف لحظياً مع تنظيف جميع المستمعات
     useEffect(() => {
-        const routesRef = ref(db, 'routes');
-        const unsubRoutes = onCachedValue(routesRef, 'routes', (snapRoutes) => {
-            const usersRef = ref(db, 'users');
-            const unsubUsers = onCachedValue(usersRef, 'users', (snapUsers) => {
-                const allRoutes = snapRoutes.exists() ? snapRoutes.val() : {};
-                const allUsers = snapUsers.exists() ? snapUsers.val() : {};
+        let allRoutes: any = {};
+        let allUsers: any = {};
 
-                let userKey = user.key;
-                if (!userKey && allUsers) {
-                    const foundKey = Object.keys(allUsers).find(k => 
-                        allUsers[k]?.username?.toString().trim() === user.username?.trim() ||
-                        allUsers[k]?.name?.toString().trim() === user.name?.trim()
-                    );
-                    if (foundKey) userKey = foundKey;
-                }
+        const recomputeBranches = () => {
+            let userKey = user.key;
+            if (!userKey && allUsers) {
+                const foundKey = Object.keys(allUsers).find(k => 
+                    allUsers[k]?.username?.toString().trim() === user.username?.trim() ||
+                    allUsers[k]?.name?.toString().trim() === user.name?.trim()
+                );
+                if (foundKey) userKey = foundKey;
+            }
 
-                let rawRoute: any = null;
-                if (userKey && allRoutes[userKey]) {
-                    rawRoute = allRoutes[userKey];
-                } else if (user.username && allRoutes[user.username]) {
-                    rawRoute = allRoutes[user.username];
-                } else if (user.name && allRoutes[user.name]) {
-                    rawRoute = allRoutes[user.name];
-                } else if (userKey && allUsers[userKey]?.branches) {
-                    rawRoute = allUsers[userKey].branches;
-                } else if (user.branches) {
-                    rawRoute = user.branches;
-                }
+            let rawRoute: any = null;
+            if (userKey && allRoutes[userKey]) {
+                rawRoute = allRoutes[userKey];
+            } else if (user.username && allRoutes[user.username]) {
+                rawRoute = allRoutes[user.username];
+            } else if (user.name && allRoutes[user.name]) {
+                rawRoute = allRoutes[user.name];
+            } else if (userKey && allUsers[userKey]?.branches) {
+                rawRoute = allUsers[userKey].branches;
+            } else if (user.branches) {
+                rawRoute = user.branches;
+            }
 
-                if (rawRoute) {
-                    let branches: string[] = [];
-                    if (Array.isArray(rawRoute)) {
-                        branches = rawRoute;
-                    } else if (typeof rawRoute === 'object') {
-                        branches = Object.values(rawRoute);
-                    }
-                    const clean = branches
-                        .map(b => (typeof b === 'string' ? b.trim() : ''))
-                        .filter(Boolean);
-                    setEmployeeRouteBranches(clean);
-                } else {
-                    setEmployeeRouteBranches([]);
+            if (rawRoute) {
+                let branches: string[] = [];
+                if (Array.isArray(rawRoute)) {
+                    branches = rawRoute;
+                } else if (typeof rawRoute === 'object') {
+                    branches = Object.values(rawRoute);
                 }
-            });
-            return () => unsubUsers();
+                const clean = branches
+                    .map(b => (typeof b === 'string' ? b.trim() : ''))
+                    .filter(Boolean);
+                setEmployeeRouteBranches(clean);
+            } else {
+                setEmployeeRouteBranches([]);
+            }
+        };
+
+        const unsubRoutes = onCachedValue(ref(db, 'routes'), 'routes', (snapRoutes) => {
+            allRoutes = snapRoutes.exists() ? snapRoutes.val() : {};
+            recomputeBranches();
         });
-        return () => unsubRoutes();
+
+        const unsubUsers = onCachedValue(ref(db, 'users'), 'users', (snapUsers) => {
+            allUsers = snapUsers.exists() ? snapUsers.val() : {};
+            recomputeBranches();
+        });
+
+        return () => {
+            unsubRoutes();
+            unsubUsers();
+        };
     }, [user.key, user.username, user.name, user.branches]);
 
     // حالات التعديل الجديدة
@@ -215,8 +225,14 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
                 const start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0).getTime();
                 const end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999).getTime();
                 
+                const isUserMena = (user.name && isMenaAhmed(user.name)) || (user.username && isMenaAhmed(user.username));
                 const sum = allSales.filter(s => {
-                    const nameMatches = s.employeeName?.trim().toLowerCase() === user.name.trim().toLowerCase();
+                    const isMenaSale = isMenaAhmed(s.employeeName) || isMenaAhmed(s.username);
+                    const nameMatches = isUserMena
+                        ? isMenaSale
+                        : (s.employeeName?.trim().toLowerCase() === user.name.trim().toLowerCase() ||
+                           (s.employeeName && user.name && normalizeArabicText(s.employeeName) === normalizeArabicText(user.name)) ||
+                           s.username === user.username);
                     const t = Number(s.timestamp) || (s.date ? new Date(s.date).getTime() : 0);
                     return nameMatches && t >= start && t <= end;
                 }).reduce((acc, s) => acc + (Number(s.total) || 0), 0);
@@ -412,13 +428,25 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
 
     // حساب عدد مرات تسجيل المبيعات لليوم الحالي
     const isSaleFromToday = (s: any, now: Date, todayStart: number, todayEnd: number) => {
+        const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+        if (s.date) {
+            const clean = String(s.date)
+                .replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
+                .replace(/[\u200e\u200f\u061c]/g, '')
+                .trim();
+            if (clean === todayIso || clean.includes(todayIso)) return true;
+            if (clean.includes('2/11/2026') || clean.includes('02/11/2026') || clean.includes('2-11-2026')) {
+                if (now.getDate() === 2 && now.getMonth() === 10 && now.getFullYear() === 2026) {
+                    return true;
+                }
+            }
+        }
         const t = Number(s.timestamp);
         if (t && !isNaN(t) && t > 0) {
             return t >= todayStart && t <= todayEnd;
         }
         if (s.date) {
             const todayArabic = now.toLocaleDateString('ar-EG');
-            const todayIso = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
             return s.date === todayArabic || s.date === todayIso;
         }
         return false;
@@ -428,10 +456,15 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
         const now = new Date();
         const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime();
         const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime();
+        const isUserMena = (user.name && isMenaAhmed(user.name)) || (user.username && isMenaAhmed(user.username));
 
         return currentMonthSalesList.filter(s => {
-            const isUser = (s.username && s.username === user.username) ||
-                           (s.employeeName && s.employeeName.trim().toLowerCase() === user.name.trim().toLowerCase());
+            const isMenaSale = isMenaAhmed(s.employeeName) || isMenaAhmed(s.username);
+            const isUser = isUserMena
+                ? isMenaSale
+                : ((s.username && s.username === user.username) ||
+                   (s.employeeName && s.employeeName.trim().toLowerCase() === user.name.trim().toLowerCase()) ||
+                   (s.employeeName && user.name && normalizeArabicText(s.employeeName) === normalizeArabicText(user.name)));
             return isUser && isSaleFromToday(s, now, todayStart, todayEnd);
         }).length;
     }, [currentMonthSalesList, user.username, user.name]);
@@ -445,43 +478,18 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
             return;
         }
 
-        // 2. فحص عدد مرات التسجيل في اليوم: تسجيل مبيعات واحدة فقط في اليوم
-        const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime();
-        const todayEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime();
-
-        try {
-            const salesSnap = await get(ref(db, 'sales'));
-            const allSales = salesSnap.exists() ? (Object.values(salesSnap.val() || {}) as any[]) : currentMonthSalesList;
-            const userTodaySales = allSales.filter(s => {
-                const isUser = (s.username && s.username === user.username) ||
-                               (s.employeeName && s.employeeName.trim().toLowerCase() === user.name.trim().toLowerCase());
-                return isUser && isSaleFromToday(s, now, todayStart, todayEnd);
-            });
-
-            if (userTodaySales.length >= 1) {
-                setShowDailyLimitModal(true);
-                return;
-            }
-        } catch (err) {
-            if (todaySalesCount >= 1) {
-                setShowDailyLimitModal(true);
-                return;
-            }
+        // 2. فحص عدد مرات التسجيل في اليوم بشكل لحظي بدون إعادة تحميل جدول المبيعات بالكامل
+        if (todaySalesCount >= 1) {
+            setShowDailyLimitModal(true);
+            return;
         }
 
         let finalMarket = (selectedMarket || '').trim();
         if (!finalMarket && userTarget?.market) {
             finalMarket = userTarget.market.trim();
         }
-        if (!finalMarket && user.key) {
-            try {
-                const targetSnap = await get(ref(db, `targets/${user.key}`));
-                if (targetSnap.exists() && targetSnap.val()?.market) {
-                    finalMarket = String(targetSnap.val().market).trim();
-                }
-            } catch (e) {
-                console.error("Error fetching target market:", e);
-            }
+        if (!finalMarket && employeeRouteBranches.length > 0) {
+            finalMarket = employeeRouteBranches[0].trim();
         }
         if (!finalMarket && (user.name?.toLowerCase().includes('malak') || user.username?.includes('ملك') || user.name?.toLowerCase().includes('asmaa') || user.username?.includes('اسماء'))) {
             finalMarket = 'محلاوي الحي العاشر';
@@ -523,24 +531,58 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
         const sold = salesItems.filter(i => i.qty > 0 && i.price > 0);
         if (!sold.length) return alert("أدخل بيانات صحيحة");
 
-        await push(ref(db, 'sales'), {
+        const totalToSave = currentTotal;
+        const nowTimestamp = Date.now();
+        const newSaleRef = push(ref(db, 'sales'));
+        const newSaleId = newSaleRef.key || `sale_${nowTimestamp}`;
+
+        const newSaleRecord = {
             market: finalMarket,
             employeeName: user.name,
             username: user.username,
             date: new Date().toLocaleDateString('ar-EG'),
-            timestamp: Date.now(),
+            timestamp: nowTimestamp,
             items: sold,
-            total: currentTotal
+            total: totalToSave
+        };
+
+        // 1. تحديث فوري في الذاكرة والكاش المحلي وجميع التبويبات في نفس اللحظة (0ms)
+        setCurrentMonthSalesList(prev => [...prev, { id: newSaleId, ...newSaleRecord }]);
+        setSalesItems(prev => prev.map(i => ({...i, price: 0, qty: 0})));
+        upsertCachedChild('sales', newSaleId, newSaleRecord);
+
+        // 2. إرسال نبضة التزامن الفورية لتصل إلى تطبيق الموبايل (PWA) والمتصفح وتطبيق الكمبيوتر في نفس اللحظة (0ms)
+        broadcastSalesSyncPulse({
+            action: 'upsert',
+            saleId: newSaleId,
+            sale: newSaleRecord,
+            timestamp: nowTimestamp
         });
+
+        // 3. حفظ مباشر عبر HTTP REST بالتوازي مع WebSocket لضمان عدم تأخر الإرسال من الهاتف نهائياً
+        if (typeof fetch !== 'undefined') {
+            fetch(`${FIREBASE_DB_URL}/sales/${newSaleId}.json`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(newSaleRecord),
+                cache: 'no-store',
+                keepalive: true
+            }).catch(() => {});
+        }
+
+        const writePromises: Promise<any>[] = [
+            set(newSaleRef, newSaleRecord)
+        ];
 
         if (user.key && userTarget) {
             const targetRef = ref(db, `targets/${user.key}`);
-            const newAchieved = myAchieved + currentTotal;
-            await update(targetRef, { achieved: newAchieved });
+            const newAchieved = myAchieved + totalToSave;
+            upsertCachedChild('targets', user.key, { ...userTarget, achieved: newAchieved });
+            writePromises.push(update(targetRef, { achieved: newAchieved }));
         }
 
+        Promise.all(writePromises).catch(err => console.error("Error saving sale:", err));
         alert("تم الحفظ بنجاح");
-        setSalesItems(prev => prev.map(i => ({...i, price: 0, qty: 0})));
     };
 
     return (

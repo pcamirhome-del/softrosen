@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { db } from '../firebase';
-import { ref as dbRef, push, onValue, set, remove, update } from 'firebase/database';
-import { getStorage, ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { ref as dbRef, push, set, remove, update } from 'firebase/database';
+import { onCachedValue, upsertCachedChild, removeCachedChild } from '../firebaseCache';
+import { compressImageToWebP } from '../utils';
 import { User } from '../types';
 import { 
     Plus, Search, List, Grid, Image as ImageIcon, Link as LinkIcon, 
@@ -47,11 +48,12 @@ const CachedImage: React.FC<{ src: string; alt: string; className?: string }> = 
 
     useEffect(() => {
         let isMounted = true;
+        let objectUrlToRevoke: string | null = null;
         if (!src) return;
 
         const fetchImage = async () => {
             try {
-                if (src.startsWith('blob:') || src.startsWith('data:')) {
+                if (src.startsWith('blob:') || src.startsWith('data:') || typeof caches === 'undefined') {
                     if (isMounted) setLoadedSrc(src);
                     return;
                 }
@@ -60,13 +62,26 @@ const CachedImage: React.FC<{ src: string; alt: string; className?: string }> = 
                 
                 if (cachedResponse) {
                     const blob = await cachedResponse.blob();
-                    if (isMounted) setLoadedSrc(URL.createObjectURL(blob));
+                    const objUrl = URL.createObjectURL(blob);
+                    if (isMounted) {
+                        objectUrlToRevoke = objUrl;
+                        setLoadedSrc(objUrl);
+                    } else {
+                        URL.revokeObjectURL(objUrl);
+                    }
                 } else {
                     const response = await fetch(src);
-                    if (response.ok) {
-                        cache.put(src, response.clone());
+                    if (response.ok && response.status === 200 && response.type !== 'opaque') {
+                        const cloned = response.clone();
                         const blob = await response.blob();
-                        if (isMounted) setLoadedSrc(URL.createObjectURL(blob));
+                        await cache.put(src, cloned).catch(() => {});
+                        const objUrl = URL.createObjectURL(blob);
+                        if (isMounted) {
+                            objectUrlToRevoke = objUrl;
+                            setLoadedSrc(objUrl);
+                        } else {
+                            URL.revokeObjectURL(objUrl);
+                        }
                     } else {
                         if (isMounted) setLoadedSrc(src);
                     }
@@ -77,10 +92,25 @@ const CachedImage: React.FC<{ src: string; alt: string; className?: string }> = 
         };
         
         fetchImage();
-        return () => { isMounted = false; };
+        return () => {
+            isMounted = false;
+            if (objectUrlToRevoke) {
+                URL.revokeObjectURL(objectUrlToRevoke);
+            }
+        };
     }, [src]);
 
-    return <img src={loadedSrc || src} alt={alt} className={className} loading="lazy" />;
+    return (
+        <img
+            key={src}
+            src={loadedSrc || src}
+            alt={alt}
+            className={className}
+            crossOrigin="anonymous"
+            loading="lazy"
+            decoding="async"
+        />
+    );
 };
 
 const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, products }) => {
@@ -119,13 +149,13 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
 
     useEffect(() => {
         const itemsRef = dbRef(db, 'products_registry');
-        const unsubscribe = onValue(itemsRef, (snapshot) => {
+        const unsubscribe = onCachedValue(itemsRef, 'products_registry', (snapshot) => {
             if (snapshot.exists()) {
                 const data = snapshot.val();
                 const loadedItems = Object.keys(data).map(key => ({
                     id: key,
                     ...data[key]
-                })).sort((a, b) => a.createdAt - b.createdAt);
+                })).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
                 setItems(loadedItems);
             } else {
                 setItems([]);
@@ -165,8 +195,9 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
                 if (entry.isExisting || (entry.url && !entry.file)) {
                     finalUrls.push(entry.url);
                 } else if (entry.file) {
+                    const compressedFile = await compressImageToWebP(entry.file, 100, 1280);
                     const formData = new FormData();
-                    formData.append('image', entry.file);
+                    formData.append('image', compressedFile);
                     const k = atob('ODUyYWQ4MWQ4NmMxNWU2Y2QxODI0NTAyMWZmOTQ0OTM=');
                     
                     try {
@@ -209,18 +240,32 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
             };
 
             if (editingItemId) {
-                await update(dbRef(db, `products_registry/${editingItemId}`), {
+                const existingItem = items.find(it => it.id === editingItemId);
+                const updatedPayload = {
+                    ...existingItem,
                     ...itemData,
                     updatedAt: Date.now()
-                });
+                };
+                // Optimistic UI & Cache Update (0ms)
+                upsertCachedChild('products_registry', editingItemId, updatedPayload);
+                setItems(prev => prev.map(it => it.id === editingItemId ? { ...it, ...updatedPayload } : it));
+                update(dbRef(db, `products_registry/${editingItemId}`), {
+                    ...itemData,
+                    updatedAt: Date.now()
+                }).catch(err => console.error("Error updating product:", err));
                 showToast("تم تعديل الصنف بنجاح");
             } else {
                 const itemsRef = dbRef(db, 'products_registry');
                 const newRef = push(itemsRef);
-                await set(newRef, {
+                const newId = newRef.key || `preg_${Date.now()}`;
+                const createdPayload = {
                     ...itemData,
                     createdAt: Date.now()
-                });
+                };
+                // Optimistic UI & Cache Update (0ms)
+                upsertCachedChild('products_registry', newId, createdPayload);
+                setItems(prev => [...prev, { id: newId, ...createdPayload }]);
+                set(newRef, createdPayload).catch(err => console.error("Error creating product:", err));
                 showToast("تمت إضافة الصنف بنجاح");
             }
 
@@ -242,7 +287,10 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
 
     const handleDelete = async (id: string) => {
         if (confirm("هل أنت متأكد من حذف هذا الصنف من السجل؟")) {
-            await remove(dbRef(db, `products_registry/${id}`));
+            // Optimistic UI & Cache Removal (0ms)
+            setItems(prev => prev.filter(it => it.id !== id));
+            removeCachedChild('products_registry', id);
+            remove(dbRef(db, `products_registry/${id}`)).catch(err => console.error("Error deleting product:", err));
             showToast("تم الحذف بنجاح");
         }
     };
@@ -579,7 +627,7 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
                                 }}
                             >
                                 {item.imageUrl ? (
-                                    <CachedImage src={item.imageUrl} alt={item.productName} className="w-full h-full object-cover group-hover:scale-105 transition duration-500" />
+                                    <CachedImage key={item.id || item.imageUrl} src={item.imageUrl} alt={item.productName} className="w-full h-full object-cover group-hover:scale-105 transition duration-500" />
                                 ) : (
                                     <ImageIcon size={32} className="text-white/20" />
                                 )}
@@ -690,6 +738,7 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
                     )}
 
                     <CachedImage 
+                        key={lightboxImages[lightboxIndex]}
                         src={lightboxImages[lightboxIndex]} 
                         alt="صورة مكبرة" 
                         className="max-w-full max-h-[80vh] object-contain rounded-lg shadow-2xl animate-in zoom-in-95 duration-300"
@@ -773,7 +822,7 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
                                     <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-4">
                                         {imageEntries.map(entry => (
                                             <div key={entry.id} className={`relative border-2 rounded-xl p-2 flex flex-col items-center justify-center ${primaryImageId === entry.id ? 'border-blue-500 bg-blue-500/10' : 'border-white/20 bg-black/20'}`}>
-                                                <CachedImage src={entry.preview} alt="preview" className="w-full h-20 object-cover rounded-lg mb-2" />
+                                                <CachedImage key={entry.url || entry.id} src={entry.preview} alt="preview" className="w-full h-20 object-cover rounded-lg mb-2" />
                                                 <div className="flex w-full justify-between items-center px-1">
                                                     <button 
                                                         type="button" 
@@ -853,13 +902,19 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
                                                     ref={fileInputRef} 
                                                     className="hidden" 
                                                     accept="image/*"
-                                                    onChange={(e) => {
+                                                    onChange={async (e) => {
                                                         if (e.target.files && e.target.files[0]) {
-                                                            const file = e.target.files[0];
+                                                            const rawFile = e.target.files[0];
+                                                            const compressedFile = await compressImageToWebP(rawFile, 100, 1280);
                                                             const newId = `img_${Date.now()}`;
-                                                            const newEntry: ImageEntry = { id: newId, isExisting: false, url: '', file, preview: URL.createObjectURL(file) };
-                                                            const newEntries = [...imageEntries, newEntry];
-                                                            setImageEntries(newEntries);
+                                                            const newEntry: ImageEntry = {
+                                                                id: newId,
+                                                                isExisting: false,
+                                                                url: '',
+                                                                file: compressedFile,
+                                                                preview: URL.createObjectURL(compressedFile)
+                                                            };
+                                                            setImageEntries(prev => [...prev, newEntry]);
                                                             if (!primaryImageId) setPrimaryImageId(newId);
                                                         }
                                                         // Reset file input so same file can be selected again

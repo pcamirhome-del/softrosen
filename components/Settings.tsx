@@ -2,7 +2,7 @@ import { onCachedValue } from "../firebaseCache";
 
 import React, { useState, useEffect } from 'react';
 import { db } from '../firebase';
-import { ref, set, push, onValue, remove, update, get } from "firebase/database";
+import { ref, set, push, onValue, remove, update } from "firebase/database";
 import { User, AppSettings, UserPermissions, AppNotification } from '../types';
 import { 
   Save, Trash2, UserPlus, Shield, Edit2, Plus, X, 
@@ -282,7 +282,9 @@ const Settings: React.FC<Props> = ({ user, settings, markets, theme, setTheme })
 
     const handleExportData = async () => {
         try {
-            const snapshot = await get(ref(db, '/'));
+            const snapshot = await new Promise<any>((resolve, reject) => {
+                onValue(ref(db, '/'), (snap) => resolve(snap), (err) => reject(err), { onlyOnce: true });
+            });
             if (snapshot.exists()) {
                 const data = snapshot.val();
                 const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });

@@ -1,6 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { db } from '../firebase';
-import { ref, get, child } from "firebase/database";
+import { ref } from "firebase/database";
+import { onCachedValue } from '../firebaseCache';
 import { User } from '../types';
 import { Lock, User as UserIcon, Loader2, ShieldCheck } from 'lucide-react';
 
@@ -15,6 +16,9 @@ const Login: React.FC<Props> = ({ onLogin, theme }) => {
     const [error, setError] = useState('');
     const [loading, setLoading] = useState(false);
     const [rememberMe, setRememberMe] = useState(false);
+    const [usersMap, setUsersMap] = useState<Record<string, any> | null>(null);
+    const usersMapRef = useRef<Record<string, any> | null>(null);
+    const [usersSynced, setUsersSynced] = useState(false);
 
     useEffect(() => {
         const savedUser = localStorage.getItem('soft_rose_user');
@@ -40,6 +44,18 @@ const Login: React.FC<Props> = ({ onLogin, theme }) => {
             }
         }
     }, [onLogin]);
+
+    // Real-time + IndexedDB cached users listener (Zero get() calls, works 100% offline/online)
+    useEffect(() => {
+        const usersRef = ref(db, 'users');
+        const unsub = onCachedValue(usersRef, 'users', (snapshot) => {
+            const val = snapshot.exists() ? snapshot.val() : {};
+            usersMapRef.current = val;
+            setUsersMap(val);
+            setUsersSynced(true);
+        });
+        return () => unsub();
+    }, []);
 
     const handleLogin = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -74,11 +90,22 @@ const Login: React.FC<Props> = ({ onLogin, theme }) => {
                 return;
             }
 
-            const dbRef = ref(db);
-            const snapshot = await get(child(dbRef, `users`));
-            
-            if (snapshot.exists()) {
-                const users = snapshot.val();
+            // Wait briefly if live/cached listener hasn't emitted its initial snapshot yet
+            let users = usersMapRef.current ?? usersMap;
+            if (!usersSynced && !users) {
+                await new Promise<void>((resolve) => {
+                    const startWait = Date.now();
+                    const timer = setInterval(() => {
+                        if (usersMapRef.current || Date.now() - startWait > 4000) {
+                            clearInterval(timer);
+                            resolve();
+                        }
+                    }, 50);
+                });
+                users = usersMapRef.current ?? usersMap;
+            }
+
+            if (users && Object.keys(users).length > 0) {
                 const userKey = Object.keys(users).find(key => 
                     users[key].username?.toString().trim() === cleanUsername && 
                     users[key].password?.toString().trim() === cleanPassword
@@ -97,7 +124,7 @@ const Login: React.FC<Props> = ({ onLogin, theme }) => {
                     setError('بيانات الدخول غير صحيحة');
                 }
             } else {
-                setError('لا يوجد مستخدمين مسجلين');
+                setError('لا يوجد مستخدمين مسجلين أو تعذر الاتصال بالخادم');
             }
         } catch (err) {
             setError('خطأ في الاتصال بالخادم');
@@ -108,12 +135,11 @@ const Login: React.FC<Props> = ({ onLogin, theme }) => {
 
     return (
         <div className="min-h-screen flex items-center justify-center p-4 relative overflow-hidden bg-[#00182b]">
-            {/* Background Image with Overlay */}
+            {/* Lightweight Zero-Bandwidth CSS Gradient Backdrop */}
             <div 
-                className="absolute inset-0 z-0 bg-cover bg-center bg-no-repeat scale-105"
+                className="absolute inset-0 z-0"
                 style={{ 
-                    backgroundImage: `url('https://images.unsplash.com/photo-1620641788421-7a1c342ea42e?q=80&w=2548&auto=format&fit=crop')`,
-                    filter: 'brightness(0.4) blur(3px)'
+                    background: 'radial-gradient(circle at 20% 20%, rgba(14, 165, 233, 0.25), transparent 45%), radial-gradient(circle at 80% 80%, rgba(37, 99, 235, 0.28), transparent 50%), linear-gradient(135deg, #060d1f 0%, #0c1e3e 55%, #07142b 100%)'
                 }}
             />
 

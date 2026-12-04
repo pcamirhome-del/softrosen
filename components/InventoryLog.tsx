@@ -1,8 +1,8 @@
-import { onCachedValue } from "../firebaseCache";
+import { onCachedValue, optimisticMergeChild, removeCachedChild } from "../firebaseCache";
 
 import React, { useState, useEffect } from 'react';
 import { db } from '../firebase';
-import { ref, onValue, remove, update } from "firebase/database";
+import { ref, remove, update } from "firebase/database";
 import { User, InventoryRecord } from '../types';
 import { exportToCSV } from '../utils';
 import { FileSpreadsheet, Trash2, Edit, Save, X, Calendar, User as UserIcon } from 'lucide-react';
@@ -37,14 +37,20 @@ const InventoryLog: React.FC<Props> = ({ user, markets, theme }) => {
 
     const handleDelete = async (id: string) => {
         if(confirm("هل أنت متأكد من حذف هذا السجل؟")) {
-            await remove(ref(db, `inventory/${id}`));
+            setLogs(prev => prev.filter(l => l.id !== id));
+            removeCachedChild('inventory', id);
+            remove(ref(db, `inventory/${id}`)).catch(e => console.error(e));
         }
     };
 
     const saveEdit = async () => {
         if(!editingLog || !editingLog.id) return;
-        await update(ref(db, `inventory/${editingLog.id}`), { items: editingLog.items });
+        const logId = editingLog.id;
+        const nextItems = editingLog.items;
+        setLogs(prev => prev.map(l => l.id === logId ? { ...l, items: nextItems } : l));
+        optimisticMergeChild('inventory', logId, { items: nextItems });
         setEditingLog(null);
+        update(ref(db, `inventory/${logId}`), { items: nextItems }).catch(e => console.error(e));
         alert("تم تحديث المخزون");
     };
 

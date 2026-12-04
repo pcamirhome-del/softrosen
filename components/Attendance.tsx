@@ -88,6 +88,14 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             return 0;
         }
     });
+    const [showRegistrationForAdmin, setShowRegistrationForAdmin] = useState<boolean>(() => {
+        try {
+            const local = localStorage.getItem('attendance_show_reg_admin');
+            return local ? JSON.parse(local) : false;
+        } catch {
+            return false;
+        }
+    });
 
     // Start Attendance System State (لا يتم تسجيل حضور وانصراف إلا عند بدء التسجيل من إعدادات إضافية)
     const [isAttendanceStarted, setIsAttendanceStarted] = useState<boolean>(false);
@@ -102,6 +110,8 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
 
     // Custom Employee Schedules (مواعيد الحضور والانصراف المعتمدة لكل موظف)
     const [employeeCustomSchedules, setEmployeeCustomSchedules] = useState<Record<string, { checkInTime: string; checkOutTime: string; approvedAt?: number }>>({});
+    const [hiddenScheduleEmployees, setHiddenScheduleEmployees] = useState<Record<string, boolean>>({});
+    const [isDeleteScheduleEmpMode, setIsDeleteScheduleEmpMode] = useState<boolean>(false);
     const [customScheduleEmpKey, setCustomScheduleEmpKey] = useState<string>('');
     const [customEmpCheckIn, setCustomEmpCheckIn] = useState<string>('10:00');
     const [customEmpCheckOut, setCustomEmpCheckOut] = useState<string>('18:00');
@@ -235,19 +245,23 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                 const susp = !!val.isSuspended;
                 const days = Number(val.suspensionDays) || 1;
                 const endTs = Number(val.targetEndTimestamp) || 0;
+                const showAdminReg = !!val.showRegistrationForAdmin;
                 setIsSuspended(susp);
                 setSuspensionDays(days);
                 setTargetEndTimestamp(endTs);
+                setShowRegistrationForAdmin(showAdminReg);
                 try {
                     localStorage.setItem('attendance_is_suspended', JSON.stringify(susp));
                     localStorage.setItem('attendance_suspension_days', String(days));
                     localStorage.setItem('attendance_target_end_timestamp', String(endTs));
+                    localStorage.setItem('attendance_show_reg_admin', JSON.stringify(showAdminReg));
                 } catch (e) {
                     console.error('LocalStorage write error:', e);
                 }
             } else {
                 setIsSuspended(false);
                 setTargetEndTimestamp(0);
+                setShowRegistrationForAdmin(false);
             }
         });
 
@@ -276,6 +290,15 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             }
         });
 
+        const hiddenSchedEmpRef = ref(db, 'attendance_settings/hidden_schedule_employees');
+        const unsubHiddenSchedEmp = onCachedValue(hiddenSchedEmpRef, 'attendance_hidden_schedule_employees', (snapshot) => {
+            if (snapshot.exists()) {
+                setHiddenScheduleEmployees(snapshot.val() || {});
+            } else {
+                setHiddenScheduleEmployees({});
+            }
+        });
+
         // Listen to Attendance System Started status (ابدأ تسجيل الحضور والانصراف)
         const startedRef = ref(db, 'attendance_settings/is_started');
         const unsubStarted = onCachedValue(startedRef, 'attendance_is_started', (snapshot) => {
@@ -299,6 +322,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
 
         return () => {
             unsubAttendance();
+            unsubAllAttendance();
             unsubUsers();
             unsubSchedules();
             unsubLocations();
@@ -306,6 +330,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             unsubSuspension();
             unsubNotice();
             unsubEmpSchedules();
+            unsubHiddenSchedEmp();
             unsubStarted();
         };
     }, [todayDate]);
@@ -375,6 +400,8 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
     const diffMs = targetEndTimestamp - nowTimestamp;
     const isSystemSuspended = isSuspended && (targetEndTimestamp > 0 ? diffMs > 0 : true);
     const isSuspensionExpired = isSuspended && targetEndTimestamp > 0 && diffMs <= 0;
+    // إذا تم تفعيل "إظهار التسجيل" لصلاحيات admin فقط، يظهر التسجيل للمدير فقط بينما يظل معلقاً لباقي الحسابات
+    const effectiveSystemSuspended = isSystemSuspended && !(user.role === 'admin' && showRegistrationForAdmin);
 
     const countdown = useMemo(() => {
         if (!isSystemSuspended || diffMs <= 0) {
@@ -871,23 +898,31 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
     };
 
     // Helper to save System Suspension Settings (تعليق النظام / وضع الصيانة)
-    const handleSaveSuspensionSettings = async (suspendedOverride?: boolean, daysOverride?: number) => {
+    const handleSaveSuspensionSettings = async (suspendedOverride?: boolean, daysOverride?: number, showAdminRegOverride?: boolean) => {
         setIsSavingSettings(true);
         setSettingsSaveMsg(null);
         try {
             const nextSuspended = suspendedOverride !== undefined ? suspendedOverride : isSuspended;
             const daysNum = Math.max(1, Number(daysOverride !== undefined ? daysOverride : suspensionDays) || 1);
+            const nextShowAdminReg = showAdminRegOverride !== undefined
+                ? showAdminRegOverride
+                : (nextSuspended ? showRegistrationForAdmin : false);
             let calculatedEnd = 0;
             if (nextSuspended) {
-                calculatedEnd = Date.now() + (daysNum * 24 * 60 * 60 * 1000);
+                calculatedEnd = targetEndTimestamp > Date.now() && daysOverride === undefined && suspendedOverride === undefined
+                    ? targetEndTimestamp
+                    : Date.now() + (daysNum * 24 * 60 * 60 * 1000);
                 setTargetEndTimestamp(calculatedEnd);
             } else {
                 setTargetEndTimestamp(0);
             }
+            setIsSuspended(nextSuspended);
+            setShowRegistrationForAdmin(nextShowAdminReg);
             const payload = {
                 isSuspended: nextSuspended,
                 suspensionDays: daysNum,
                 targetEndTimestamp: nextSuspended ? calculatedEnd : 0,
+                showRegistrationForAdmin: nextShowAdminReg,
                 updatedAt: Date.now(),
                 updatedBy: user.name || user.username || 'Admin'
             };
@@ -896,10 +931,17 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                 localStorage.setItem('attendance_is_suspended', JSON.stringify(nextSuspended));
                 localStorage.setItem('attendance_suspension_days', String(daysNum));
                 localStorage.setItem('attendance_target_end_timestamp', String(payload.targetEndTimestamp));
+                localStorage.setItem('attendance_show_reg_admin', JSON.stringify(nextShowAdminReg));
             } catch (e) {
                 console.error('LocalStorage write error:', e);
             }
-            setSettingsSaveMsg(nextSuspended ? "تم تعليق التسجيل وحساب العداد التنازلي بنجاح!" : "تم فتح تسجيل الحضور والانصراف بنجاح!");
+            setSettingsSaveMsg(
+                !nextSuspended
+                    ? "تم فتح تسجيل الحضور والانصراف لجميع الحسابات لحظياً!"
+                    : nextShowAdminReg
+                    ? "تم تعليق التسجيل مع إظهار وتفعيل التسجيل لصلاحيات Admin فقط!"
+                    : "تم تعليق التسجيل وحساب العداد التنازلي بنجاح!"
+            );
             setTimeout(() => setSettingsSaveMsg(null), 3500);
         } catch (error) {
             console.error("Error saving suspension settings:", error);
@@ -1088,6 +1130,27 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             setTimeout(() => setSettingsSaveMsg(null), 3000);
         } catch (e) {
             console.error('Error removing employee schedule:', e);
+        }
+    };
+
+    // Helper: Delete employee from the schedule approval list
+    const handleDeleteEmployeeFromScheduleList = async (empKeyToDelete: string, empName: string) => {
+        if (!empKeyToDelete) return;
+        if (!window.confirm(`هل أنت متأكد من حذف الموظف "${empName}" من قائمة مواعيد الحضور والانصراف؟`)) return;
+        try {
+            const updatedHidden = { ...hiddenScheduleEmployees, [empKeyToDelete]: true };
+            setHiddenScheduleEmployees(updatedHidden);
+            await set(ref(db, `attendance_settings/hidden_schedule_employees/${empKeyToDelete}`), true);
+            if (employeeCustomSchedules[empKeyToDelete]) {
+                const updatedCustom = { ...employeeCustomSchedules };
+                delete updatedCustom[empKeyToDelete];
+                setEmployeeCustomSchedules(updatedCustom);
+                await set(ref(db, `attendance_settings/employee_custom_schedules/${empKeyToDelete}`), null);
+            }
+            setSettingsSaveMsg(`تم حذف "${empName}" من القائمة بنجاح.`);
+            setTimeout(() => setSettingsSaveMsg(null), 3000);
+        } catch (e) {
+            console.error('Error deleting employee from schedule list:', e);
         }
     };
 
@@ -1282,7 +1345,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
     return (
         <div className="space-y-6">
             {/* Phase 3: Admin Daily Mini Summary (ملخص يومي مصغر للمدير) */}
-            {!isSystemSuspended && user.role === 'admin' && (
+            {!effectiveSystemSuspended && user.role === 'admin' && (
                 <div className="bg-gray-900/90 border border-blue-500/30 rounded-3xl p-5 shadow-2xl backdrop-blur-md relative overflow-hidden">
                     <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 pb-3 border-b border-white/10 mb-4">
                         <div className="flex items-center gap-2.5">
@@ -1360,7 +1423,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                 <div className="absolute bottom-0 left-1/4 w-72 h-72 bg-emerald-600/10 rounded-full blur-3xl pointer-events-none" />
 
                 {/* زر السجل - متاح للمدير (admin فقط) */}
-                {!isSystemSuspended && user.role === 'admin' && (
+                {!effectiveSystemSuspended && user.role === 'admin' && (
                     <button
                         onClick={() => setShowRecordsModal(true)}
                         className="absolute top-5 right-5 md:top-6 md:right-6 p-2.5 sm:px-4 sm:py-2.5 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-500 hover:to-indigo-500 text-white border border-blue-400/30 transition-all shadow-lg shadow-blue-600/25 active:scale-95 flex items-center gap-2 cursor-pointer z-20 group font-bold text-xs sm:text-sm"
@@ -1416,7 +1479,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                     </div>
 
                     {/* Conditional Rendering: تعليق التسجيل VS فتح التسجيل */}
-                    {isSystemSuspended ? (
+                    {effectiveSystemSuspended ? (
                         <div className="w-full max-w-2xl mt-4 p-6 sm:p-8 rounded-3xl bg-gradient-to-b from-amber-500/15 via-amber-500/10 to-transparent border-2 border-amber-500/40 shadow-2xl backdrop-blur-md flex flex-col items-center text-center animate-in zoom-in-95">
                             {/* شارة التنبيه والحالة */}
                             <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs sm:text-sm font-black mb-3 shadow-sm">
@@ -1452,6 +1515,27 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                             <p className="text-xs sm:text-sm text-amber-200/80 font-medium max-w-md leading-relaxed">
                                 تم تعليق تسجيل الحضور والانصراف مؤقتاً بواسطة إدارة النظام. سيعود النظام للعمل الطبيعي فور انتهاء العداد التنازلي.
                             </p>
+
+                            {user.role === 'admin' && (
+                                <div className="flex flex-wrap items-center justify-center gap-2 mt-4">
+                                    <button
+                                        type="button"
+                                        onClick={() => handleSaveSuspensionSettings(true, suspensionDays, true)}
+                                        className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-black flex items-center gap-1.5 shadow-lg transition active:scale-95 cursor-pointer"
+                                    >
+                                        <Eye size={15} />
+                                        <span>إظهار التسجيل (لـ Admin فقط)</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleSaveSuspensionSettings(false, suspensionDays, false)}
+                                        className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black flex items-center gap-1.5 shadow-lg transition active:scale-95 cursor-pointer"
+                                    >
+                                        <PlayCircle size={15} />
+                                        <span>فتح التسجيل للجميع لحظياً</span>
+                                    </button>
+                                </div>
+                            )}
                         </div>
                     ) : isSuspensionExpired ? (
                         <div className="w-full max-w-xl mt-4 p-5 rounded-3xl bg-rose-500/15 border-2 border-rose-500/40 text-rose-200 text-center shadow-xl backdrop-blur-md animate-in zoom-in-95">
@@ -1715,7 +1799,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             </div>
 
             {/* Real-time Employees List Section */}
-            {!isSystemSuspended && (
+            {!effectiveSystemSuspended && (
                 <div className="space-y-4">
                 {/* Section Header with Clean Title & Actions */}
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 bg-gray-900/70 p-3 sm:p-5 rounded-2xl border border-white/10 shadow-lg overflow-hidden">
@@ -2023,7 +2107,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                     <div className="w-full max-w-2xl bg-gray-900 text-white rounded-3xl border border-white/10 shadow-2xl overflow-hidden animate-in zoom-in-95 my-auto max-h-[92vh] flex flex-col">
                         
                         {/* Modal Header */}
-                        <div className="p-5 md:p-6 border-b border-white/10 flex items-center justify-between bg-gray-850">
+                        <div className="p-4 sm:p-5 md:p-6 border-b border-white/10 flex items-center justify-between bg-gray-850 shrink-0">
                             <div className="flex items-center gap-3">
                                 <div className="p-2.5 bg-blue-600/20 text-blue-400 rounded-xl border border-blue-500/30">
                                     <SettingsIcon size={22} />
@@ -2042,19 +2126,19 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                             </button>
                         </div>
 
-                        {/* 4 Tab Buttons */}
-                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 p-3 bg-gray-950/60 border-b border-white/5">
+                        {/* 4 Tab Buttons - ثابتة في سطر واحد في الهاتف بدون اختفاء أي جزء وبدون مسطرة تحريك أو صعود ونزول */}
+                        <div className="grid grid-cols-4 gap-1 sm:gap-2 p-1.5 sm:p-3 bg-gray-950/60 border-b border-white/5 shrink-0 overflow-hidden w-full">
                             {/* Tab 1: مواعيد */}
                             <button
                                 type="button"
                                 onClick={() => setActiveTab('schedules')}
-                                className={`py-3 px-2 sm:px-3 rounded-2xl font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 sm:gap-2 transition cursor-pointer ${
+                                className={`py-2 sm:py-3 px-0.5 sm:px-3 rounded-xl sm:rounded-2xl font-bold text-[10px] sm:text-sm flex items-center justify-center gap-0.5 sm:gap-2 transition cursor-pointer whitespace-nowrap min-w-0 ${
                                     activeTab === 'schedules'
                                         ? 'bg-blue-600 text-white shadow-lg shadow-blue-600/30 border border-blue-400/40'
                                         : 'bg-white/5 text-gray-400 hover:text-white hover:bg-white/10 border border-transparent'
                                 }`}
                             >
-                                <Clock size={16} />
+                                <Clock size={12} className="shrink-0 sm:w-4 sm:h-4" />
                                 <span>مواعيد</span>
                             </button>
 
@@ -2062,27 +2146,27 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                             <button
                                 type="button"
                                 onClick={() => setActiveTab('locations')}
-                                className={`py-3 px-2 sm:px-3 rounded-2xl font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 sm:gap-2 transition cursor-pointer ${
+                                className={`py-2 sm:py-3 px-0.5 sm:px-3 rounded-xl sm:rounded-2xl font-bold text-[10px] sm:text-sm flex items-center justify-center gap-0.5 sm:gap-2 transition cursor-pointer whitespace-nowrap min-w-0 ${
                                     activeTab === 'locations'
                                         ? 'bg-blue-600 text-white shadow-lg shadow-blue-600/30 border border-blue-400/40'
                                         : 'bg-white/5 text-gray-400 hover:text-white hover:bg-white/10 border border-transparent'
                                 }`}
                             >
-                                <MapPin size={16} />
-                                <span className="truncate">اللوكيشن</span>
+                                <MapPin size={12} className="shrink-0 sm:w-4 sm:h-4" />
+                                <span>اللوكيشن</span>
                             </button>
 
                             {/* Tab 3: العاملين */}
                             <button
                                 type="button"
                                 onClick={() => setActiveTab('employees')}
-                                className={`py-3 px-2 sm:px-3 rounded-2xl font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 sm:gap-2 transition cursor-pointer ${
+                                className={`py-2 sm:py-3 px-0.5 sm:px-3 rounded-xl sm:rounded-2xl font-bold text-[10px] sm:text-sm flex items-center justify-center gap-0.5 sm:gap-2 transition cursor-pointer whitespace-nowrap min-w-0 ${
                                     activeTab === 'employees'
                                         ? 'bg-blue-600 text-white shadow-lg shadow-blue-600/30 border border-blue-400/40'
                                         : 'bg-white/5 text-gray-400 hover:text-white hover:bg-white/10 border border-transparent'
                                 }`}
                             >
-                                <Users size={16} />
+                                <Users size={12} className="shrink-0 sm:w-4 sm:h-4" />
                                 <span>العاملين</span>
                             </button>
 
@@ -2090,126 +2174,134 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                             <button
                                 type="button"
                                 onClick={() => setActiveTab('advanced')}
-                                className={`py-3 px-2 sm:px-3 rounded-2xl font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 sm:gap-2 transition cursor-pointer relative ${
+                                className={`py-2 sm:py-3 px-0.5 sm:px-3 rounded-xl sm:rounded-2xl font-bold text-[9.5px] sm:text-sm flex items-center justify-center gap-0.5 sm:gap-2 transition cursor-pointer relative whitespace-nowrap min-w-0 ${
                                     activeTab === 'advanced'
                                         ? 'bg-blue-600 text-white shadow-lg shadow-blue-600/30 border border-blue-400/40'
                                         : 'bg-white/5 text-gray-400 hover:text-white hover:bg-white/10 border border-transparent'
                                 }`}
                             >
-                                <Sliders size={16} />
+                                <Sliders size={11} className="shrink-0 sm:w-4 sm:h-4" />
                                 <span>إعدادات إضافية</span>
                                 {isSystemSuspended && (
-                                    <span className="w-2.5 h-2.5 rounded-full bg-amber-400 animate-ping absolute top-2 left-2" title="التعليق مفعل حالياً" />
+                                    <span className="w-2 h-2 rounded-full bg-amber-400 animate-ping absolute top-1 left-1" title="التعليق مفعل حالياً" />
                                 )}
                             </button>
                         </div>
 
                         {/* Modal Body / Tab Content */}
-                        <div className="p-5 md:p-6 overflow-y-auto flex-1 space-y-5">
+                        <div className="p-3 sm:p-5 md:p-6 overflow-y-auto flex-1 space-y-5">
                             {/* ========================================= */}
                             {/* TAB 1: مواعيد ومواعيد التأخير              */}
                             {/* ========================================= */}
                             {activeTab === 'schedules' && (
                                 <div className="space-y-6 animate-in fade-in duration-200">
                                     {/* قسم تحديد واعتماد مواعيد الحضور والانصراف لكل موظف - أعلى مواعيد العمل الرسمية */}
-                                    <div className="bg-gradient-to-r from-blue-900/30 via-indigo-900/20 to-purple-900/20 p-4 sm:p-5 rounded-2xl border border-blue-500/30 space-y-4">
-                                        <div className="flex items-center justify-between">
-                                            <h4 className="text-sm font-black text-white flex items-center gap-2">
-                                                <UserCheck size={18} className="text-blue-400" />
+                                    <div className="bg-gradient-to-r from-blue-900/30 via-indigo-900/20 to-purple-900/20 p-3 sm:p-5 rounded-2xl border border-blue-500/30 space-y-3">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <h4 className="text-xs sm:text-sm font-black text-white flex items-center gap-1.5">
+                                                <UserCheck size={16} className="text-blue-400 shrink-0" />
                                                 <span>تحديد واعتماد مواعيد الحضور والانصراف لكل موظف</span>
                                             </h4>
-                                            <span className="text-[10px] bg-blue-500/20 text-blue-300 border border-blue-500/30 px-2 py-0.5 rounded-full font-bold">
-                                                اعتماد مستقل
-                                            </span>
+                                            <div className="flex items-center gap-1.5 shrink-0">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setIsDeleteScheduleEmpMode(prev => !prev)}
+                                                    className={`px-2.5 py-1 rounded-xl text-[10px] sm:text-xs font-black flex items-center gap-1 transition cursor-pointer active:scale-95 ${
+                                                        isDeleteScheduleEmpMode
+                                                            ? 'bg-rose-600 text-white shadow-lg shadow-rose-600/30'
+                                                            : 'bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40'
+                                                    }`}
+                                                    title="تفعيل وضع حذف أي موظف من القائمة"
+                                                >
+                                                    <Trash2 size={12} />
+                                                    <span>{isDeleteScheduleEmpMode ? 'إلغاء الحذف' : 'حذف'}</span>
+                                                </button>
+                                            </div>
                                         </div>
-                                        <p className="text-xs text-white/60 font-semibold leading-relaxed">
+                                        <p className="text-[11px] sm:text-xs text-white/60 font-semibold leading-relaxed">
                                             قائمة بأسماء العاملين لتحديد مواعيد الحضور ومواعيد الانصراف لكل موظف بشكل مستقل ليتم اعتمادها في النظام واحتساب التأخير عليها.
                                         </p>
 
-                                        {/* قائمة بأسماء العاملين */}
-                                        <div className="space-y-2.5 max-h-64 overflow-y-auto pr-1">
-                                            {usersList.filter(emp => !emp.isArchived).map((emp) => {
-                                                const empKey = emp.key || emp.username || '';
-                                                const custom = employeeCustomSchedules[empKey];
-                                                const inTime = custom?.checkInTime || scheduleCheckIn || '10:00';
-                                                const outTime = custom?.checkOutTime || scheduleCheckOut || '18:00';
-                                                const isApproved = !!custom;
+                                        {/* قائمة بأسماء العاملين - في سطر واحد في الهاتف يظهر اسم الموظف بشكل كامل والمواعيد من وإلى واعتماد */}
+                                        <div className="space-y-2 max-h-72 overflow-y-auto overflow-x-hidden pr-0.5">
+                                            {usersList
+                                                .filter(emp => !emp.isArchived)
+                                                .filter(emp => {
+                                                    const k = emp.key || emp.username || '';
+                                                    return !hiddenScheduleEmployees[k];
+                                                })
+                                                .map((emp) => {
+                                                    const empKey = emp.key || emp.username || '';
+                                                    const custom = employeeCustomSchedules[empKey];
+                                                    const inTime = custom?.checkInTime || scheduleCheckIn || '10:00';
+                                                    const outTime = custom?.checkOutTime || scheduleCheckOut || '18:00';
+                                                    const isApproved = !!custom;
 
-                                                return (
-                                                    <div key={empKey} className="flex items-center justify-between gap-1.5 sm:gap-2 p-2 sm:p-2.5 rounded-xl bg-gray-800/80 border border-white/5 hover:border-blue-500/30 transition">
-                                                        {/* 1. الاسم */}
-                                                        <div className="flex items-center gap-1.5 min-w-0 flex-1">
-                                                            <div className={`w-6 h-6 rounded-lg flex items-center justify-center text-[10px] sm:text-xs font-bold shrink-0 ${isApproved ? 'bg-blue-600 text-white shadow-sm' : 'bg-gray-700 text-gray-300'}`}>
-                                                                {(emp.name || emp.username || '?').charAt(0)}
-                                                            </div>
-                                                            <div className="min-w-0">
-                                                                <span className="text-[11px] sm:text-xs font-bold text-white block truncate" title={emp.name || emp.username}>
+                                                    return (
+                                                        <div key={empKey} className="flex items-center justify-between gap-1 sm:gap-2 p-1.5 sm:p-2.5 rounded-xl bg-gray-800/80 border border-white/5 hover:border-blue-500/30 transition w-full min-w-0">
+                                                            {/* 1. الاسم بشكل كامل */}
+                                                            <div className="flex items-center gap-1 min-w-0 flex-1">
+                                                                <span className="text-[10px] sm:text-xs font-bold text-white leading-tight break-words min-w-0 flex-1">
                                                                     {emp.name || emp.username}
                                                                 </span>
+                                                                {isApproved && (
+                                                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" title="معتمد" />
+                                                                )}
                                                             </div>
-                                                            {isApproved && (
-                                                                <span className="hidden sm:inline-block text-[9px] bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 px-1.5 py-0.5 rounded font-bold shrink-0">
-                                                                    معتمد
-                                                                </span>
-                                                            )}
-                                                            {isApproved && (
-                                                                <span className="sm:hidden w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" title="معتمد" />
-                                                            )}
-                                                        </div>
 
-                                                        {/* 2. الوقت (حضور - انصراف) */}
-                                                        <div className="flex items-center gap-1 shrink-0">
-                                                            <input
-                                                                type="time"
-                                                                defaultValue={inTime}
-                                                                key={`in-${empKey}-${inTime}`}
-                                                                id={`checkin-${empKey}`}
-                                                                className="w-[66px] sm:w-24 bg-gray-900 text-white font-mono font-bold text-[10px] sm:text-xs px-1 sm:px-2 py-1 rounded-lg border border-white/10 outline-none focus:border-blue-500 text-center"
-                                                                title="ميعاد الحضور"
-                                                            />
-                                                            <span className="text-gray-400 font-bold text-[10px]">-</span>
-                                                            <input
-                                                                type="time"
-                                                                defaultValue={outTime}
-                                                                key={`out-${empKey}-${outTime}`}
-                                                                id={`checkout-${empKey}`}
-                                                                className="w-[66px] sm:w-24 bg-gray-900 text-white font-mono font-bold text-[10px] sm:text-xs px-1 sm:px-2 py-1 rounded-lg border border-white/10 outline-none focus:border-blue-500 text-center"
-                                                                title="ميعاد الانصراف"
-                                                            />
-                                                        </div>
+                                                            {/* 2. المواعيد من وإلى */}
+                                                            <div className="flex items-center gap-0.5 sm:gap-1 shrink-0">
+                                                                <input
+                                                                    type="time"
+                                                                    defaultValue={inTime}
+                                                                    key={`in-${empKey}-${inTime}`}
+                                                                    id={`checkin-${empKey}`}
+                                                                    className="w-[54px] sm:w-24 bg-gray-900 text-white font-mono font-bold text-[9px] sm:text-xs px-0.5 sm:px-2 py-1 rounded-lg border border-white/10 outline-none focus:border-blue-500 text-center"
+                                                                    title="ميعاد الحضور"
+                                                                />
+                                                                <span className="text-gray-400 font-bold text-[9px]">-</span>
+                                                                <input
+                                                                    type="time"
+                                                                    defaultValue={outTime}
+                                                                    key={`out-${empKey}-${outTime}`}
+                                                                    id={`checkout-${empKey}`}
+                                                                    className="w-[54px] sm:w-24 bg-gray-900 text-white font-mono font-bold text-[9px] sm:text-xs px-0.5 sm:px-2 py-1 rounded-lg border border-white/10 outline-none focus:border-blue-500 text-center"
+                                                                    title="ميعاد الانصراف"
+                                                                />
+                                                            </div>
 
-                                                        {/* 3. زر اعتماد */}
-                                                        <div className="flex items-center gap-1 shrink-0">
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => {
-                                                                    const inEl = document.getElementById(`checkin-${empKey}`) as HTMLInputElement;
-                                                                    const outEl = document.getElementById(`checkout-${empKey}`) as HTMLInputElement;
-                                                                    const newIn = inEl ? inEl.value : inTime;
-                                                                    const newOut = outEl ? outEl.value : outTime;
-                                                                    handleSaveEmployeeSchedule(empKey, newIn, newOut);
-                                                                }}
-                                                                disabled={isSavingCustomSched}
-                                                                className="px-2 sm:px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[10px] sm:text-[11px] font-bold flex items-center justify-center gap-0.5 transition active:scale-95 shadow-sm cursor-pointer whitespace-nowrap"
-                                                                title="اعتماد ميعاد هذا الموظف"
-                                                            >
-                                                                <Check size={11} className="shrink-0" />
-                                                                <span>اعتماد</span>
-                                                            </button>
-                                                            {isApproved && (
+                                                            {/* 3. زر اعتماد + زر الحذف عند تفعيل وضع الحذف */}
+                                                            <div className="flex items-center gap-1 shrink-0">
                                                                 <button
                                                                     type="button"
-                                                                    onClick={() => handleRemoveEmployeeSchedule(empKey)}
-                                                                    className="p-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 transition cursor-pointer shrink-0"
-                                                                    title="إلغاء التخصيص والعودة للمواعيد العامة"
+                                                                    onClick={() => {
+                                                                        const inEl = document.getElementById(`checkin-${empKey}`) as HTMLInputElement;
+                                                                        const outEl = document.getElementById(`checkout-${empKey}`) as HTMLInputElement;
+                                                                        const newIn = inEl ? inEl.value : inTime;
+                                                                        const newOut = outEl ? outEl.value : outTime;
+                                                                        handleSaveEmployeeSchedule(empKey, newIn, newOut);
+                                                                    }}
+                                                                    disabled={isSavingCustomSched}
+                                                                    className="px-1.5 sm:px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-[9px] sm:text-[11px] font-bold flex items-center justify-center gap-0.5 transition active:scale-95 shadow-sm cursor-pointer whitespace-nowrap"
+                                                                    title="اعتماد ميعاد هذا الموظف"
                                                                 >
-                                                                    <X size={11} />
+                                                                    <Check size={10} className="shrink-0" />
+                                                                    <span>اعتماد</span>
                                                                 </button>
-                                                            )}
+                                                                {isDeleteScheduleEmpMode && (
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => handleDeleteEmployeeFromScheduleList(empKey, emp.name || emp.username || 'موظف')}
+                                                                        className="p-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white transition cursor-pointer shrink-0"
+                                                                        title="حذف هذا الموظف من القائمة"
+                                                                    >
+                                                                        <Trash2 size={11} />
+                                                                    </button>
+                                                                )}
+                                                            </div>
                                                         </div>
-                                                    </div>
-                                                );
-                                            })}
+                                                    );
+                                                })}
                                         </div>
                                     </div>
 
@@ -2532,15 +2624,15 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                                 }`}>
                                                     <PlayCircle size={24} />
                                                 </div>
-                                                <div>
-                                                    <h4 className="text-base font-black text-white flex items-center gap-2">
+                                                <div className="min-w-0 flex-1">
+                                                    <h4 className="text-xs sm:text-base font-black text-white flex items-center gap-1.5 whitespace-nowrap">
                                                         <span>بدء تسجيل الحضور والانصراف</span>
-                                                        <span className={`text-[10px] font-bold px-2.5 py-0.5 rounded-full border ${
+                                                        <span className={`text-[9px] sm:text-[10px] font-bold px-2 py-0.5 rounded-full border shrink-0 ${
                                                             isAttendanceStarted 
                                                                 ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/30' 
                                                                 : 'bg-amber-500/20 text-amber-300 border-amber-400/30'
                                                         }`}>
-                                                            {isAttendanceStarted ? '✓ التسجيل نشط ومفعّل' : '⚠ لم يبدأ بعد'}
+                                                            {isAttendanceStarted ? '✓ نشط' : '⚠ لم يبدأ'}
                                                         </span>
                                                     </h4>
                                                     <p className="text-xs text-gray-300 mt-1 font-semibold leading-relaxed">
@@ -2653,9 +2745,9 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                             اختر حالة نظام الحضور والانصراف:
                                         </label>
                                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                                            {/* Option 1: فتح التسجيل */}
+                                            {/* Option 1: فتح التسجيل (يظهر لجميع الحسابات لحظياً عند الضغط عليه) */}
                                             <div
-                                                onClick={() => setIsSuspended(false)}
+                                                onClick={() => handleSaveSuspensionSettings(false, suspensionDays, false)}
                                                 className={`p-4 rounded-2xl border-2 transition-all cursor-pointer flex items-start gap-3 ${
                                                     !isSuspended 
                                                         ? 'bg-emerald-950/40 border-emerald-500 shadow-lg shadow-emerald-900/20 ring-1 ring-emerald-500/50' 
@@ -2676,12 +2768,12 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                                             type="radio" 
                                                             name="suspension_mode" 
                                                             checked={!isSuspended} 
-                                                            onChange={() => setIsSuspended(false)}
+                                                            onChange={() => handleSaveSuspensionSettings(false, suspensionDays, false)}
                                                             className="accent-emerald-500 w-4 h-4 cursor-pointer"
                                                         />
                                                     </div>
                                                     <p className="text-[11px] text-gray-400 mt-1 leading-relaxed">
-                                                        واجهة النظام الطبيعية بجميع تفاصيلها (أزرار الحضور والانصراف، القوائم، تفاصيل الخصومات، وغيرها).
+                                                        فتح وتفعيل واجهة تسجيل الحضور والانصراف لجميع الحسابات لحظياً.
                                                     </p>
                                                 </div>
                                             </div>
@@ -2721,9 +2813,49 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                         </div>
                                     </div>
 
-                                    {/* When Suspended: Duration Input & Quick Presets */}
+                                    {/* When Suspended: Duration Input, Show Registration for Admin Only & Quick Presets */}
                                     {isSuspended && (
-                                        <div className="bg-amber-500/10 border border-amber-500/30 p-5 rounded-2xl space-y-4 animate-in slide-in-from-top-2 duration-200">
+                                        <div className="bg-amber-500/10 border border-amber-500/30 p-4 sm:p-5 rounded-2xl space-y-4 animate-in slide-in-from-top-2 duration-200">
+                                            {/* اختيار إظهار التسجيل لصلاحيات Admin فقط */}
+                                            {user.role === 'admin' && (
+                                                <div
+                                                    onClick={() => handleSaveSuspensionSettings(true, suspensionDays, !showRegistrationForAdmin)}
+                                                    className={`p-3.5 rounded-2xl border-2 transition-all cursor-pointer flex items-center justify-between gap-3 ${
+                                                        showRegistrationForAdmin
+                                                            ? 'bg-blue-950/50 border-blue-500 shadow-lg shadow-blue-900/20'
+                                                            : 'bg-gray-900/80 border-white/10 hover:border-blue-500/40'
+                                                    }`}
+                                                >
+                                                    <div className="flex items-center gap-2.5 min-w-0">
+                                                        <div className={`p-2 rounded-xl border shrink-0 ${
+                                                            showRegistrationForAdmin
+                                                                ? 'bg-blue-600 text-white border-blue-400'
+                                                                : 'bg-white/5 text-gray-400 border-white/10'
+                                                        }`}>
+                                                            <Eye size={18} />
+                                                        </div>
+                                                        <div className="min-w-0">
+                                                            <div className="text-xs sm:text-sm font-black text-white flex items-center gap-1.5">
+                                                                <span>إظهار التسجيل</span>
+                                                                <span className="text-[10px] bg-blue-500/20 text-blue-300 border border-blue-500/30 px-2 py-0.5 rounded-full font-bold">
+                                                                    لصلاحيات Admin فقط
+                                                                </span>
+                                                            </div>
+                                                            <p className="text-[11px] text-gray-300 font-semibold mt-0.5">
+                                                                تفعيل وظهور شاشة التسجيل لحساب Admin فقط بينما يظل النظام معلقاً لباقي الحسابات
+                                                            </p>
+                                                        </div>
+                                                    </div>
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={showRegistrationForAdmin}
+                                                        onChange={e => handleSaveSuspensionSettings(true, suspensionDays, e.target.checked)}
+                                                        onClick={e => e.stopPropagation()}
+                                                        className="w-5 h-5 accent-blue-500 cursor-pointer shrink-0"
+                                                    />
+                                                </div>
+                                            )}
+
                                             <div className="flex items-center gap-2 text-amber-300 font-bold text-sm">
                                                 <Timer size={18} />
                                                 <span>تحديد مدة التعليق (بالأيام) *</span>
@@ -2737,11 +2869,11 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                                         max="365"
                                                         value={suspensionDays}
                                                         onChange={e => setSuspensionDays(Math.max(1, Number(e.target.value) || 1))}
-                                                        className="w-full bg-gray-900 text-white font-mono font-bold text-base px-4 py-3 rounded-xl border border-amber-500/40 focus:border-amber-400 focus:ring-1 focus:ring-amber-400 outline-none text-left"
+                                                        className="w-full bg-gray-900 text-white font-mono font-bold text-base pr-4 pl-14 py-3 rounded-xl border border-amber-500/40 focus:border-amber-400 focus:ring-1 focus:ring-amber-400 outline-none text-right"
                                                         placeholder="مثال: 3"
-                                                        dir="ltr"
+                                                        dir="rtl"
                                                     />
-                                                    <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-amber-400">
+                                                    <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-amber-400 pointer-events-none">
                                                         يوم
                                                     </span>
                                                 </div>

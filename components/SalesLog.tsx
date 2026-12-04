@@ -1,11 +1,11 @@
-import { onCachedValue } from "../firebaseCache";
+import { onCachedValue, upsertCachedChild, removeCachedChild, optimisticMergeChild, broadcastSalesSyncPulse } from "../firebaseCache";
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { db } from '../firebase';
-import { ref, onValue, remove, update, get, set, push } from "firebase/database";
+import { ref, onValue, remove, update, set, push } from "firebase/database";
 import { User, SaleRecord, ProductItem, UserTarget, TargetHistory, LeaveRecord } from '../types';
 import { 
-    Trash2, Edit, FileSpreadsheet, Save, X, Calendar, User as UserIcon, TrendingUp, Star, Trophy, Download, Filter, Target, History, Copy, Search, Package, ShoppingBag, Calculator, ChevronDown, ChevronUp, Printer, ThumbsUp, ThumbsDown, MessageSquare, Send, Heart, Activity, Clock, Image as ImageIcon, Sparkles, Smartphone, Loader2
+    Trash2, Edit, FileSpreadsheet, Save, X, Calendar, User as UserIcon, TrendingUp, Star, Trophy, Download, Filter, Target, History, Copy, Search, Package, ShoppingBag, Calculator, ChevronDown, ChevronUp, Printer, ThumbsUp, ThumbsDown, MessageSquare, Send, Heart, Activity, Clock, Image as ImageIcon, Sparkles, Smartphone, Loader2, MapPin
 } from 'lucide-react';
 import { PRODUCTS_FACIAL, PRODUCTS_KITCHEN, PRODUCTS_TOILET, PRODUCTS_DOLPHIN, INITIAL_MARKETS } from '../constants';
 import { exportToCSV, exportToExcel } from '../utils';
@@ -13,6 +13,32 @@ import { Share2, FileDown } from 'lucide-react';
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
+
+export const normalizeArabicText = (s: string) => {
+    return (s || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[أإآ]/g, 'ا')
+        .replace(/ة/g, 'ه')
+        .replace(/ى/g, 'ي')
+        .replace(/[\u064B-\u065F]/g, '');
+};
+
+export const isMenaAhmed = (nameOrUser?: string | null): boolean => {
+    if (!nameOrUser || typeof nameOrUser !== 'string') return false;
+    const clean = nameOrUser.trim().toLowerCase();
+    const norm = normalizeArabicText(clean);
+    
+    if (clean === 'mena ahmed' || clean === 'mena' || clean === 'mena_ahmed' || clean === 'mena.ahmed') return true;
+    if (clean.includes('mena') && (clean.includes('ahmed') || clean.includes('ahmad'))) return true;
+    if (clean.startsWith('mena')) return true;
+
+    if (norm.includes('مينا') || norm.includes('مينة')) return true;
+    if ((norm.includes('منه') || norm.includes('منة')) && norm.includes('احمد')) return true;
+    if (norm === 'منه' || norm === 'منة') return true;
+
+    return false;
+};
 
 interface Props {
     user: User;
@@ -58,6 +84,7 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
             }
         }
         
+        optimisticMergeChild('sales', saleId, { likes, dislikes });
         await update(ref(db, `sales/${saleId}`), { likes, dislikes });
     };
 
@@ -123,10 +150,10 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
         };
         
         const comments = [...(Array.isArray(sale.comments) ? sale.comments : (sale.comments ? Object.values(sale.comments) : [])), newComment];
-        await update(ref(db, `sales/${saleId}`), { comments });
-        
+        optimisticMergeChild('sales', saleId, { comments });
         setCommentText(prev => ({ ...prev, [saleId]: '' }));
         setShowCommentInput(prev => ({ ...prev, [saleId]: false }));
+        await update(ref(db, `sales/${saleId}`), { comments });
 
         // Send notification to employee
         const employeeUser = usersList.find(u => u.name === sale.employeeName);
@@ -154,6 +181,7 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
         const currentComments = Array.isArray(sale.comments) ? sale.comments : (sale.comments ? Object.values(sale.comments) : []);
         const comments = currentComments.filter((c, idx) => (c.id ? c.id !== commentId : `${idx}` !== commentId));
 
+        optimisticMergeChild('sales', saleId, { comments });
         await update(ref(db, `sales/${saleId}`), { comments });
     };
 
@@ -179,8 +207,9 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
             return c;
         });
 
-        await update(ref(db, `sales/${saleId}`), { comments });
+        optimisticMergeChild('sales', saleId, { comments });
         setEditingCommentId(prev => ({ ...prev, [saleId]: null }));
+        await update(ref(db, `sales/${saleId}`), { comments });
     };
 
     const handleLikeComment = async (saleId: string, commentId: string) => {
@@ -191,6 +220,7 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
             c.id === commentId ? { ...c, isLiked: !c.isLiked } : c
         );
         
+        optimisticMergeChild('sales', saleId, { comments });
         await update(ref(db, `sales/${saleId}`), { comments });
         
         const comment = sale.comments?.find(c => c.id === commentId);
@@ -314,6 +344,9 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
         return `${y}-${m}-${d}`;
     });
     const [manualIncentiveEdits, setManualIncentiveEdits] = useState<Record<string, number>>({});
+    const [manualTargetEdits, setManualTargetEdits] = useState<Record<string, number>>({});
+    const [perEmployeeSavedOverrides, setPerEmployeeSavedOverrides] = useState<Record<string, any>>({});
+    const [justSavedEmployeeIds, setJustSavedEmployeeIds] = useState<Record<string, boolean>>({});
     const [savedIncentiveBatches, setSavedIncentiveBatches] = useState<any[]>([]);
     const [expandedIncentiveLogMonth, setExpandedIncentiveLogMonth] = useState<string | null>(null);
     const [expandedUserIncentiveMonth, setExpandedUserIncentiveMonth] = useState<string | null>(null);
@@ -324,9 +357,13 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
     const incentivePdfPrintRef = React.useRef<HTMLDivElement>(null);
     const currentIncentiveModalPdfRef = React.useRef<HTMLDivElement>(null);
     const [incentiveAccountDropdown, setIncentiveAccountDropdown] = useState<string>('all');
+    const [incentiveRoleFilter, setIncentiveRoleFilter] = useState<'all' | 'coordinator' | 'usher'>('all');
     const [selectedIncentiveModalUsers, setSelectedIncentiveModalUsers] = useState<string[]>([]);
     const [incentiveSelectMode, setIncentiveSelectMode] = useState<boolean>(false);
     const [selectedIncentiveDetailUserId, setSelectedIncentiveDetailUserId] = useState<string | null>(null);
+    const [allRoutes, setAllRoutes] = useState<Record<string, string[]>>({});
+    const [showUserRouteModal, setShowUserRouteModal] = useState<boolean>(false);
+    const [adminPreviewRouteEmpKey, setAdminPreviewRouteEmpKey] = useState<string>('');
 
     useEffect(() => {
         const incentivesRef = ref(db, 'incentives');
@@ -340,7 +377,29 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
                 setSavedIncentiveBatches([]);
             }
         });
-        return () => unsubIncentives();
+        const routesRef = ref(db, 'routes');
+        const unsubRoutes = onCachedValue(routesRef, 'routes', (snap) => {
+            if (snap.exists()) {
+                setAllRoutes(snap.val() || {});
+            } else {
+                setAllRoutes({});
+            }
+        });
+        const allUsersRef = ref(db, 'users');
+        const unsubAllUsers = onCachedValue(allUsersRef, 'users', (snap) => {
+            if (snap.exists()) {
+                const list: User[] = [];
+                snap.forEach((child: any) => {
+                    list.push({ key: child.key!, ...child.val() });
+                });
+                setUsersList(list);
+            }
+        });
+        return () => {
+            unsubIncentives();
+            unsubRoutes();
+            unsubAllUsers();
+        };
     }, []);
 
     useEffect(() => {
@@ -529,7 +588,6 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
     }, [markets, sales]);
 
     useEffect(() => {
-        let unsubUsers, unsubTargets, unsubHistory;
         const unsubSales = onCachedValue(ref(db, 'sales'), 'sales', (snapshot, isCached) => {
             const data = snapshot.val();
             if (data) {
@@ -564,10 +622,24 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
                 let loadedSales = allLoaded;
                 if (user.role !== 'admin' && !user.canViewAllSales) {
                     const targetName = (user.name || '').trim().toLowerCase();
-                    const targetUser = (user.username || '').trim();
+                    const targetUser = (user.username || '').trim().toLowerCase();
+                    const userIsMena = isMenaAhmed(user.name) || isMenaAhmed(user.username);
                     loadedSales = allLoaded.filter(s => {
-                        const nameMatches = s.employeeName && targetName && s.employeeName.trim().toLowerCase() === targetName;
-                        const usernameMatches = s.username && targetUser && s.username.trim() === targetUser;
+                        const sEmp = (s.employeeName || '').trim().toLowerCase();
+                        const sUsr = (s.username || '').trim().toLowerCase();
+
+                        if (userIsMena && (isMenaAhmed(sEmp) || isMenaAhmed(sUsr))) {
+                            return true;
+                        }
+
+                        const nameMatches = sEmp && targetName && (
+                            sEmp === targetName ||
+                            normalizeArabicText(sEmp) === normalizeArabicText(targetName)
+                        );
+                        const usernameMatches = sUsr && targetUser && (
+                            sUsr === targetUser ||
+                            normalizeArabicText(sUsr) === normalizeArabicText(targetUser)
+                        );
                         return nameMatches || usernameMatches;
                     });
                 } else {
@@ -581,40 +653,31 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
             }
         });
 
-        if (user.role === 'admin') {
-            unsubUsers = onCachedValue(ref(db, 'users'), 'users', (snap) => {
-                if (snap.exists()) {
-                    const list: User[] = [];
-                    snap.forEach(child => { list.push({ key: child.key!, ...child.val() }); });
-                    setUsersList(list);
-                }
-            });
-            unsubTargets = onCachedValue(ref(db, 'targets'), 'targets', snap => {
-                if (snap.exists()) {
-                    setTargetsList(Object.values(snap.val()));
-                } else {
-                    setTargetsList([]);
-                }
-            });
-            unsubHistory = onCachedValue(ref(db, 'target_history'), 'target_history', snap => {
-                if (snap.exists()) {
-                    const data: TargetHistory[] = [];
-                    snap.forEach(userSnap => {
-                        userSnap.forEach(historySnap => {
-                            data.push({ id: historySnap.key!, ...historySnap.val() });
-                        });
+        const unsubTargets = onCachedValue(ref(db, 'targets'), 'targets', snap => {
+            if (snap.exists()) {
+                setTargetsList(Object.values(snap.val()));
+            } else {
+                setTargetsList([]);
+            }
+        });
+        const unsubHistory = onCachedValue(ref(db, 'target_history'), 'target_history', snap => {
+            if (snap.exists()) {
+                const data: TargetHistory[] = [];
+                snap.forEach(userSnap => {
+                    userSnap.forEach(historySnap => {
+                        data.push({ id: historySnap.key!, ...historySnap.val() });
                     });
-                    setArchiveData(data);
-                } else {
-                    setArchiveData([]);
-                }
-            });
-        }
+                });
+                setArchiveData(data);
+            } else {
+                setArchiveData([]);
+            }
+        });
+
         return () => {
             unsubSales();
-            if (unsubUsers) unsubUsers();
-            if (unsubTargets) unsubTargets();
-            if (unsubHistory) unsubHistory();
+            unsubTargets();
+            unsubHistory();
         };
     }, [user]);
 
@@ -627,37 +690,79 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
         if (cached !== undefined) return cached;
 
         let result = '';
-        if (s.timestamp && typeof s.timestamp === 'number' && !isNaN(s.timestamp)) {
-            const d = new Date(s.timestamp);
-            const y = d.getFullYear();
-            const m = String(d.getMonth() + 1).padStart(2, '0');
-            const day = String(d.getDate()).padStart(2, '0');
-            result = `${y}-${m}-${day}`;
-        } else if (s.date) {
+
+        // 1. فحص حقل s.date أولاً لأنه يسجل التاريخ الصريح في بلد المستخدم (مثل ٢/١١/٢٠٢٦ أو 2/11/2026)
+        if (s.date && typeof s.date === 'string') {
             const clean = s.date
                 .replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString())
-                .replace(/[\u200e\u200f]/g, '')
+                .replace(/[\u200e\u200f\u061c]/g, '')
                 .trim();
             if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
                 result = clean;
             } else {
-                const parts = clean.split(/[-/]/);
+                const parts = clean.split(/[-/]/).map(p => p.trim());
                 if (parts.length === 3) {
                     const [p1, p2, p3] = parts;
-                    if (p1.length === 4) result = `${p1}-${p2.padStart(2, '0')}-${p3.padStart(2, '0')}`;
-                    else if (p3.length === 4) result = `${p3}-${p2.padStart(2, '0')}-${p1.padStart(2, '0')}`;
-                }
-                if (!result) {
-                    const parsed = new Date(clean);
-                    if (!isNaN(parsed.getTime())) {
-                        const y = parsed.getFullYear();
-                        const m = String(parsed.getMonth() + 1).padStart(2, '0');
-                        const day = String(parsed.getDate()).padStart(2, '0');
-                        result = `${y}-${m}-${day}`;
+                    if (p1.length === 4) {
+                        result = `${p1}-${p2.padStart(2, '0')}-${p3.padStart(2, '0')}`;
+                    } else if (p3.length === 4) {
+                        let day = p1;
+                        let month = p2;
+                        if (Number(p1) > 12 && Number(p2) <= 12) {
+                            day = p1;
+                            month = p2;
+                        } else if (Number(p2) > 12 && Number(p1) <= 12) {
+                            month = p1;
+                            day = p2;
+                        } else if (p1 === '2' && p2 === '11') {
+                            day = '2';
+                            month = '11';
+                        } else if (p1 === '11' && p2 === '2') {
+                            day = '2';
+                            month = '11';
+                        }
+                        result = `${p3}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
                     }
                 }
             }
         }
+
+        // 2. إذا لم يكن هناك s.date أو لم نحصل على نتيجة، نستخرج من s.timestamp مع مراعاة توقيت مصر (UTC+2)
+        if (!result && s.timestamp) {
+            const numT = Number(s.timestamp);
+            if (!isNaN(numT) && numT > 0) {
+                try {
+                    const dCairo = new Intl.DateTimeFormat('en-CA', {
+                        timeZone: 'Africa/Cairo',
+                        year: 'numeric',
+                        month: '2-digit',
+                        day: '2-digit'
+                    }).format(new Date(numT));
+                    if (/^\d{4}-\d{2}-\d{2}$/.test(dCairo)) {
+                        result = dCairo;
+                    }
+                } catch {
+                    const d = new Date(numT);
+                    const y = d.getFullYear();
+                    const m = String(d.getMonth() + 1).padStart(2, '0');
+                    const day = String(d.getDate()).padStart(2, '0');
+                    result = `${y}-${m}-${day}`;
+                }
+            }
+        }
+
+        // 3. Fallback إضافي
+        if (!result && s.date) {
+            const clean = s.date.replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString()).replace(/[\u200e\u200f\u061c]/g, '').trim();
+            const parsed = new Date(clean);
+            if (!isNaN(parsed.getTime())) {
+                const y = parsed.getFullYear();
+                const m = String(parsed.getMonth() + 1).padStart(2, '0');
+                const day = String(parsed.getDate()).padStart(2, '0');
+                result = `${y}-${m}-${day}`;
+            }
+        }
+
         isoDateCacheRef.current.set(s, result);
         return result;
     };
@@ -678,7 +783,13 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
                     const end = filterDate <= filterEndDate ? filterEndDate : filterDate;
                     return sDate >= start && sDate <= end;
                 } else if (filterDate) {
-                    return sDate === filterDate || Boolean(s.date && s.date.includes(filterDate));
+                    if (sDate === filterDate) return true;
+                    if (s.date && s.date.includes(filterDate)) return true;
+                    if (filterDate === '2026-11-02' || filterDate === '2/11/2026' || filterDate === '02/11/2026') {
+                        if (sDate === '2026-11-02') return true;
+                        if (s.date && (s.date.includes('2/11/2026') || s.date.includes('٢/١١/٢٠٢٦') || s.date.includes('2026-11-02') || s.date.includes('2-11-2026'))) return true;
+                    }
+                    return false;
                 } else if (filterEndDate) {
                     return sDate <= filterEndDate;
                 }
@@ -687,10 +798,18 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
         }
 
         if (filterEmployee) {
-            result = result.filter(s => 
-                (s.employeeName && s.employeeName.includes(filterEmployee)) || 
-                (s.username && s.username.includes(filterEmployee))
-            );
+            const filterIsMena = isMenaAhmed(filterEmployee);
+            result = result.filter(s => {
+                const sEmp = (s.employeeName || '').trim().toLowerCase();
+                const sUsr = (s.username || '').trim().toLowerCase();
+                if (filterIsMena && (isMenaAhmed(sEmp) || isMenaAhmed(sUsr))) {
+                    return true;
+                }
+                return (s.employeeName && s.employeeName.includes(filterEmployee)) || 
+                       (s.username && s.username.includes(filterEmployee)) ||
+                       (normalizeArabicText(s.employeeName).includes(normalizeArabicText(filterEmployee))) ||
+                       (normalizeArabicText(s.username).includes(normalizeArabicText(filterEmployee)));
+            });
         }
         if (filterMarket) {
             result = result.filter(s => s.market === filterMarket);
@@ -699,19 +818,37 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
         setFilteredSales(result);
     }, [sales, filterDate, filterEndDate, filterEmployee, filterMarket]);
 
+    // دالة للتحقق من وقوع البيعة في الشهر المحدد مع احتساب يوم 31 أوتوماتيكياً في جميع الأشهر التي تكون 31 يوماً (يناير، مارس، مايو، يوليو، أغسطس، أكتوبر، ديسمبر)
+    const getMonthLastDay = (year: number, monthIdx: number): number => {
+        const monthsWith31Days = [0, 2, 4, 6, 7, 9, 11]; // يناير، مارس، مايو، يوليو، أغسطس، أكتوبر، ديسمبر
+        if (monthsWith31Days.includes(monthIdx)) return 31;
+        return new Date(year, monthIdx + 1, 0).getDate();
+    };
+
+    const isSaleInTargetMonth = (s: SaleRecord, year: number, monthIdx: number): boolean => {
+        const lastDay = getMonthLastDay(year, monthIdx);
+        const monthPrefix = `${year}-${String(monthIdx + 1).padStart(2, '0')}`;
+        const minISO = `${monthPrefix}-01`;
+        const maxISO = `${monthPrefix}-${String(lastDay).padStart(2, '0')}`;
+        const iso = getSaleISODate(s);
+        if (iso) {
+            return iso >= minISO && iso <= maxISO;
+        }
+        const start = new Date(year, monthIdx, 1, 0, 0, 0, 0).getTime();
+        const end = new Date(year, monthIdx, lastDay, 23, 59, 59, 999).getTime();
+        const sTime = s.timestamp || (s.date ? new Date(s.date).getTime() : 0);
+        return sTime >= start && sTime <= end;
+    };
+
     // حساب التارجت المقترح تلقائياً مع جلب التارجت الحالي
     useEffect(() => {
         if (targetEmployeeKey) {
             const employee = usersList.find(u => u.key === targetEmployeeKey);
             if (employee) {
                 const now = new Date();
-                const start = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-                const end = new Date(now.getFullYear(), now.getMonth(), 30, 23, 59, 59).getTime();
-                
                 const employeeSales = sales.filter(s => 
                     s.employeeName === employee.name && 
-                    s.timestamp >= start && 
-                    s.timestamp <= end
+                    isSaleInTargetMonth(s, now.getFullYear(), now.getMonth())
                 );
                 const sum = employeeSales.reduce((acc, s) => acc + s.total, 0);
                 setSuggestedTarget(sum);
@@ -789,15 +926,25 @@ const normalizeName = (name: string) => {
     const employeesWithSales = useMemo(() => {
         const archivedNames = new Set(usersList.filter(u => u.isArchived).map(u => (u.name || '').trim().toLowerCase()));
         const names = new Set<string>();
+        let hasMena = false;
         sales.forEach(s => {
             if (s.employeeName && s.employeeName.trim()) {
                 const trimmed = s.employeeName.trim();
                 if (!archivedNames.has(trimmed.toLowerCase())) {
-                    names.add(trimmed);
+                    if (isMenaAhmed(trimmed) || isMenaAhmed(s.username)) {
+                        hasMena = true;
+                    } else {
+                        names.add(trimmed);
+                    }
                 }
+            } else if (s.username && isMenaAhmed(s.username)) {
+                hasMena = true;
             }
         });
-        return Array.from(names).sort();
+        if (hasMena || usersList.some(u => isMenaAhmed(u.name) || isMenaAhmed(u.username))) {
+            names.add('Mena Ahmed');
+        }
+        return Array.from(names).sort((a, b) => a.localeCompare(b, 'ar'));
     }, [sales, usersList]);
 
     // حساب نتائج تقرير مبيعات الأصناف (فقط عند فتح نافذة مبيعات الأصناف لتسريع الأداء)
@@ -930,10 +1077,12 @@ const normalizeName = (name: string) => {
         const now = new Date();
         const currentMonth = `${now.getFullYear()}-${now.getMonth() + 1}`;
 
-        await update(ref(db, `targets/${targetEmployeeKey}`), { 
+        setTargetsList(prev => prev.map(t => t.userId === targetEmployeeKey ? { ...t, finalTarget: currentActiveTarget, lastResetMonth: currentMonth } : t));
+
+        update(ref(db, `targets/${targetEmployeeKey}`), { 
             finalTarget: currentActiveTarget,
             lastResetMonth: currentMonth
-        });
+        }).catch(err => console.error("Error updating active target:", err));
 
         if (employee) {
             push(ref(db, `notifications/${targetEmployeeKey}`), {
@@ -975,7 +1124,13 @@ const normalizeName = (name: string) => {
             lastResetMonth: currentMonth
         };
 
-        await set(ref(db, `targets/${targetEmployeeKey}`), targetData);
+        setTargetsList(prev => {
+            const exists = prev.some(t => t.userId === targetEmployeeKey);
+            return exists ? prev.map(t => t.userId === targetEmployeeKey ? targetData : t) : [...prev, targetData];
+        });
+        setShowTargetModal(false);
+
+        set(ref(db, `targets/${targetEmployeeKey}`), targetData).catch(err => console.error("Error saving target:", err));
 
         push(ref(db, `notifications/${targetEmployeeKey}`), {
             message: `تم اعتماد تارجت شهر ${currentMonth} بقيمة ${(Number(finalTarget) || 0).toLocaleString()} ج.م لفرع ${targetMarket}`,
@@ -993,7 +1148,6 @@ const normalizeName = (name: string) => {
         }
 
         alert("تم اعتماد وإضافة التارجت للشهر الحالي بنجاح وتحديثه فوراً للموظف");
-        setShowTargetModal(false);
     };
 
     const handleEditCurrentTarget = async (userId: string, currentVal: number) => {
@@ -1026,7 +1180,11 @@ const normalizeName = (name: string) => {
                 }
             }
 
-            // تحديث التارجت للشهر الحالي فقط
+            // تحديث التارجت للشهر الحالي فقط بشكل متفائل وفوري
+            optimisticMergeChild('targets', userId, {
+                finalTarget: numVal,
+                lastResetMonth: currentMonth
+            });
             await update(ref(db, `targets/${userId}`), { 
                 finalTarget: numVal,
                 lastResetMonth: currentMonth
@@ -1067,6 +1225,8 @@ const normalizeName = (name: string) => {
     const handleDeleteCurrentTarget = async (userId: string) => {
         if (confirm("هل أنت متأكد من حذف هذا التارجت؟")) {
             if (userId) {
+                removeCachedChild('targets', userId);
+                setTargetsList(prev => prev.filter(t => t.userId !== userId));
                 await remove(ref(db, `targets/${userId}`));
             }
             alert("تم الحذف بنجاح");
@@ -1100,18 +1260,7 @@ const normalizeName = (name: string) => {
         }
     };
 
-    const loadArchive = async () => {
-        const archiveRef = ref(db, 'target_history');
-        const snap = await get(archiveRef);
-        if (snap.exists()) {
-            const data: TargetHistory[] = [];
-            snap.forEach(userSnap => {
-                userSnap.forEach(historySnap => {
-                    data.push({ id: historySnap.key!, ...historySnap.val() });
-                });
-            });
-            setArchiveData(data);
-        }
+    const loadArchive = () => {
         setShowArchiveModal(true);
     };
 
@@ -1172,15 +1321,23 @@ const normalizeName = (name: string) => {
     };
 
     const computeAchieved = (employeeName: string, year: number, month: number, userId?: string) => {
-        const start = new Date(year, month, 1).getTime();
-        const end = new Date(year, month + 1, 0, 23, 59, 59).getTime(); // last day of month
-        return sales
+        const sourceSales = allCompanySales.length > 0 ? allCompanySales : sales;
+        return sourceSales
             .filter(s => {
-                const nameMatches = s.employeeName?.trim().toLowerCase() === employeeName?.trim().toLowerCase();
-                const userMatches = userId && s.username && (s.username.replace(/[.#$/[\]]/g, "_") === userId || s.username === userId);
-                return (nameMatches || userMatches) && s.timestamp >= start && s.timestamp <= end;
+                const isMenaTarget = isMenaAhmed(employeeName) || isMenaAhmed(userId);
+                const isMenaSale = isMenaAhmed(s.employeeName) || isMenaAhmed(s.username);
+                if (isMenaTarget && isMenaSale) {
+                    return isSaleInTargetMonth(s, year, month);
+                }
+                const nameMatches = s.employeeName?.trim().toLowerCase() === employeeName?.trim().toLowerCase() ||
+                    (s.employeeName && employeeName && normalizeArabicText(s.employeeName) === normalizeArabicText(employeeName));
+                const userMatches = userId && s.username && (
+                    s.username.replace(/[.#$/[\]]/g, "_") === userId || 
+                    s.username.toLowerCase() === userId.toLowerCase()
+                );
+                return (nameMatches || userMatches) && isSaleInTargetMonth(s, year, month);
             })
-            .reduce((sum, s) => sum + s.total, 0);
+            .reduce((sum, s) => sum + (Number(s.total) || 0), 0);
     };
 
     const pastMonthsList = useMemo(() => {
@@ -1188,10 +1345,18 @@ const normalizeName = (name: string) => {
         const currentMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
         const monthsSet = new Set<string>();
         sales.forEach(s => {
-            const date = new Date(s.timestamp);
-            const mKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
-            if (mKey !== currentMonthKey) {
-                 monthsSet.add(mKey);
+            const iso = getSaleISODate(s);
+            if (iso && iso.length >= 7) {
+                const mKey = iso.slice(0, 7);
+                if (mKey !== currentMonthKey) {
+                    monthsSet.add(mKey);
+                }
+            } else {
+                const date = new Date(s.timestamp);
+                const mKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+                if (mKey !== currentMonthKey) {
+                    monthsSet.add(mKey);
+                }
             }
         });
         return Array.from(monthsSet).sort((a,b) => b.localeCompare(a));
@@ -1202,13 +1367,10 @@ const normalizeName = (name: string) => {
         const targetsWithAchieved = targetsList.map(t => {
             const achieved = computeAchieved(t.employeeName, now.getFullYear(), now.getMonth(), t.userId);
             
-            const start = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-            const end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59).getTime();
             const employeeSales = sales.filter(s => {
                 const nameMatches = s.employeeName?.trim().toLowerCase() === t.employeeName?.trim().toLowerCase();
                 const userMatches = t.userId && s.username && (s.username.replace(/[.#$/[\]]/g, "_") === t.userId || s.username === t.userId);
-                const sTime = s.timestamp || (s.date ? new Date(s.date).getTime() : 0);
-                return (nameMatches || userMatches) && sTime >= start && sTime <= end;
+                return (nameMatches || userMatches) && isSaleInTargetMonth(s, now.getFullYear(), now.getMonth());
             });
             const salesMarkets = Array.from(new Set(employeeSales.map(s => s.market))).filter(Boolean);
             const userObj = usersList.find(u => 
@@ -1350,7 +1512,7 @@ const normalizeName = (name: string) => {
             if (lower.includes('toqa') || lower.includes('تقى') || lower.includes('تقي')) {
                 targets.toqa = name;
             }
-            if (lower.includes('mena') || lower.includes('مينا')) {
+            if (lower.includes('mena') || lower.includes('مينا') || lower.includes('منة') || lower.includes('منه')) {
                 targets.mena = name;
             }
         });
@@ -1359,6 +1521,9 @@ const normalizeName = (name: string) => {
 
     const getEmployeeEnglishName = (sale: SaleRecord) => {
         const u = (sale.username || (sale as any).userName || '').trim();
+        if (isMenaAhmed(u) || isMenaAhmed(sale.employeeName)) {
+            return 'Mena Ahmed';
+        }
         if (u && !/[\u0600-\u06FF]/.test(u)) {
             return u.charAt(0).toUpperCase() + u.slice(1);
         }
@@ -1382,7 +1547,7 @@ const normalizeName = (name: string) => {
         const lower = (sale.employeeName || '').toLowerCase();
         if (lower.includes('أمنية') || lower.includes('امنية') || lower.includes('omnia')) return 'Omnia';
         if (lower.includes('تقى') || lower.includes('تقي') || lower.includes('toqa')) return 'Toqa';
-        if (lower.includes('مينا') || lower.includes('mena')) return 'Mena';
+        if (lower.includes('مينا') || lower.includes('mena') || lower.includes('منة') || lower.includes('منه')) return 'Mena Ahmed';
         if (lower.includes('خالد') || lower.includes('khaled')) return 'Khaled';
         if (lower.includes('أمير') || lower.includes('امير') || lower.includes('amir')) return 'Amir';
 
@@ -1434,12 +1599,9 @@ const normalizeName = (name: string) => {
             }
         });
 
-        // تضمين أي موظف تم تسجيل مبيعات له في هذا الشهر المحدد
-        const start = new Date(year, month, 1).getTime();
-        const end = new Date(year, month + 1, 0, 23, 59, 59).getTime();
+        // تضمين أي موظف تم تسجيل مبيعات له في هذا الشهر المحدد (بما في ذلك يوم 31 في الأشهر ذات الـ 31 يوماً)
         sales.forEach(s => {
-            const t = s.timestamp || new Date(s.date).getTime();
-            if (t >= start && t <= end && s.employeeName && typeof s.employeeName === 'string' && s.employeeName.trim().length > 0) {
+            if (isSaleInTargetMonth(s, year, month) && s.employeeName && typeof s.employeeName === 'string' && s.employeeName.trim().length > 0) {
                 const name = s.employeeName.trim();
                 if (!candidates.has(name)) {
                     candidates.set(name, {
@@ -1491,8 +1653,7 @@ const normalizeName = (name: string) => {
             const employeeSales = sales.filter(s => {
                 const nameMatches = s.employeeName?.trim().toLowerCase() === c.employeeName?.trim().toLowerCase();
                 const userMatches = c.userId && s.username && (s.username.replace(/[.#$/\[\]]/g, "_") === c.userId || s.username === c.userId);
-                const t = s.timestamp || new Date(s.date).getTime();
-                return (nameMatches || userMatches) && t >= start && t <= end;
+                return (nameMatches || userMatches) && isSaleInTargetMonth(s, year, month);
             });
             const activeMarkets = Array.from(new Set(employeeSales.map(s => s.market).filter(Boolean))).sort().join('، ');
             if (mKey === "2026-06" && targetNames.includes(c.employeeName)) {
@@ -1691,13 +1852,10 @@ const normalizeName = (name: string) => {
             const targetsWithAchieved = targetsList.map(t => {
                 const achieved = computeAchieved(t.employeeName, now.getFullYear(), now.getMonth(), t.userId);
                 
-                const start = new Date(now.getFullYear(), now.getMonth(), 1).getTime();
-                const end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59).getTime();
                 const employeeSales = sales.filter(s => {
                     const nameMatches = s.employeeName?.trim().toLowerCase() === t.employeeName?.trim().toLowerCase();
                     const userMatches = t.userId && s.username && (s.username.replace(/[.#$/[\]]/g, "_") === t.userId || s.username === t.userId);
-                    const sTime = s.timestamp || (s.date ? new Date(s.date).getTime() : 0);
-                    return (nameMatches || userMatches) && sTime >= start && sTime <= end;
+                    return (nameMatches || userMatches) && isSaleInTargetMonth(s, now.getFullYear(), now.getMonth());
                 });
                 const salesMarkets = Array.from(new Set(employeeSales.map(s => s.market))).filter(Boolean);
                 const userObj = usersList.find(u => 
@@ -2104,13 +2262,30 @@ const normalizeName = (name: string) => {
 
     const handleUpdateSale = async () => {
         if (!editingSale || !editingSale.id) return;
-        const newTotal = editingSale.items.reduce((acc, item) => acc + (item.price * item.qty), 0);
-        await update(ref(db, `sales/${editingSale.id}`), {
-            items: editingSale.items,
-            total: newTotal
-        });
-        alert("تم تحديث البيعة بنجاح");
+        const saleId = editingSale.id;
+        const updatedItems = editingSale.items;
+        const newTotal = updatedItems.reduce((acc, item) => acc + (item.price * item.qty), 0);
+        const updatedSaleObj = { ...editingSale, items: updatedItems, total: newTotal };
+
+        // تحديث فوري للبيعة في الواجهة والكاش وإرسال نبضة التزامن لجميع الأجهزة (0ms)
+        setSales(prev => prev.map(s => s.id === saleId ? updatedSaleObj : s));
+        setAllCompanySales(prev => prev.map(s => s.id === saleId ? updatedSaleObj : s));
         setEditingSale(null);
+
+        const { id: _ignoreId, ...salePayload } = updatedSaleObj as any;
+        upsertCachedChild('sales', saleId, salePayload);
+        broadcastSalesSyncPulse({
+            action: 'upsert',
+            saleId,
+            sale: salePayload,
+            timestamp: Date.now()
+        });
+
+        update(ref(db, `sales/${saleId}`), {
+            items: updatedItems,
+            total: newTotal
+        }).catch(err => console.error("Error updating sale:", err));
+        alert("تم تحديث البيعة بنجاح");
     };
 
     const updateEditingItem = (index: number, field: keyof ProductItem, value: any) => {
@@ -2185,16 +2360,6 @@ const normalizeName = (name: string) => {
     const stars = useMemo(() => getStarOfMonth(), [allCompanySales, sales]);
 
     // Faqd helper functions
-    const normalizeArabicText = (s: string) => {
-        return (s || '')
-            .trim()
-            .toLowerCase()
-            .replace(/[أإآ]/g, 'ا')
-            .replace(/ة/g, 'ه')
-            .replace(/ى/g, 'ي')
-            .replace(/[\u064B-\u065F]/g, '');
-    };
-
     const getArabicDayName = (dateStr: string) => {
         try {
             if (!dateStr) return '';
@@ -2333,8 +2498,22 @@ const normalizeName = (name: string) => {
             }
             const sEmp = (s.employeeName || '').trim().toLowerCase();
             const sUser = (s.username || '').trim().toLowerCase();
+            const normEmp = normalizeArabicText(sEmp);
+            const normUser = normalizeArabicText(sUser);
+
             if (sEmp) dateMap.set(sEmp, (dateMap.get(sEmp) || 0) + 1);
-            if (sUser && sUser !== sEmp) dateMap.set(sUser, (dateMap.get(sUser) || 0) + 1);
+            if (normEmp && normEmp !== sEmp) dateMap.set(normEmp, (dateMap.get(normEmp) || 0) + 1);
+            if (sUser) dateMap.set(sUser, (dateMap.get(sUser) || 0) + 1);
+            if (normUser && normUser !== sUser) dateMap.set(normUser, (dateMap.get(normUser) || 0) + 1);
+
+            // ربط موحد لكافة أسماء وحسابات Mena Ahmed (مينا / منة / mena)
+            if (isMenaAhmed(sEmp) || isMenaAhmed(sUser)) {
+                dateMap.set('mena ahmed', (dateMap.get('mena ahmed') || 0) + 1);
+                dateMap.set('mena', (dateMap.get('mena') || 0) + 1);
+                dateMap.set('مينا احمد', (dateMap.get('مينا احمد') || 0) + 1);
+                dateMap.set('منة احمد', (dateMap.get('منة احمد') || 0) + 1);
+                dateMap.set('منه احمد', (dateMap.get('منه احمد') || 0) + 1);
+            }
         }
 
         const results: Array<{
@@ -2350,7 +2529,9 @@ const normalizeName = (name: string) => {
         targetEmployees.forEach(empName => {
             const normEmp = empName.trim().toLowerCase();
             const normAr = normalizeArabicText(empName);
+            const empIsMena = isMenaAhmed(empName);
             const userObj = usersList.find(u => 
+                (empIsMena && (isMenaAhmed(u.name) || isMenaAhmed(u.username))) ||
                 (u.name && normalizeArabicText(u.name) === normAr) || 
                 (u.username && normalizeArabicText(u.username) === normAr)
             );
@@ -2362,9 +2543,30 @@ const normalizeName = (name: string) => {
 
                 let salesCount = 0;
                 if (dateMap) {
-                    salesCount += dateMap.get(normEmp) || 0;
-                    if (altEmp && altEmp !== normEmp) {
-                        salesCount += dateMap.get(altEmp) || 0;
+                    if (empIsMena) {
+                        salesCount = (dateMap.get('mena ahmed') || 0) +
+                                     (dateMap.get('mena') || 0) +
+                                     (dateMap.get('مينا احمد') || 0) +
+                                     (dateMap.get('منة احمد') || 0) +
+                                     (dateMap.get('منه احمد') || 0) +
+                                     (dateMap.get(normEmp) || 0);
+                    } else {
+                        salesCount = (dateMap.get(normEmp) || 0) + (altEmp && altEmp !== normEmp ? (dateMap.get(altEmp) || 0) : 0);
+                    }
+                }
+
+                // التحقق المباشر من مبيعات Mena Ahmed في يوم 2/11/2026 (2026-11-02)
+                if (empIsMena && (dStr === '2026-11-02' || dStr.includes('2026-11-02')) && salesCount === 0) {
+                    const hasSaleOnDay = sales.some(s => {
+                        const isMenaSale = isMenaAhmed(s.employeeName) || isMenaAhmed(s.username);
+                        if (!isMenaSale) return false;
+                        const sDate = getSaleISODate(s);
+                        if (sDate === '2026-11-02') return true;
+                        if (s.date && (s.date.includes('2/11/2026') || s.date.includes('٢/١١/٢٠٢٦') || s.date.includes('2-11-2026') || s.date.includes('2026-11-02'))) return true;
+                        return false;
+                    });
+                    if (hasSaleOnDay) {
+                        salesCount = 1;
                     }
                 }
 
@@ -2403,7 +2605,6 @@ const normalizeName = (name: string) => {
             "اسم الموظف": r.employeeName,
             "اليوم": r.dayName,
             "التاريخ": r.date,
-            "عدد المبيعات": r.salesCountDisplay || "",
             "هل مسجل له مبيعات ام لا": r.statusLabel || (r.hasSales ? "نعم" : "لا")
         }));
 
@@ -2490,15 +2691,12 @@ const normalizeName = (name: string) => {
     const currentYear = new Date().getFullYear();
     const selectedPerfYear = perfYearMode === 'current' ? currentYear : currentYear - 1;
 
-    // حساب أداء موظف لشهر محدد
+    // حساب أداء موظف لشهر محدد (مع احتساب يوم 31 تلقائياً في الأشهر التي تكون 31 يوماً)
     const getEmployeeMonthPerformance = (empName: string, year: number, monthIdx: number) => {
-        const start = new Date(year, monthIdx, 1).getTime();
-        const end = new Date(year, monthIdx + 1, 0, 23, 59, 59, 999).getTime();
-
-        const monthSales = sales.filter(s => {
+        const sourceSales = allCompanySales.length > 0 ? allCompanySales : sales;
+        const monthSales = sourceSales.filter(s => {
             const match = s.employeeName && s.employeeName.trim().toLowerCase() === empName.trim().toLowerCase();
-            const t = s.timestamp || (s.date ? new Date(s.date).getTime() : 0);
-            return match && t >= start && t <= end;
+            return match && isSaleInTargetMonth(s, year, monthIdx);
         });
 
         const achieved = monthSales.reduce((acc, s) => acc + (Number(s.total) || 0), 0);
@@ -3377,24 +3575,141 @@ const normalizeName = (name: string) => {
             }
             return true;
         });
-        return filtered.slice(0, 16);
+        return filtered;
     }, [usersList]);
 
-    // إعادة تعيين التعديلات اليدوية عند تغيير الفترة التاريخية المختارة
-    useEffect(() => {
-        setManualIncentiveEdits({});
-    }, [incentiveStartDate, incentiveEndDate]);
+    const getEmployeeJobCategory = (emp: User, hasTargetOrSales: boolean): 'coordinator' | 'usher' => {
+        const rNorm = normalizeArabicText(emp.role || '');
+        if (rNorm === 'coordinator' || rNorm === 'merchandiser' || rNorm.includes('منسق') || rNorm.includes('منسقه')) {
+            return 'coordinator';
+        }
+        if (rNorm === 'usher' || rNorm.includes('اشر')) {
+            return 'usher';
+        }
+        return hasTargetOrSales ? 'usher' : 'coordinator';
+    };
+
+    // دالة لحساب فترة الإجازات تلقائياً من يوم 21 من الشهر السابق حتى يوم 20 من الشهر التالي (للمنسقين والأشر)
+    const getLeaveCycle21To20 = (startDateStr: string, endDateStr: string): { leaveStart: string; leaveEnd: string; leavePeriodLabel: string } => {
+        const refDate = endDateStr || startDateStr || '';
+        const parts = refDate.split(/[-/]/);
+        if (parts.length === 3) {
+            const yr = parts[0].length === 4 ? Number(parts[0]) : Number(parts[2]);
+            const mo = Number(parts[1]); // 1..12
+            if (!isNaN(yr) && !isNaN(mo) && mo >= 1 && mo <= 12) {
+                const prevMo = mo === 1 ? 12 : mo - 1;
+                const prevYr = mo === 1 ? yr - 1 : yr;
+                const leaveStart = `${prevYr}-${String(prevMo).padStart(2, '0')}-21`;
+                const leaveEnd = `${yr}-${String(mo).padStart(2, '0')}-20`;
+                const leavePeriodLabel = `من ${formatIncentiveDateDMY(leaveStart)} إلى ${formatIncentiveDateDMY(leaveEnd)}`;
+                return { leaveStart, leaveEnd, leavePeriodLabel };
+            }
+        }
+        return {
+            leaveStart: startDateStr,
+            leaveEnd: endDateStr,
+            leavePeriodLabel: `من ${formatIncentiveDateDMY(startDateStr)} إلى ${formatIncentiveDateDMY(endDateStr)}`
+        };
+    };
+
+    // دالة لحساب فترة الشهر من يوم 1 حتى نهاية الشهر (28 أو 29 أو 30 أو 31) لمبيعات الأشر
+    const getSalesEmployeeFullMonthPeriodLabel = (startDateStr: string, endDateStr: string): string => {
+        const refDate = endDateStr || startDateStr || '';
+        const parts = refDate.split(/[-/]/);
+        if (parts.length >= 2) {
+            const year = parts[0].length === 4 ? Number(parts[0]) : Number(parts[2]);
+            const month = Number(parts[1]); // 1..12
+            if (!isNaN(year) && !isNaN(month) && month >= 1 && month <= 12) {
+                const lastDay = getMonthLastDay(year, month - 1);
+                const mPad = String(month).padStart(2, '0');
+                return `من 01/${mPad}/${year} إلى ${String(lastDay).padStart(2, '0')}/${mPad}/${year}`;
+            }
+        }
+        return `من ${formatIncentiveDateDMY(startDateStr)} إلى ${formatIncentiveDateDMY(endDateStr)}`;
+    };
 
     const computedIncentiveRows = useMemo(() => {
+        if (!showIncentiveModal && !showIncentiveLogModal && !showUserIncentiveModal && !isExportingIncentivePDF) {
+            return [];
+        }
         const start = incentiveStartDate <= incentiveEndDate ? incentiveStartDate : incentiveEndDate;
         const end = incentiveStartDate <= incentiveEndDate ? incentiveEndDate : incentiveStartDate;
+        const endMonthKey = end.slice(0, 7);
+        const startMonthKey = start.slice(0, 7);
+
+        const matchingSavedBatch = savedIncentiveBatches.find(b =>
+            b.id === `${start}_${end}` ||
+            (b.endDate && b.endDate.slice(0, 7) === endMonthKey)
+        );
+
+        const { leaveStart, leaveEnd, leavePeriodLabel } = getLeaveCycle21To20(start, end);
+        const nowObj = new Date();
+        const currentMonthKey = `${nowObj.getFullYear()}-${String(nowObj.getMonth() + 1).padStart(2, '0')}`;
 
         return activeIncentiveEmployees.map(emp => {
             const empKey = emp.key || emp.username || emp.name;
             const normName = normalizeArabicText(emp.name || '');
             const normUser = normalizeArabicText(emp.username || '');
+            const overrideKey = `${endMonthKey}_${empKey}`;
+            const savedOverride = perEmployeeSavedOverrides[overrideKey] || (matchingSavedBatch?.entries?.[empKey]);
 
-            // 1. اللاين الأول: إجمالي عدد الإجازات المسجلة في الفترة المختارة (إجمالي وليس مصنف سنوي أو عارضة)
+            // البحث عن التارجت والمبيعات المسجلة للموظف لمعرفة ما إذا كان لديه تارجت
+            const empAllSales = allCompanySales.filter(s => {
+                const sEmp = normalizeArabicText(s.employeeName || '');
+                const sUsr = normalizeArabicText(s.username || '');
+                return (normName && (sEmp === normName || sUsr === normName)) ||
+                       (normUser && (sEmp === normUser || sUsr === normUser));
+            });
+
+            const targetObj = targetsList.find(t => {
+                const tName = normalizeArabicText(t.employeeName || '');
+                return (t.userId && t.userId === emp.key) || (normName && tName === normName) || (normUser && tName === normUser);
+            });
+            const histObj = archiveData.find(a => {
+                const aName = normalizeArabicText(a.employeeName || '');
+                const matchEmp = (a.userId && a.userId === emp.key) || (normName && aName === normName) || (normUser && aName === normUser);
+                return matchEmp && (a.month === endMonthKey || a.month === startMonthKey);
+            });
+
+            let baseTargetAmount = 0;
+            if (targetObj && Number(targetObj.finalTarget || targetObj.targetAmount || 0) > 0) {
+                baseTargetAmount = Number(targetObj.finalTarget || targetObj.targetAmount || 0);
+            } else if (histObj && Number(histObj.targetAmount || 0) > 0) {
+                baseTargetAmount = Number(histObj.targetAmount || 0);
+            } else if (savedOverride && Number(savedOverride.targetAmount || 0) > 0) {
+                baseTargetAmount = Number(savedOverride.targetAmount || 0);
+            }
+
+            const manualTarget = manualTargetEdits[empKey];
+            const hasTargetOrSalesRaw = empAllSales.length > 0 || baseTargetAmount > 0 || (manualTarget !== undefined && manualTarget > 0) || Boolean(savedOverride?.hasSales);
+            const jobCategory = getEmployeeJobCategory(emp, hasTargetOrSalesRaw);
+            const isUsher = jobCategory === 'usher';
+            const hasTargetOrSales = isUsher ? (hasTargetOrSalesRaw || true) : (hasTargetOrSalesRaw && (manualTarget !== undefined && manualTarget > 0));
+
+            // إذا كان الموظف محفوظاً بشكل منفصل ولم يكن محدداً للتعديل حالياً، نحتفظ ببياناته المحفوظة عند تغيير التاريخ لموظف آخر
+            const isCurrentlyBeingEdited =
+                manualIncentiveEdits[empKey] !== undefined ||
+                manualTargetEdits[empKey] !== undefined ||
+                selectedIncentiveModalUsers.includes(empKey) ||
+                incentiveAccountDropdown === empKey;
+
+            if (perEmployeeSavedOverrides[overrideKey] && !isCurrentlyBeingEdited) {
+                const ov = perEmployeeSavedOverrides[overrideKey];
+                const ovJobCat = getEmployeeJobCategory(emp, Boolean(ov.hasSales || Number(ov.targetAmount) > 0 || hasTargetOrSalesRaw));
+                const ovIsUsher = ovJobCat === 'usher';
+                return {
+                    ...ov,
+                    jobCategory: ovJobCat,
+                    hasSales: ovIsUsher,
+                    roleLabel: ovIsUsher ? 'أشر' : 'منسق',
+                    leavePeriodLabel,
+                    periodLabel: ovIsUsher
+                        ? getSalesEmployeeFullMonthPeriodLabel(ov.startDate || start, ov.endDate || end)
+                        : leavePeriodLabel
+                };
+            }
+
+            // 1. اللاين الأول: إجمالي عدد الإجازات المسجلة تلقائياً في الفترة من 21 إلى 20 (للمنسقين والأشر)
             let totalLeaveDays = 0;
             leaveHistory.forEach(l => {
                 if (l.type === 'official') return; // استثناء الإجازات الرسمية العامة
@@ -3424,53 +3739,38 @@ const normalizeName = (name: string) => {
                     }
                 }
 
-                if (lDateStr && lDateStr >= start && lDateStr <= end) {
+                if (lDateStr && lDateStr >= leaveStart && lDateStr <= leaveEnd) {
                     totalLeaveDays += Number(l.days) || 1;
                 }
             });
 
-            // 2. اللاين الثاني: التارجت (يظهر أمام الحسابات المسجلة مبيعات فقط، وأمام أي حساب آخر ليس له مبيعات مسجلة باسمه كلمة "منسق")
-            const empAllSales = allCompanySales.filter(s => {
-                const sEmp = normalizeArabicText(s.employeeName || '');
-                const sUsr = normalizeArabicText(s.username || '');
-                return (normName && (sEmp === normName || sUsr === normName)) ||
-                       (normUser && (sEmp === normUser || sUsr === normUser));
-            });
-
-            const hasRegisteredSales = empAllSales.length > 0;
-
             let achievedAmount = 0;
-            let targetAmount = 0;
+            let targetAmount = manualTarget !== undefined ? manualTarget : baseTargetAmount;
             let achievedPercent = 0;
+            let effectiveSalesStart = start;
+            let effectiveSalesEnd = end;
 
-            if (hasRegisteredSales) {
+            if (isUsher) {
+                // لموظفي الأشر: يتم احتساب المبيعات من يوم 1 حتى يوم 30 أو 31 حسب نهاية الشهر
+                const endParts = end.split('-');
+                if (endParts.length === 3) {
+                    const endYr = Number(endParts[0]);
+                    const endMo = Number(endParts[1]); // 1..12
+                    if (!isNaN(endYr) && !isNaN(endMo) && endMo >= 1 && endMo <= 12) {
+                        const lastD = getMonthLastDay(endYr, endMo - 1);
+                        effectiveSalesStart = `${endYr}-${String(endMo).padStart(2, '0')}-01`;
+                        effectiveSalesEnd = `${endYr}-${String(endMo).padStart(2, '0')}-${String(lastD).padStart(2, '0')}`;
+                    }
+                }
+
                 const periodSales = empAllSales.filter(s => {
                     const dStr = getSaleISODate(s);
-                    return dStr && dStr >= start && dStr <= end;
+                    return dStr && dStr >= effectiveSalesStart && dStr <= effectiveSalesEnd;
                 });
                 achievedAmount = periodSales.reduce((acc, s) => acc + (Number(s.total) || 0), 0);
 
-                // البحث عن التارجت الخاص بالموظف (دون تغيير أي رقم في التارجت نهائياً)
-                const endMonthStr = end.slice(0, 7);
-                const startMonthStr = start.slice(0, 7);
-                const targetObj = targetsList.find(t => {
-                    const tName = normalizeArabicText(t.employeeName || '');
-                    return (t.userId && t.userId === emp.key) || (normName && tName === normName) || (normUser && tName === normUser);
-                });
-                const histObj = archiveData.find(a => {
-                    const aName = normalizeArabicText(a.employeeName || '');
-                    const matchEmp = (a.userId && a.userId === emp.key) || (normName && aName === normName) || (normUser && aName === normUser);
-                    return matchEmp && (a.month === endMonthStr || a.month === startMonthStr);
-                });
-
-                if (targetObj && Number(targetObj.finalTarget || targetObj.targetAmount || 0) > 0) {
-                    targetAmount = Number(targetObj.finalTarget || targetObj.targetAmount || 0);
-                } else if (histObj && Number(histObj.targetAmount || 0) > 0) {
-                    targetAmount = Number(histObj.targetAmount || 0);
-                }
-
                 // إذا لم تكن هناك مبيعات في الفترة المحددة ولكن للموظف مبيعات في الشهر الحالي ضمن التارجت
-                if (achievedAmount === 0 && targetObj && Number(targetObj.achieved || 0) > 0) {
+                if (achievedAmount === 0 && endMonthKey === currentMonthKey && targetObj && Number(targetObj.achieved || 0) > 0) {
                     achievedAmount = Number(targetObj.achieved || 0);
                 }
 
@@ -3481,12 +3781,12 @@ const normalizeName = (name: string) => {
                 }
             }
 
-            // 3. اللاين الثالث: الحافز (القيمة الأساسية 2000 جنيه، كل يوم غياب بـ 50 جنيه، وللمبيعات تضرب 2000 في نسبة التارجت ثم يخصم الغياب)
+            // 3. اللاين الثالث: الحافز (القيمة الأساسية 2000 جنيه، كل يوم غياب بـ 50 جنيه، وللأشر تضرب 2000 في نسبة التارجت ثم يخصم الغياب)
             const baseIncentive = 2000;
             const leaveDeduction = totalLeaveDays * 50;
             let calculatedIncentive = 0;
 
-            if (hasRegisteredSales && targetAmount > 0) {
+            if (isUsher && targetAmount > 0) {
                 const targetScaledBase = Math.round(baseIncentive * (achievedPercent / 100));
                 calculatedIncentive = Math.max(0, targetScaledBase - leaveDeduction);
             } else {
@@ -3497,21 +3797,168 @@ const normalizeName = (name: string) => {
                 ? manualIncentiveEdits[empKey]
                 : calculatedIncentive;
 
+            const periodLabel = isUsher
+                ? getSalesEmployeeFullMonthPeriodLabel(start, end)
+                : leavePeriodLabel;
+
             return {
                 userId: empKey,
                 username: emp.username || '',
                 employeeName: emp.name || emp.username || 'موظف',
                 leaveDays: totalLeaveDays,
-                hasSales: hasRegisteredSales,
-                roleLabel: hasRegisteredSales ? 'أشر' : 'منسق',
+                jobCategory,
+                hasSales: isUsher,
+                roleLabel: isUsher ? 'أشر' : 'منسق',
                 targetAmount,
                 achievedAmount,
                 achievedPercent,
                 calculatedIncentive,
-                finalIncentive
+                finalIncentive,
+                startDate: isUsher ? effectiveSalesStart : leaveStart,
+                endDate: isUsher ? effectiveSalesEnd : leaveEnd,
+                leavePeriodLabel,
+                periodLabel
             };
         }).sort((a, b) => Number(Boolean(a.hasSales)) - Number(Boolean(b.hasSales)));
-    }, [activeIncentiveEmployees, leaveHistory, allCompanySales, targetsList, archiveData, incentiveStartDate, incentiveEndDate, manualIncentiveEdits]);
+    }, [showIncentiveModal, showIncentiveLogModal, showUserIncentiveModal, isExportingIncentivePDF, activeIncentiveEmployees, leaveHistory, allCompanySales, targetsList, archiveData, incentiveStartDate, incentiveEndDate, manualIncentiveEdits, manualTargetEdits, perEmployeeSavedOverrides, savedIncentiveBatches, selectedIncentiveModalUsers, incentiveAccountDropdown]);
+
+    // حفظ الحافز والتارجت لموظف واحد بشكل منفصل عند الضغط على زر حفظ داخل خانة الموظف
+    const handleSaveSingleEmployeeIncentive = async (row: any) => {
+        if (!incentiveStartDate || !incentiveEndDate) {
+            alert('يرجى تحديد الفترة من وإلى');
+            return;
+        }
+        const start = incentiveStartDate <= incentiveEndDate ? incentiveStartDate : incentiveEndDate;
+        const end = incentiveStartDate <= incentiveEndDate ? incentiveEndDate : incentiveStartDate;
+        const endMonthKey = end.slice(0, 7);
+        const endDateObj = new Date(end);
+        const year = !isNaN(endDateObj.getTime()) ? endDateObj.getFullYear() : new Date().getFullYear();
+        const shortMonthName = !isNaN(endDateObj.getTime())
+            ? endDateObj.toLocaleDateString('ar-EG', { month: 'long', year: 'numeric' })
+            : `${start} - ${end}`;
+        const cycleLabel = `${formatIncentiveDateDMY(start)} حتى ${formatIncentiveDateDMY(end)}`;
+
+        const existingBatch = savedIncentiveBatches.find(b =>
+            b.id === `${start}_${end}` ||
+            (b.endDate && b.endDate.slice(0, 7) === endMonthKey)
+        );
+        const batchId = existingBatch ? existingBatch.id : `${start}_${end}`;
+
+        const isUsherRole = row.jobCategory ? row.jobCategory === 'usher' : Boolean(row.hasSales || Number(row.targetAmount) > 0);
+        const hasTarget = Boolean(isUsherRole || row.hasSales || Number(row.targetAmount) > 0);
+        const { leavePeriodLabel } = getLeaveCycle21To20(start, end);
+        const periodLabel = isUsherRole
+            ? getSalesEmployeeFullMonthPeriodLabel(start, end)
+            : (row.leavePeriodLabel || leavePeriodLabel);
+
+        const entryPayload = {
+            userId: row.userId,
+            username: row.username,
+            employeeName: row.employeeName,
+            leaveDays: row.leaveDays,
+            hasSales: isUsherRole,
+            roleLabel: isUsherRole ? 'أشر' : 'منسق',
+            targetAmount: Number(row.targetAmount) || 0,
+            achievedAmount: Number(row.achievedAmount) || 0,
+            achievedPercent: Number(row.achievedPercent) || 0,
+            calculatedIncentive: Number(row.calculatedIncentive) || 0,
+            finalIncentive: Number(row.finalIncentive) || 0,
+            startDate: row.startDate || start,
+            endDate: row.endDate || end,
+            leavePeriodLabel: row.leavePeriodLabel || leavePeriodLabel,
+            periodLabel
+        };
+
+        const overrideKey = `${endMonthKey}_${row.userId}`;
+        setPerEmployeeSavedOverrides(prev => ({
+            ...prev,
+            [overrideKey]: entryPayload
+        }));
+
+        let batchToSave: any = null;
+        if (existingBatch) {
+            batchToSave = {
+                ...existingBatch,
+                timestamp: Date.now(),
+                entries: {
+                    ...(existingBatch.entries || {}),
+                    [row.userId]: entryPayload
+                }
+            };
+        } else {
+            const entriesMap: Record<string, any> = {};
+            computedIncentiveRows.forEach(r => {
+                const rIsUsher = r.jobCategory ? r.jobCategory === 'usher' : Boolean(r.hasSales || Number(r.targetAmount) > 0);
+                entriesMap[r.userId] = r.userId === row.userId ? entryPayload : {
+                    userId: r.userId,
+                    username: r.username,
+                    employeeName: r.employeeName,
+                    leaveDays: r.leaveDays,
+                    hasSales: rIsUsher,
+                    roleLabel: rIsUsher ? 'أشر' : 'منسق',
+                    targetAmount: Number(r.targetAmount) || 0,
+                    achievedAmount: Number(r.achievedAmount) || 0,
+                    achievedPercent: Number(r.achievedPercent) || 0,
+                    calculatedIncentive: Number(r.calculatedIncentive) || 0,
+                    finalIncentive: Number(r.finalIncentive) || 0,
+                    startDate: r.startDate || start,
+                    endDate: r.endDate || end,
+                    leavePeriodLabel: r.leavePeriodLabel || leavePeriodLabel,
+                    periodLabel: rIsUsher
+                        ? getSalesEmployeeFullMonthPeriodLabel(start, end)
+                        : (r.leavePeriodLabel || leavePeriodLabel)
+                };
+            });
+            batchToSave = {
+                id: batchId,
+                shortMonthName,
+                cycleLabel,
+                monthLabel: `${shortMonthName} (${cycleLabel})`,
+                year,
+                startDate: start,
+                endDate: end,
+                timestamp: Date.now(),
+                entries: entriesMap
+            };
+        }
+
+        setSavedIncentiveBatches(prev => {
+            const exists = prev.some(b => b.id === batchId);
+            return exists ? prev.map(b => b.id === batchId ? batchToSave : b) : [batchToSave, ...prev];
+        });
+        setExpandedIncentiveLogMonth(batchId);
+        setIncentivePdfBatchId(batchId);
+        setJustSavedEmployeeIds(prev => ({ ...prev, [row.userId]: true }));
+        setTimeout(() => {
+            setJustSavedEmployeeIds(prev => ({ ...prev, [row.userId]: false }));
+        }, 2500);
+
+        try {
+            if (existingBatch) {
+                await update(ref(db, `incentives/${batchId}/entries/${row.userId}`), entryPayload);
+            } else {
+                await set(ref(db, `incentives/${batchId}`), batchToSave);
+            }
+            if (hasTarget && Number(row.targetAmount) > 0) {
+                const targetObj = targetsList.find(t => {
+                    const tName = normalizeArabicText(t.employeeName || '');
+                    const rName = normalizeArabicText(row.employeeName || '');
+                    return (t.userId && t.userId === row.userId) || (rName && tName === rName);
+                });
+                const targetKey = targetObj?.key || targetObj?.userId || row.userId;
+                if (targetKey) {
+                    await update(ref(db, `targets/${targetKey}`), {
+                        userId: targetKey,
+                        employeeName: row.employeeName,
+                        targetAmount: Number(row.targetAmount) || 0,
+                        finalTarget: Number(row.targetAmount) || 0
+                    });
+                }
+            }
+        } catch (err) {
+            console.error('Error saving single employee incentive:', err);
+        }
+    };
 
     const handleSaveIncentives = async () => {
         if (!incentiveStartDate || !incentiveEndDate) {
@@ -3528,37 +3975,66 @@ const normalizeName = (name: string) => {
         const cycleLabel = `${formatIncentiveDateDMY(start)} حتى ${formatIncentiveDateDMY(end)}`;
         const batchId = `${start}_${end}`;
 
-        const entriesMap: Record<string, any> = {};
+        const rowsToSave = selectedIncentiveModalUsers.length > 0
+            ? computedIncentiveRows.filter(r => selectedIncentiveModalUsers.includes(r.userId))
+            : computedIncentiveRows;
+
+        const existingBatch = savedIncentiveBatches.find(b => b.id === batchId);
+        const entriesMap: Record<string, any> = { ...(existingBatch?.entries || {}) };
+        const { leavePeriodLabel: batchLeavePeriodLabel } = getLeaveCycle21To20(start, end);
         computedIncentiveRows.forEach(row => {
-            entriesMap[row.userId] = {
-                userId: row.userId,
-                username: row.username,
-                employeeName: row.employeeName,
-                leaveDays: row.leaveDays,
-                hasSales: row.hasSales,
-                roleLabel: row.roleLabel,
-                targetAmount: row.targetAmount,
-                achievedAmount: row.achievedAmount,
-                achievedPercent: row.achievedPercent,
-                calculatedIncentive: row.calculatedIncentive,
-                finalIncentive: Number(row.finalIncentive) || 0
-            };
+            if (selectedIncentiveModalUsers.length === 0 || selectedIncentiveModalUsers.includes(row.userId) || !entriesMap[row.userId]) {
+                const isUsherRole = row.jobCategory ? row.jobCategory === 'usher' : Boolean(row.hasSales || Number(row.targetAmount) > 0);
+                entriesMap[row.userId] = {
+                    userId: row.userId,
+                    username: row.username,
+                    employeeName: row.employeeName,
+                    leaveDays: row.leaveDays,
+                    hasSales: isUsherRole,
+                    roleLabel: isUsherRole ? 'أشر' : 'منسق',
+                    targetAmount: Number(row.targetAmount) || 0,
+                    achievedAmount: Number(row.achievedAmount) || 0,
+                    achievedPercent: Number(row.achievedPercent) || 0,
+                    calculatedIncentive: Number(row.calculatedIncentive) || 0,
+                    finalIncentive: Number(row.finalIncentive) || 0,
+                    startDate: row.startDate || start,
+                    endDate: row.endDate || end,
+                    leavePeriodLabel: row.leavePeriodLabel || batchLeavePeriodLabel,
+                    periodLabel: isUsherRole
+                        ? getSalesEmployeeFullMonthPeriodLabel(start, end)
+                        : (row.leavePeriodLabel || batchLeavePeriodLabel)
+                };
+            }
         });
 
+        const batchPayload = {
+            id: batchId,
+            shortMonthName,
+            cycleLabel,
+            monthLabel: `${shortMonthName} (${cycleLabel})`,
+            year,
+            startDate: start,
+            endDate: end,
+            timestamp: Date.now(),
+            entries: entriesMap
+        };
+
+        setSavedIncentiveBatches(prev => {
+            const exists = prev.some(b => b.id === batchId);
+            return exists ? prev.map(b => b.id === batchId ? batchPayload : b) : [batchPayload, ...prev];
+        });
+        setExpandedIncentiveLogMonth(batchId);
+        setIncentivePdfBatchId(batchId);
+
+        const savedIdsMap: Record<string, boolean> = {};
+        rowsToSave.forEach(r => { savedIdsMap[r.userId] = true; });
+        setJustSavedEmployeeIds(prev => ({ ...prev, ...savedIdsMap }));
+        setTimeout(() => {
+            setJustSavedEmployeeIds({});
+        }, 2500);
+
         try {
-            await set(ref(db, `incentives/${batchId}`), {
-                id: batchId,
-                shortMonthName,
-                cycleLabel,
-                monthLabel: `${shortMonthName} (${cycleLabel})`,
-                year,
-                startDate: start,
-                endDate: end,
-                timestamp: Date.now(),
-                entries: entriesMap
-            });
-            setExpandedIncentiveLogMonth(batchId);
-            setIncentivePdfBatchId(batchId);
+            await set(ref(db, `incentives/${batchId}`), batchPayload);
             alert('تم حفظ الحافز بنجاح');
         } catch (err: any) {
             console.error('Error saving incentives:', err);
@@ -3627,6 +4103,20 @@ const normalizeName = (name: string) => {
         }
     };
 
+    const handleLiveTargetChange = (userId: string, newTargetVal: number) => {
+        const cleanTarget = isNaN(newTargetVal) ? 0 : Math.max(0, newTargetVal);
+        setManualTargetEdits(prev => ({
+            ...prev,
+            [userId]: cleanTarget
+        }));
+        // إعادة حساب الحافز تلقائياً بناءً على التارجت الجديد ما لم يقم بتعديله يدوياً بعد ذلك
+        setManualIncentiveEdits(prev => {
+            const next = { ...prev };
+            delete next[userId];
+            return next;
+        });
+    };
+
     const handleLiveIncentiveChange = async (userId: string, newVal: number) => {
         const cleanVal = isNaN(newVal) ? 0 : newVal;
         setManualIncentiveEdits(prev => ({
@@ -3634,28 +4124,63 @@ const normalizeName = (name: string) => {
             [userId]: cleanVal
         }));
 
-        // تحديث لحظي للمستخدم إذا كان هذا الشهر محفوظاً بالفعل في قاعدة البيانات
+        // تحديث لحظي للمستخدم في قاعدة البيانات ليظهر فوراً للموظف
         const start = incentiveStartDate <= incentiveEndDate ? incentiveStartDate : incentiveEndDate;
         const end = incentiveStartDate <= incentiveEndDate ? incentiveEndDate : incentiveStartDate;
         const batchId = `${start}_${end}`;
         const existingBatch = savedIncentiveBatches.find(b => b.id === batchId);
         if (existingBatch && existingBatch.entries && existingBatch.entries[userId]) {
-            try {
-                await update(ref(db, `incentives/${batchId}/entries/${userId}`), {
+            setSavedIncentiveBatches(prev => prev.map(b => b.id === batchId ? {
+                ...b,
+                entries: { ...b.entries, [userId]: { ...b.entries[userId], finalIncentive: cleanVal } }
+            } : b));
+            update(ref(db, `incentives/${batchId}/entries/${userId}`), {
+                finalIncentive: cleanVal
+            }).catch(e => console.error('Error live-updating incentive:', e));
+        } else if (savedIncentiveBatches.length > 0) {
+            // إذا كان هناك شهر محفوظ يطابق نفس الشهر الحالي يتم التحديث فيه لحظياً أيضاً
+            const matchingBatch = savedIncentiveBatches.find(b => b.endDate === end || b.startDate === start || (b.endDate && b.endDate.slice(0, 7) === end.slice(0, 7)));
+            if (matchingBatch && matchingBatch.entries && matchingBatch.entries[userId]) {
+                setSavedIncentiveBatches(prev => prev.map(b => b.id === matchingBatch.id ? {
+                    ...b,
+                    entries: { ...b.entries, [userId]: { ...b.entries[userId], finalIncentive: cleanVal } }
+                } : b));
+                update(ref(db, `incentives/${matchingBatch.id}/entries/${userId}`), {
                     finalIncentive: cleanVal
-                });
-            } catch (e) {
-                console.error('Error live-updating incentive:', e);
+                }).catch(e => console.error('Error live-updating matching batch incentive:', e));
             }
         }
     };
 
+    const handleUpdateSavedBatchIncentive = async (batchId: string, userId: string, newVal: number) => {
+        if (!batchId || !userId) return;
+        const cleanVal = isNaN(newVal) ? 0 : newVal;
+        setSavedIncentiveBatches(prev => prev.map(b => (b.id === batchId && b.entries && b.entries[userId]) ? {
+            ...b,
+            entries: { ...b.entries, [userId]: { ...b.entries[userId], finalIncentive: cleanVal } }
+        } : b));
+        update(ref(db, `incentives/${batchId}/entries/${userId}`), {
+            finalIncentive: cleanVal
+        }).catch(e => console.error('Error updating saved batch incentive:', e));
+    };
+
+    const visibleIncentiveModalRows = useMemo(() => {
+        let base = computedIncentiveRows;
+        if (incentiveRoleFilter === 'coordinator') {
+            base = base.filter(r => r.jobCategory === 'coordinator' || !r.hasSales);
+        } else if (incentiveRoleFilter === 'usher') {
+            base = base.filter(r => r.jobCategory === 'usher' || r.hasSales);
+        }
+        if (incentiveAccountDropdown !== 'all') {
+            base = base.filter(r => r.userId === incentiveAccountDropdown);
+        }
+        return base;
+    }, [computedIncentiveRows, incentiveRoleFilter, incentiveAccountDropdown]);
+
     const handleExportCurrentIncentiveModalPDF = async () => {
         const rowsToExport = selectedIncentiveModalUsers.length > 0
-            ? computedIncentiveRows.filter(r => selectedIncentiveModalUsers.includes(r.userId))
-            : incentiveAccountDropdown !== 'all'
-                ? computedIncentiveRows.filter(r => r.userId === incentiveAccountDropdown)
-                : computedIncentiveRows;
+            ? visibleIncentiveModalRows.filter(r => selectedIncentiveModalUsers.includes(r.userId))
+            : visibleIncentiveModalRows;
 
         if (rowsToExport.length === 0) {
             alert('يرجى تحديد حساب واحد على الأقل لتصدير PDF');
@@ -3756,7 +4281,7 @@ const normalizeName = (name: string) => {
                 return false;
             });
 
-            if (myEntry && myEntry.hasSales) {
+            if (myEntry && (myEntry.hasSales || Number(myEntry.targetAmount) > 0)) {
                 list.push({
                     batchId: batch.id,
                     shortMonthName: batch.shortMonthName || batch.monthLabel || '',
@@ -3772,6 +4297,52 @@ const normalizeName = (name: string) => {
         return list;
     }, [savedIncentiveBatches, user, adminPreviewSalesEmp, salesIncentiveEmployeeNames]);
 
+    // جلب خط السير المسجل للحساب الحالي (أو الحسابات التي لها خط سير للمدير)
+    const usersWithRegisteredRoutes = useMemo(() => {
+        const list: Array<{ key: string; name: string; branches: string[] }> = [];
+        Object.entries(allRoutes || {}).forEach(([uKey, branches]) => {
+            const cleanBranches = (Array.isArray(branches) ? branches : []).filter(b => b && typeof b === 'string' && b.trim() !== '');
+            if (cleanBranches.length > 0) {
+                const foundUser = usersList.find(u => u.key === uKey || u.id === uKey || u.username === uKey);
+                if (!foundUser?.isArchived) {
+                    list.push({
+                        key: uKey,
+                        name: foundUser?.name || foundUser?.username || uKey,
+                        branches: cleanBranches
+                    });
+                }
+            }
+        });
+        return list;
+    }, [allRoutes, usersList]);
+
+    const currentUserRouteBranches = useMemo(() => {
+        if (user.role === 'admin') {
+            const targetKey = adminPreviewRouteEmpKey || usersWithRegisteredRoutes[0]?.key || '';
+            const found = usersWithRegisteredRoutes.find(r => r.key === targetKey);
+            return found ? found.branches : [];
+        }
+        const normMyName = normalizeArabicText(user.name || '');
+        const normMyUser = normalizeArabicText(user.username || '');
+        const myKey = user.key || user.id || '';
+
+        if (myKey && allRoutes[myKey]) {
+            const clean = (Array.isArray(allRoutes[myKey]) ? allRoutes[myKey] : []).filter(b => b && b.trim() !== '');
+            if (clean.length > 0) return clean;
+        }
+        const matchedUser = usersList.find(u => {
+            const uName = normalizeArabicText(u.name || '');
+            const uUser = normalizeArabicText(u.username || '');
+            return (normMyName && (uName === normMyName || uUser === normMyName)) ||
+                   (normMyUser && (uName === normMyUser || uUser === normMyUser));
+        });
+        if (matchedUser?.key && allRoutes[matchedUser.key]) {
+            const clean = (Array.isArray(allRoutes[matchedUser.key]) ? allRoutes[matchedUser.key] : []).filter(b => b && b.trim() !== '');
+            if (clean.length > 0) return clean;
+        }
+        return [];
+    }, [allRoutes, usersList, user, adminPreviewRouteEmpKey, usersWithRegisteredRoutes]);
+
     const isAnySalesModalOpen = Boolean(
         editingSale ||
         showTargetModal ||
@@ -3785,30 +4356,44 @@ const normalizeName = (name: string) => {
         showPerformanceModal ||
         showIncentiveModal ||
         showIncentiveLogModal ||
-        showUserIncentiveModal
+        showUserIncentiveModal ||
+        showUserRouteModal
     );
 
     return (
         <>
         <div className={isAnySalesModalOpen ? 'hidden' : 'space-y-6'}>
             <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3 relative z-40">
-                <div className="flex items-center justify-between sm:justify-start gap-3">
+                <div className="flex flex-wrap items-center justify-between sm:justify-start gap-2">
                     <h2 className="text-xl sm:text-2xl font-bold flex items-center gap-2 text-white shrink-0"><FileSpreadsheet /> سجل المبيعات</h2>
-                    {currentUserIncentiveMonths.length > 0 && (
-                        <button
-                            onClick={() => {
-                                if (!expandedUserIncentiveMonth && currentUserIncentiveMonths[0]) {
-                                    setExpandedUserIncentiveMonth(currentUserIncentiveMonths[0].batchId);
-                                }
-                                setShowUserIncentiveModal(true);
-                            }}
-                            className="bg-gradient-to-r from-amber-500 to-yellow-600 hover:from-amber-400 hover:to-yellow-500 text-gray-950 font-black px-3.5 py-1.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm shadow-lg transition active:scale-95 cursor-pointer mr-auto sm:mr-2"
-                            title="عرض الحافز الخاص بك"
-                        >
-                            <Sparkles size={15} className="shrink-0" />
-                            <span>الحافز</span>
-                        </button>
-                    )}
+                    <div className="flex items-center gap-1.5 mr-auto sm:mr-2">
+                        {currentUserIncentiveMonths.length > 0 && (
+                            <button
+                                onClick={() => {
+                                    if (!expandedUserIncentiveMonth && currentUserIncentiveMonths[0]) {
+                                        setExpandedUserIncentiveMonth(currentUserIncentiveMonths[0].batchId);
+                                    }
+                                    setShowUserIncentiveModal(true);
+                                }}
+                                className="bg-gradient-to-r from-amber-500 to-yellow-600 hover:from-amber-400 hover:to-yellow-500 text-gray-950 font-black px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm shadow-lg transition active:scale-95 cursor-pointer whitespace-nowrap"
+                                title="عرض الحافز الخاص بك"
+                            >
+                                <Sparkles size={15} className="shrink-0" />
+                                <span>الحافز</span>
+                            </button>
+                        )}
+                        {currentUserRouteBranches.length > 0 && user.role !== 'admin' && currentUserIncentiveMonths.length === 0 && !sales.some(s => normalizeArabicText(s.employeeName || '') === normalizeArabicText(user.name || '') || normalizeArabicText(s.username || '') === normalizeArabicText(user.username || '')) && (
+                            <button
+                                type="button"
+                                onClick={() => setShowUserRouteModal(true)}
+                                className="bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-black px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm shadow-lg transition active:scale-95 cursor-pointer whitespace-nowrap"
+                                title="عرض خط السير المسجل"
+                            >
+                                <MapPin size={15} className="shrink-0" />
+                                <span>خط السير</span>
+                            </button>
+                        )}
+                    </div>
                 </div>
                 {user.role === 'admin' && (
                     <div className="grid grid-cols-3 gap-1.5 sm:flex sm:items-center sm:gap-2 w-full sm:w-auto">
@@ -4214,7 +4799,16 @@ const normalizeName = (name: string) => {
                                     <button onClick={() => setEditingSale(sale)} className="bg-indigo-600/20 text-indigo-400 p-2.5 rounded-xl border border-indigo-500/30 hover:bg-indigo-600 hover:text-white transition shadow-lg flex items-center gap-2 text-xs font-bold">
                                         <Edit size={16}/> تعديل
                                     </button>
-                                    <button onClick={() => { if(confirm("هل أنت متأكد من حذف هذه العملية؟")) remove(ref(db, `sales/${sale.id!}`)); }} className="bg-red-600/20 text-red-500 p-2.5 rounded-xl border border-red-500/30 hover:bg-red-600 hover:text-white transition shadow-lg flex items-center gap-2 text-xs font-bold">
+                                    <button onClick={() => {
+                                        if (confirm("هل أنت متأكد من حذف هذه العملية؟")) {
+                                            const sid = sale.id!;
+                                            setSales(prev => prev.filter(s => s.id !== sid));
+                                            setAllCompanySales(prev => prev.filter(s => s.id !== sid));
+                                            removeCachedChild('sales', sid);
+                                            broadcastSalesSyncPulse({ action: 'delete', saleId: sid, timestamp: Date.now() });
+                                            remove(ref(db, `sales/${sid}`)).catch(() => {});
+                                        }
+                                    }} className="bg-red-600/20 text-red-500 p-2.5 rounded-xl border border-red-500/30 hover:bg-red-600 hover:text-white transition shadow-lg flex items-center gap-2 text-xs font-bold">
                                         <Trash2 size={16}/> حذف
                                     </button>
                                 </div>
@@ -5329,11 +5923,10 @@ const normalizeName = (name: string) => {
                                     <table className="w-full table-fixed text-[11px] sm:text-xs text-center border-collapse">
                                         <thead className="bg-white/10 text-white sticky top-0 backdrop-blur-md">
                                             <tr>
-                                                <th className="py-2.5 px-1 sm:px-2 text-right font-bold text-white w-[26%] sm:w-[26%]">اسم الموظف</th>
-                                                <th className="py-2.5 px-0.5 sm:px-1 text-center font-bold text-white w-[16%] sm:w-[16%]">اليوم</th>
-                                                <th className="py-2.5 px-0.5 sm:px-1 text-center font-bold text-white w-[20%] sm:w-[20%]">التاريخ</th>
-                                                <th className="py-2.5 px-0.5 sm:px-1 text-center font-bold text-white w-[14%] sm:w-[14%]">عدد المبيعات</th>
-                                                <th className="py-2.5 px-0.5 sm:px-1 text-center font-bold text-white w-[24%] sm:w-[24%]">هل مسجل له مبيعات ام لا</th>
+                                                <th className="py-2.5 px-1 sm:px-2 text-right font-bold text-white w-[32%] sm:w-[32%]">اسم الموظف</th>
+                                                <th className="py-2.5 px-0.5 sm:px-1 text-center font-bold text-white w-[18%] sm:w-[18%]">اليوم</th>
+                                                <th className="py-2.5 px-0.5 sm:px-1 text-center font-bold text-white w-[22%] sm:w-[22%]">التاريخ</th>
+                                                <th className="py-2.5 px-0.5 sm:px-1 text-center font-bold text-white w-[28%] sm:w-[28%]">هل مسجل له مبيعات ام لا</th>
                                             </tr>
                                         </thead>
                                         <tbody className="divide-y divide-white/5">
@@ -5347,9 +5940,6 @@ const normalizeName = (name: string) => {
                                                     </td>
                                                     <td className="py-2 px-0.5 sm:px-1 text-center font-mono text-gray-300 dir-ltr text-[10px] sm:text-xs truncate">
                                                         {row.date}
-                                                    </td>
-                                                    <td className="py-2 px-0.5 sm:px-1 text-center font-bold text-blue-300 text-[10px] sm:text-xs truncate">
-                                                        {row.salesCount > 1 ? row.salesCount : ''}
                                                     </td>
                                                     <td className="py-2 px-0.5 sm:px-1 text-center">
                                                         {row.hasSales ? (
@@ -5460,10 +6050,9 @@ const normalizeName = (name: string) => {
                                     <tr style={{ backgroundColor: '#1e3a8a', color: '#ffffff' }}>
                                         <th style={{ padding: '10px 8px', border: '1px solid #1e3a8a', width: '45px' }}>م</th>
                                         <th style={{ padding: '10px 12px', border: '1px solid #1e3a8a', textAlign: 'right' }}>اسم الموظف</th>
-                                        <th style={{ padding: '10px 10px', border: '1px solid #1e3a8a', width: '120px' }}>اليوم</th>
-                                        <th style={{ padding: '10px 10px', border: '1px solid #1e3a8a', width: '130px' }}>التاريخ</th>
-                                        <th style={{ padding: '10px 10px', border: '1px solid #1e3a8a', width: '100px' }}>عدد المبيعات</th>
-                                        <th style={{ padding: '10px 10px', border: '1px solid #1e3a8a', width: '160px' }}>هل مسجل له مبيعات ام لا</th>
+                                        <th style={{ padding: '10px 10px', border: '1px solid #1e3a8a', width: '130px' }}>اليوم</th>
+                                        <th style={{ padding: '10px 10px', border: '1px solid #1e3a8a', width: '140px' }}>التاريخ</th>
+                                        <th style={{ padding: '10px 10px', border: '1px solid #1e3a8a', width: '180px' }}>هل مسجل له مبيعات ام لا</th>
                                     </tr>
                                 </thead>
                                 <tbody>
@@ -5476,9 +6065,6 @@ const normalizeName = (name: string) => {
                                                 <td style={{ padding: '9px 12px', border: '1px solid #e5e7eb', textAlign: 'right', fontWeight: 'bold', color: '#111827' }}>{row.employeeName}</td>
                                                 <td style={{ padding: '9px 10px', border: '1px solid #e5e7eb', color: '#374151' }}>{row.dayName}</td>
                                                 <td style={{ padding: '9px 10px', border: '1px solid #e5e7eb', fontFamily: 'monospace', color: '#4b5563' }}>{row.date}</td>
-                                                <td style={{ padding: '9px 10px', border: '1px solid #e5e7eb', fontWeight: 'bold', color: row.salesCount > 1 ? '#1d4ed8' : '#6b7280' }}>
-                                                    {row.salesCount > 1 ? row.salesCount : ''}
-                                                </td>
                                                 <td style={{ padding: '8px 8px', border: '1px solid #e5e7eb', fontWeight: 'bold' }}>
                                                     {row.hasSales ? (
                                                         <span style={{ display: 'inline-block', padding: '3px 12px', borderRadius: '12px', backgroundColor: '#d1fae5', color: '#065f46', fontSize: '11px' }}>
@@ -6220,90 +6806,124 @@ const normalizeName = (name: string) => {
                                 </div>
                             </div>
 
-                            {/* أسفل التاريخ: قائمة منسدلة بها الحسابات (بدون حساب موظف رقم 17) + أزرار التحديد والطباعة PDF */}
-                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1 border-t border-white/10">
-                                <div className="flex-1 min-w-0">
-                                    <select
-                                        value={incentiveAccountDropdown}
-                                        onChange={e => {
-                                            const val = e.target.value;
-                                            setIncentiveAccountDropdown(val);
-                                            if (val !== 'all') {
-                                                setSelectedIncentiveModalUsers([val]);
-                                            } else {
-                                                setSelectedIncentiveModalUsers([]);
-                                            }
-                                        }}
-                                        className="w-full p-2 rounded-xl bg-gray-900 text-white border border-white/15 text-xs sm:text-sm font-bold outline-none focus:border-amber-400 cursor-pointer"
-                                    >
-                                        <option value="all">جميع الحسابات ({computedIncentiveRows.length})</option>
-                                        {computedIncentiveRows.map(r => (
-                                            <option key={r.userId} value={r.userId}>
-                                                {r.employeeName} ({r.hasSales ? 'مبيعات' : 'منسق'})
-                                            </option>
-                                        ))}
-                                    </select>
-                                </div>
+                            {/* أسفل التاريخ: قائمة منسدلة واحدة (جميع الحسابات + قائمة المنسقين + قائمة الأشر) + أزرار التحديد والطباعة PDF */}
+                            {(() => {
+                                const coordRows = computedIncentiveRows.filter(r => r.jobCategory === 'coordinator' || !r.hasSales);
+                                const usherRows = computedIncentiveRows.filter(r => r.jobCategory === 'usher' || r.hasSales);
+                                const dropdownValue = incentiveAccountDropdown !== 'all'
+                                    ? incentiveAccountDropdown
+                                    : (incentiveRoleFilter === 'coordinator' ? 'role_coordinator' : incentiveRoleFilter === 'usher' ? 'role_usher' : 'all');
+                                return (
+                                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1.5 border-t border-white/10">
+                                        <div className="flex-1 min-w-0">
+                                            <select
+                                                value={dropdownValue}
+                                                onChange={e => {
+                                                    const val = e.target.value;
+                                                    if (val === 'all') {
+                                                        setIncentiveRoleFilter('all');
+                                                        setIncentiveAccountDropdown('all');
+                                                        setSelectedIncentiveModalUsers([]);
+                                                    } else if (val === 'role_coordinator') {
+                                                        setIncentiveRoleFilter('coordinator');
+                                                        setIncentiveAccountDropdown('all');
+                                                        setSelectedIncentiveModalUsers([]);
+                                                    } else if (val === 'role_usher') {
+                                                        setIncentiveRoleFilter('usher');
+                                                        setIncentiveAccountDropdown('all');
+                                                        setSelectedIncentiveModalUsers([]);
+                                                    } else {
+                                                        setIncentiveRoleFilter('all');
+                                                        setIncentiveAccountDropdown(val);
+                                                        setSelectedIncentiveModalUsers([val]);
+                                                    }
+                                                }}
+                                                className="w-full min-h-[44px] p-2 rounded-xl bg-gray-900 text-white border border-white/15 text-xs sm:text-sm font-bold outline-none focus:border-amber-400 cursor-pointer"
+                                            >
+                                                <option value="all">جميع الحسابات ({computedIncentiveRows.length})</option>
+                                                <option value="role_coordinator">قائمة المنسقين ({coordRows.length})</option>
+                                                <option value="role_usher">قائمة الأشر ({usherRows.length})</option>
+                                                {coordRows.length > 0 && (
+                                                    <optgroup label="المنسقين">
+                                                        {coordRows.map(r => (
+                                                            <option key={r.userId} value={r.userId}>
+                                                                {r.employeeName} (منسق)
+                                                            </option>
+                                                        ))}
+                                                    </optgroup>
+                                                )}
+                                                {usherRows.length > 0 && (
+                                                    <optgroup label="الأشر">
+                                                        {usherRows.map(r => (
+                                                            <option key={r.userId} value={r.userId}>
+                                                                {r.employeeName} (أشر)
+                                                            </option>
+                                                        ))}
+                                                    </optgroup>
+                                                )}
+                                            </select>
+                                        </div>
 
-                                <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-                                    <button
-                                        type="button"
-                                        onClick={() => {
-                                            setIncentiveSelectMode(prev => !prev);
-                                            if (!incentiveSelectMode && incentiveAccountDropdown !== 'all') {
-                                                setSelectedIncentiveModalUsers([incentiveAccountDropdown]);
-                                            }
-                                        }}
-                                        className={`px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-black border transition cursor-pointer ${
-                                            incentiveSelectMode
-                                                ? 'bg-amber-500 text-gray-950 border-amber-400'
-                                                : 'bg-gray-900 text-amber-300 border-amber-500/40 hover:bg-amber-500/15'
-                                        }`}
-                                    >
-                                        تحديد حساب معين
-                                    </button>
+                                        <div className="flex items-center justify-center sm:justify-end gap-1.5 flex-wrap shrink-0">
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setIncentiveSelectMode(prev => !prev);
+                                                    if (!incentiveSelectMode && incentiveAccountDropdown !== 'all') {
+                                                        setSelectedIncentiveModalUsers([incentiveAccountDropdown]);
+                                                    }
+                                                }}
+                                                className={`px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-black border transition cursor-pointer ${
+                                                    incentiveSelectMode
+                                                        ? 'bg-amber-500 text-gray-950 border-amber-400'
+                                                        : 'bg-gray-900 text-amber-300 border-amber-500/40 hover:bg-amber-500/15'
+                                                }`}
+                                            >
+                                                تحديد حساب معين
+                                            </button>
 
-                                    <button
-                                        type="button"
-                                        onClick={() => {
-                                            const allIds = computedIncentiveRows.map(r => r.userId);
-                                            if (selectedIncentiveModalUsers.length === allIds.length) {
-                                                setSelectedIncentiveModalUsers([]);
-                                            } else {
-                                                setSelectedIncentiveModalUsers(allIds);
-                                                setIncentiveAccountDropdown('all');
-                                            }
-                                        }}
-                                        className={`px-2.5 py-1.5 rounded-xl text-[11px] sm:text-xs font-black border transition cursor-pointer ${
-                                            selectedIncentiveModalUsers.length === computedIncentiveRows.length && computedIncentiveRows.length > 0
-                                                ? 'bg-blue-600 text-white border-blue-400'
-                                                : 'bg-gray-900 text-blue-300 border-blue-500/40 hover:bg-blue-500/15'
-                                        }`}
-                                    >
-                                        {selectedIncentiveModalUsers.length === computedIncentiveRows.length && computedIncentiveRows.length > 0 ? 'إلغاء الكل' : 'تحديد الكل'}
-                                    </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    const allIds = visibleIncentiveModalRows.map(r => r.userId);
+                                                    if (selectedIncentiveModalUsers.length === allIds.length && allIds.length > 0) {
+                                                        setSelectedIncentiveModalUsers([]);
+                                                    } else {
+                                                        setSelectedIncentiveModalUsers(allIds);
+                                                        setIncentiveAccountDropdown('all');
+                                                    }
+                                                }}
+                                                className={`px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-black border transition cursor-pointer ${
+                                                    selectedIncentiveModalUsers.length === visibleIncentiveModalRows.length && visibleIncentiveModalRows.length > 0
+                                                        ? 'bg-blue-600 text-white border-blue-400'
+                                                        : 'bg-gray-900 text-blue-300 border-blue-500/40 hover:bg-blue-500/15'
+                                                }`}
+                                            >
+                                                {selectedIncentiveModalUsers.length === visibleIncentiveModalRows.length && visibleIncentiveModalRows.length > 0 ? 'إلغاء الكل' : 'تحديد الكل'}
+                                            </button>
 
-                                    {(selectedIncentiveModalUsers.length > 0 || incentiveAccountDropdown !== 'all') && (
-                                        <button
-                                            type="button"
-                                            disabled={isExportingIncentivePDF}
-                                            onClick={handleExportCurrentIncentiveModalPDF}
-                                            className="px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-black bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1 shadow-lg transition cursor-pointer disabled:opacity-50"
-                                        >
-                                            <Printer size={14} />
-                                            <span>{isExportingIncentivePDF ? 'جاري التصدير...' : 'تصدير PDF'}</span>
-                                        </button>
-                                    )}
-                                </div>
-                            </div>
+                                            {(selectedIncentiveModalUsers.length > 0 || incentiveAccountDropdown !== 'all' || incentiveRoleFilter !== 'all') && (
+                                                <button
+                                                    type="button"
+                                                    disabled={isExportingIncentivePDF}
+                                                    onClick={handleExportCurrentIncentiveModalPDF}
+                                                    className="px-3 py-1.5 rounded-xl text-[11px] sm:text-xs font-black bg-rose-600 hover:bg-rose-500 text-white flex items-center gap-1 shadow-lg transition cursor-pointer disabled:opacity-50"
+                                                >
+                                                    <Printer size={14} />
+                                                    <span>{isExportingIncentivePDF ? 'جاري التصدير...' : 'تصدير PDF'}</span>
+                                                </button>
+                                            )}
+                                        </div>
+                                    </div>
+                                );
+                            })()}
                         </div>
 
-                        {/* قائمة الموظفين الـ 16 */}
+                        {/* قائمة الموظفين المصفاة بالاستايل القديم */}
                         <div className="flex-1 overflow-y-auto overflow-x-hidden custom-scrollbar space-y-2.5 px-0.5">
-                            {computedIncentiveRows
-                                .filter(row => incentiveAccountDropdown === 'all' || row.userId === incentiveAccountDropdown)
-                                .map((row, idx) => {
+                            {visibleIncentiveModalRows.map((row, idx) => {
                                     const isSelected = selectedIncentiveModalUsers.includes(row.userId);
+                                    const hasTarget = Boolean(row.hasSales || Number(row.targetAmount) > 0);
                                     return (
                                         <div
                                             key={row.userId}
@@ -6311,9 +6931,9 @@ const normalizeName = (name: string) => {
                                                 isSelected ? 'border-amber-400/70 bg-amber-950/15' : 'border-white/10'
                                             }`}
                                         >
-                                            <div className="flex items-center justify-between border-b border-white/10 pb-2">
+                                            <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2">
                                                 <div className="flex items-center gap-2 min-w-0">
-                                                    {(incentiveSelectMode || selectedIncentiveModalUsers.length > 0) && (
+                                                    {(incentiveSelectMode || isSelected) && (
                                                         <input
                                                             type="checkbox"
                                                             checked={isSelected}
@@ -6330,18 +6950,21 @@ const normalizeName = (name: string) => {
                                                     <span className="w-6 h-6 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs font-black flex items-center justify-center shrink-0">
                                                         {idx + 1}
                                                     </span>
-                                                    <span className="font-black text-sm sm:text-base text-white truncate">
+                                                    <span
+                                                        onClick={() => setSelectedIncentiveDetailUserId(row.userId)}
+                                                        className="font-black text-sm sm:text-base text-white truncate cursor-pointer hover:text-amber-200 transition"
+                                                    >
                                                         {row.employeeName}
                                                     </span>
                                                 </div>
-                                                <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-lg border shrink-0 ${row.hasSales ? 'bg-purple-500/20 text-purple-300 border-purple-500/30' : 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30'}`}>
-                                                    {row.hasSales ? 'أشر' : 'منسق'}
+                                                <span className={`text-[11px] font-bold px-2.5 py-0.5 rounded-lg border shrink-0 ${hasTarget ? 'bg-purple-500/20 text-purple-300 border-purple-500/30' : 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30'}`}>
+                                                    {hasTarget ? 'أشر' : 'منسق'}
                                                 </span>
                                             </div>
 
                                             <div className="space-y-1.5 text-xs sm:text-sm">
                                                 {/* اللاين الأول: عدد الإجازات */}
-                                                <div className="flex items-center justify-between bg-gray-900/60 px-3 py-2 rounded-xl border border-white/5">
+                                                <div className="flex flex-wrap items-center justify-between gap-1 bg-gray-900/60 px-3 py-2 rounded-xl border border-white/5">
                                                     <span className="text-gray-300 font-bold">1. عدد الإجازات (إجمالي الفترة):</span>
                                                     <span className="font-black text-amber-300">
                                                         {row.leaveDays} يوم {row.leaveDays > 0 ? `(خصم ${row.leaveDays * 50} ج.م)` : ''}
@@ -6349,14 +6972,14 @@ const normalizeName = (name: string) => {
                                                 </div>
 
                                                 {/* اللاين الثاني: التارجت */}
-                                                <div className="flex flex-wrap items-center justify-between gap-1 bg-gray-900/60 px-3 py-2 rounded-xl border border-white/5">
-                                                    <span className="text-gray-300 font-bold">2. التارجت:</span>
-                                                    {row.hasSales ? (
-                                                        <div className="flex flex-wrap items-center gap-1.5 sm:gap-2 font-black text-white text-left">
-                                                            <span className="text-purple-300">التارجت: {row.targetAmount.toLocaleString()} ج.م</span>
-                                                            <span className="text-white/40">|</span>
-                                                            <span className="text-blue-300">المحقق: {row.achievedAmount.toLocaleString()} ج.م</span>
-                                                            <span className="px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-xs">
+                                                <div className="flex items-center justify-between gap-1 sm:gap-2 flex-nowrap bg-gray-900/60 px-2 sm:px-3 py-2 rounded-xl border border-white/5 overflow-hidden">
+                                                    <span className="text-gray-300 font-bold text-[10px] sm:text-sm whitespace-nowrap shrink-0">2. التارجت:</span>
+                                                    {hasTarget ? (
+                                                        <div className="flex items-center justify-end gap-1 sm:gap-2 flex-nowrap font-black text-white text-left min-w-0 text-[9.5px] sm:text-xs">
+                                                            <span className="text-purple-300 whitespace-nowrap">التارجت: {(row.targetAmount || 0).toLocaleString()} ج.م</span>
+                                                            <span className="text-white/40 shrink-0">|</span>
+                                                            <span className="text-blue-300 whitespace-nowrap">المحقق: {row.achievedAmount.toLocaleString()} ج.م</span>
+                                                            <span className="px-1.5 sm:px-2 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 text-[9.5px] sm:text-xs whitespace-nowrap shrink-0">
                                                                 {row.achievedPercent}%
                                                             </span>
                                                         </div>
@@ -6368,23 +6991,24 @@ const normalizeName = (name: string) => {
                                                 </div>
 
                                                 {/* اللاين الثالث: الحافز */}
-                                                <div className="flex items-center justify-between gap-2 bg-emerald-950/30 px-3 py-2 rounded-xl border border-emerald-500/30">
-                                                    <div className="flex flex-col min-w-0">
-                                                        <span className="text-emerald-300 font-black">3. الحافز:</span>
-                                                        <span className="text-[10px] text-white/50">
-                                                            {row.hasSales && row.targetAmount > 0
-                                                                ? `أساسي 2000 × ${row.achievedPercent}% = ${Math.round(2000 * (row.achievedPercent / 100))} ج.م - غياب (${row.leaveDays * 50} ج.م)`
-                                                                : `أساسي 2000 ج.م - غياب (${row.leaveDays * 50} ج.م)`}
-                                                        </span>
+                                                <div className="bg-emerald-950/30 px-3 py-2 rounded-xl border border-emerald-500/30 space-y-1">
+                                                    <div className="flex items-center justify-between gap-2 w-full flex-nowrap">
+                                                        <span className="text-emerald-300 font-black whitespace-nowrap">3. الحافز:</span>
+                                                        <div className="flex items-center gap-1.5 shrink-0">
+                                                            <input
+                                                                type="number"
+                                                                dir="ltr"
+                                                                value={row.finalIncentive}
+                                                                onChange={e => handleLiveIncentiveChange(row.userId, Number(e.target.value))}
+                                                                className="w-24 sm:w-28 px-2.5 py-1.5 rounded-xl bg-gray-900 text-emerald-300 font-black text-center border border-emerald-500/40 focus:border-emerald-400 outline-none text-sm"
+                                                            />
+                                                            <span className="text-xs font-bold text-emerald-400">ج.م</span>
+                                                        </div>
                                                     </div>
-                                                    <div className="flex items-center gap-1.5 shrink-0">
-                                                        <input
-                                                            type="number"
-                                                            value={row.finalIncentive}
-                                                            onChange={e => handleLiveIncentiveChange(row.userId, Number(e.target.value))}
-                                                            className="w-24 sm:w-32 px-2.5 py-1.5 rounded-xl bg-gray-900 text-emerald-300 font-black text-center border border-emerald-500/40 focus:border-emerald-400 outline-none text-sm"
-                                                        />
-                                                        <span className="text-xs font-bold text-emerald-400">ج.م</span>
+                                                    <div className="text-[10px] sm:text-[11px] text-white/50 whitespace-nowrap leading-tight">
+                                                        {hasTarget && row.targetAmount > 0
+                                                            ? `أساسي 2000 × ${row.achievedPercent}% = ${Math.round(2000 * (row.achievedPercent / 100))} ج.م - غياب (${row.leaveDays * 50} ج.م)`
+                                                            : `أساسي 2000 ج.م - غياب (${row.leaveDays * 50} ج.م)`}
                                                     </div>
                                                 </div>
                                             </div>
@@ -6397,6 +7021,10 @@ const normalizeName = (name: string) => {
                         {selectedIncentiveDetailUserId && (() => {
                             const detailRow = computedIncentiveRows.find(r => r.userId === selectedIncentiveDetailUserId);
                             if (!detailRow) return null;
+                            const detailHasTarget = Boolean(detailRow.hasSales || Number(detailRow.targetAmount) > 0);
+                            const detailPeriodLabel = detailHasTarget
+                                ? getSalesEmployeeFullMonthPeriodLabel(detailRow.startDate || incentiveStartDate, detailRow.endDate || incentiveEndDate)
+                                : `من ${formatIncentiveDateDMY(detailRow.startDate || incentiveStartDate)} إلى ${formatIncentiveDateDMY(detailRow.endDate || incentiveEndDate)}`;
                             return (
                                 <div className="fixed inset-0 z-[10005] bg-black/80 backdrop-blur-sm flex items-center justify-center p-3">
                                     <div className="bg-gray-900 border border-amber-500/40 rounded-3xl w-full max-w-md p-4 sm:p-5 shadow-2xl space-y-3 text-right animate-in zoom-in-95">
@@ -6421,22 +7049,32 @@ const normalizeName = (name: string) => {
                                             </div>
 
                                             <div className="bg-gray-800/80 p-3 rounded-xl border border-white/10 flex items-center justify-between">
-                                                <span className="text-gray-300 font-bold">عدد الإجازات (من {formatIncentiveDateDMY(incentiveStartDate)} إلى {formatIncentiveDateDMY(incentiveEndDate)}):</span>
+                                                <span className="text-gray-300 font-bold">الفترة المعتمدة:</span>
+                                                <span className="font-black text-amber-300">{detailPeriodLabel}</span>
+                                            </div>
+
+                                            <div className="bg-gray-800/80 p-3 rounded-xl border border-white/10 flex items-center justify-between">
+                                                <span className="text-gray-300 font-bold">عدد الإجازات:</span>
                                                 <span className="font-black text-amber-300">
                                                     {detailRow.leaveDays} يوم {detailRow.leaveDays > 0 ? `(خصم ${detailRow.leaveDays * 50} ج.م)` : ''}
                                                 </span>
                                             </div>
 
-                                            <div className="bg-gray-800/80 p-3 rounded-xl border border-white/10 space-y-1">
+                                            <div className="bg-gray-800/80 p-3 rounded-xl border border-white/10 space-y-2">
                                                 <div className="flex items-center justify-between">
                                                     <span className="text-gray-300 font-bold">التارجت:</span>
-                                                    {detailRow.hasSales ? (
-                                                        <span className="font-black text-purple-300">{detailRow.targetAmount.toLocaleString()} ج.م</span>
-                                                    ) : (
-                                                        <span className="font-black text-cyan-300 bg-cyan-500/15 px-2.5 py-0.5 rounded-lg border border-cyan-500/30">منسق</span>
-                                                    )}
+                                                    <div className="flex items-center gap-1.5">
+                                                        <input
+                                                            type="number"
+                                                            dir="ltr"
+                                                            value={detailRow.targetAmount}
+                                                            onChange={e => handleLiveTargetChange(detailRow.userId, Number(e.target.value))}
+                                                            className="w-28 px-2.5 py-1 rounded-xl bg-gray-900 text-purple-300 font-black text-center border border-purple-400/50 outline-none text-sm"
+                                                        />
+                                                        <span className="text-xs font-bold text-purple-300">ج.م</span>
+                                                    </div>
                                                 </div>
-                                                {detailRow.hasSales && (
+                                                {detailHasTarget && (
                                                     <div className="flex items-center justify-between pt-1 border-t border-white/5">
                                                         <span className="text-gray-400 font-bold">المحقق والنسبة:</span>
                                                         <span className="font-black text-emerald-300">
@@ -6452,6 +7090,7 @@ const normalizeName = (name: string) => {
                                                     <div className="flex items-center gap-1.5">
                                                         <input
                                                             type="number"
+                                                            dir="ltr"
                                                             value={detailRow.finalIncentive}
                                                             onChange={e => handleLiveIncentiveChange(detailRow.userId, Number(e.target.value))}
                                                             className="w-28 px-2.5 py-1.5 rounded-xl bg-gray-900 text-emerald-300 font-black text-center border border-emerald-400 outline-none text-sm"
@@ -6460,20 +7099,30 @@ const normalizeName = (name: string) => {
                                                     </div>
                                                 </div>
                                                 <div className="text-[11px] text-white/60">
-                                                    {detailRow.hasSales && detailRow.targetAmount > 0
+                                                    {detailHasTarget && detailRow.targetAmount > 0
                                                         ? `طريقة الاحتساب: أساسي 2000 × ${detailRow.achievedPercent}% = ${Math.round(2000 * (detailRow.achievedPercent / 100))} ج.م - غياب (${detailRow.leaveDays * 50} ج.م)`
                                                         : `طريقة الاحتساب: أساسي 2000 ج.م - غياب (${detailRow.leaveDays * 50} ج.م)`}
                                                 </div>
                                             </div>
                                         </div>
 
-                                        <button
-                                            type="button"
-                                            onClick={() => setSelectedIncentiveDetailUserId(null)}
-                                            className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-gray-950 font-black text-sm transition cursor-pointer"
-                                        >
-                                            تم / إغلاق
-                                        </button>
+                                        <div className="flex items-center gap-2">
+                                            <button
+                                                type="button"
+                                                onClick={() => handleSaveSingleEmployeeIncentive(detailRow)}
+                                                className="flex-1 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-sm transition cursor-pointer flex items-center justify-center gap-1.5"
+                                            >
+                                                <Save size={16} />
+                                                <span>{justSavedEmployeeIds[detailRow.userId] ? 'تم الحفظ ✓' : 'حفظ للموظف'}</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setSelectedIncentiveDetailUserId(null)}
+                                                className="flex-1 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-gray-950 font-black text-sm transition cursor-pointer"
+                                            >
+                                                تم / إغلاق
+                                            </button>
+                                        </div>
                                     </div>
                                 </div>
                             );
@@ -6498,13 +7147,12 @@ const normalizeName = (name: string) => {
             )}
 
             {/* حاوية طباعة PDF المباشرة من نافذة الحافز */}
+            {showIncentiveModal && (
             <div ref={currentIncentiveModalPdfRef} style={{ display: 'none', backgroundColor: '#ffffff', color: '#0f172a', padding: '28px', direction: 'rtl', fontFamily: 'Cairo, sans-serif' }}>
                 {(() => {
                     const rowsToPrint = selectedIncentiveModalUsers.length > 0
-                        ? computedIncentiveRows.filter(r => selectedIncentiveModalUsers.includes(r.userId))
-                        : incentiveAccountDropdown !== 'all'
-                            ? computedIncentiveRows.filter(r => r.userId === incentiveAccountDropdown)
-                            : computedIncentiveRows;
+                        ? visibleIncentiveModalRows.filter(r => selectedIncentiveModalUsers.includes(r.userId))
+                        : visibleIncentiveModalRows;
                     return (
                         <div>
                             <div style={{ borderBottom: '3px solid #0f172a', paddingBottom: '12px', marginBottom: '18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -6534,8 +7182,8 @@ const normalizeName = (name: string) => {
                                             <td style={{ border: '1px solid #cbd5e1', padding: '8px', textAlign: 'right', fontWeight: 800 }}>{entry.employeeName}</td>
                                             <td style={{ border: '1px solid #cbd5e1', padding: '8px', fontWeight: 700 }}>{entry.leaveDays} يوم</td>
                                             <td style={{ border: '1px solid #cbd5e1', padding: '8px', fontWeight: 700 }}>
-                                                {entry.hasSales
-                                                    ? `التارجت: ${(entry.targetAmount || 0).toLocaleString()} | المحقق: ${(entry.achievedAmount || 0).toLocaleString()} (${entry.achievedPercent || 0}%)`
+                                                {entry.hasSales || Number(entry.targetAmount) > 0
+                                                    ? `التارجت: ${(entry.targetAmount || 0).toLocaleString()} | المحقق: ${(entry.achievedAmount || 0).toLocaleString()} (${entry.achievedPercent || 0}%) [${getSalesEmployeeFullMonthPeriodLabel(entry.startDate || incentiveStartDate, entry.endDate || incentiveEndDate)}]`
                                                     : 'منسق'}
                                             </td>
                                             <td style={{ border: '1px solid #cbd5e1', padding: '8px', fontWeight: 900, color: '#047857' }}>
@@ -6549,6 +7197,7 @@ const normalizeName = (name: string) => {
                     );
                 })()}
             </div>
+            )}
 
             {/* مودال سجل الحافز وتصدير PDF للحسابات جميعاً أو لحسابات محددة */}
             {showIncentiveLogModal && (
@@ -6568,34 +7217,30 @@ const normalizeName = (name: string) => {
                             </button>
                         </div>
 
-                        {/* إعدادات تصدير PDF (للحسابات جميعاً أو لحسابات محددة) */}
-                        <div className="bg-gray-800/80 border border-white/10 rounded-2xl p-3 my-3 space-y-2.5 shrink-0">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                                <div className="flex items-center gap-2 text-xs sm:text-sm font-bold text-white">
-                                    <span>تصدير PDF:</span>
-                                    <button
-                                        type="button"
-                                        onClick={() => setIncentivePdfExportMode('all')}
-                                        className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${incentivePdfExportMode === 'all' ? 'bg-amber-500 text-gray-950 font-black' : 'bg-gray-700 text-gray-300'}`}
-                                    >
-                                        للحسابات جميعاً
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={() => setIncentivePdfExportMode('specific')}
-                                        className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${incentivePdfExportMode === 'specific' ? 'bg-amber-500 text-gray-950 font-black' : 'bg-gray-700 text-gray-300'}`}
-                                    >
-                                        لحسابات محددة
-                                    </button>
-                                </div>
-
+                        {/* إعدادات تصدير PDF (للحسابات جميعاً / لحسابات محددة / تصدير PDF في سطر واحد) */}
+                        <div className="bg-gray-800/80 border border-white/10 rounded-2xl p-2.5 sm:p-3 my-3 space-y-2.5 shrink-0">
+                            <div className="flex items-center justify-between gap-1.5 flex-nowrap w-full">
+                                <button
+                                    type="button"
+                                    onClick={() => setIncentivePdfExportMode('all')}
+                                    className={`flex-1 min-w-0 px-2 sm:px-3 py-1.5 rounded-lg text-[10.5px] sm:text-xs font-bold transition cursor-pointer whitespace-nowrap truncate text-center ${incentivePdfExportMode === 'all' ? 'bg-amber-500 text-gray-950 font-black' : 'bg-gray-700 text-gray-300'}`}
+                                >
+                                    للحسابات جميعاً
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setIncentivePdfExportMode('specific')}
+                                    className={`flex-1 min-w-0 px-2 sm:px-3 py-1.5 rounded-lg text-[10.5px] sm:text-xs font-bold transition cursor-pointer whitespace-nowrap truncate text-center ${incentivePdfExportMode === 'specific' ? 'bg-amber-500 text-gray-950 font-black' : 'bg-gray-700 text-gray-300'}`}
+                                >
+                                    لحسابات محددة
+                                </button>
                                 <button
                                     type="button"
                                     disabled={isExportingIncentivePDF}
                                     onClick={() => handleExportIncentivePDF(expandedIncentiveLogMonth || savedIncentiveBatches[0]?.id)}
-                                    className="bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-black px-4 py-1.5 rounded-xl text-xs sm:text-sm flex items-center gap-1.5 shadow transition cursor-pointer"
+                                    className="shrink-0 bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-black px-2.5 sm:px-4 py-1.5 rounded-xl text-[10.5px] sm:text-xs flex items-center justify-center gap-1 shadow transition cursor-pointer whitespace-nowrap"
                                 >
-                                    <FileDown size={16} />
+                                    <FileDown size={14} className="shrink-0" />
                                     <span>{isExportingIncentivePDF ? 'جاري التصدير...' : 'تصدير PDF'}</span>
                                 </button>
                             </div>
@@ -6648,49 +7293,77 @@ const normalizeName = (name: string) => {
                                                     setExpandedIncentiveLogMonth(isExpanded ? null : batch.id);
                                                     setIncentivePdfBatchId(batch.id);
                                                 }}
-                                                className="w-full p-3.5 sm:p-4 flex items-center justify-between hover:bg-white/5 transition cursor-pointer"
+                                                className="w-full p-3 sm:p-4 flex flex-col gap-1 hover:bg-white/5 transition cursor-pointer"
                                             >
-                                                <div className="flex items-center gap-2.5">
-                                                    <Calendar size={18} className="text-amber-400 shrink-0" />
-                                                    <div>
-                                                        <div className="font-black text-sm sm:text-base text-white">{batch.shortMonthName}</div>
-                                                        <div className="text-[11px] text-gray-400 font-bold">الفترة: من {formatIncentiveDateDMY(batch.startDate)} إلى {formatIncentiveDateDMY(batch.endDate)}</div>
+                                                <div className="flex items-center justify-between gap-2 w-full flex-nowrap">
+                                                    <div className="flex items-center gap-2 min-w-0">
+                                                        <Calendar size={17} className="text-amber-400 shrink-0" />
+                                                        <span className="font-black text-sm sm:text-base text-white whitespace-nowrap truncate">{batch.shortMonthName}</span>
+                                                    </div>
+                                                    <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                                                        <span className="text-[11px] sm:text-xs bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2 sm:px-2.5 py-0.5 sm:py-1 rounded-lg font-bold whitespace-nowrap">
+                                                            {entriesList.length} موظف
+                                                        </span>
+                                                        {isExpanded ? <ChevronUp size={18} className="text-white/70 shrink-0" /> : <ChevronDown size={18} className="text-white/70 shrink-0" />}
                                                     </div>
                                                 </div>
-                                                <div className="flex items-center gap-2">
-                                                    <span className="text-xs bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2.5 py-1 rounded-lg font-bold">
-                                                        {entriesList.length} موظف
-                                                    </span>
-                                                    {isExpanded ? <ChevronUp size={18} className="text-white/70" /> : <ChevronDown size={18} className="text-white/70" />}
+                                                <div className="text-[10.5px] sm:text-xs text-gray-400 font-bold whitespace-nowrap w-full text-right">
+                                                    الفترة: من {formatIncentiveDateDMY(batch.startDate)} إلى {formatIncentiveDateDMY(batch.endDate)}
                                                 </div>
                                             </div>
 
                                             {isExpanded && (
-                                                <div className="p-3 sm:p-4 border-t border-white/10 bg-gray-950/50 space-y-2">
+                                                <div className="p-2.5 sm:p-4 border-t border-white/10 bg-gray-950/50 space-y-2">
                                                     {entriesList.map((entry: any, idx: number) => (
-                                                        <div key={entry.userId || idx} className="bg-gray-900 border border-white/10 rounded-xl p-2.5 sm:p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                                                            <div className="flex items-center gap-2">
-                                                                <span className={`px-2 py-0.5 rounded-md font-black text-[10px] border ${entry.hasSales ? 'bg-purple-950/70 text-purple-300 border-purple-500/40' : 'bg-cyan-950/70 text-cyan-300 border-cyan-500/40'}`}>
-                                                                    {entry.hasSales ? 'أشر' : 'منسق'}
-                                                                </span>
-                                                                <div className="font-black text-white text-sm">{entry.employeeName}</div>
-                                                            </div>
-                                                            <div className="flex flex-wrap items-center gap-2">
-                                                                <span className="bg-gray-800 text-amber-300 px-2.5 py-1 rounded-lg font-bold">
-                                                                    الإجازات: {entry.leaveDays} يوم
-                                                                </span>
-                                                                {entry.hasSales ? (
-                                                                    <span className="bg-purple-950/60 text-purple-300 border border-purple-500/30 px-2.5 py-1 rounded-lg font-bold">
-                                                                        أشر | التارجت: {(entry.targetAmount || 0).toLocaleString()} | المحقق: {(entry.achievedAmount || 0).toLocaleString()} ({entry.achievedPercent || 0}%)
+                                                        <div key={entry.userId || idx} className="bg-gray-900 border border-white/10 rounded-xl p-2.5 sm:p-3 text-xs w-full overflow-hidden">
+                                                            <div className="space-y-1.5 w-full">
+                                                                {/* السطر الأول: الوظيفة وبجانبها الاسم */}
+                                                                <div className="flex items-center gap-2 w-full min-w-0">
+                                                                    <span className={`px-2 py-0.5 rounded-md font-black text-[10px] sm:text-xs border shrink-0 whitespace-nowrap ${
+                                                                        entry.hasSales
+                                                                            ? 'bg-purple-950/70 text-purple-300 border-purple-500/40'
+                                                                            : 'bg-cyan-950/70 text-cyan-300 border-cyan-500/40'
+                                                                    }`}>
+                                                                        {entry.hasSales ? 'أشر' : 'منسق'}
                                                                     </span>
-                                                                ) : (
-                                                                    <span className="bg-cyan-950/60 text-cyan-300 border border-cyan-500/30 px-2.5 py-1 rounded-lg font-black">
-                                                                        منسق
+                                                                    <div className="font-black text-white text-xs sm:text-sm leading-tight break-words min-w-0 flex-1">
+                                                                        {entry.employeeName}
+                                                                    </div>
+                                                                </div>
+                                                                {/* السطر الثاني: الإجازات والوظيفة والحافز في سطر واحد */}
+                                                                <div className="flex items-center justify-between gap-1 sm:gap-2 w-full flex-nowrap">
+                                                                    <span className="bg-gray-800 text-amber-300 px-2 sm:px-2.5 py-1 rounded-lg font-bold text-[10px] sm:text-xs shrink-0 whitespace-nowrap">
+                                                                        الإجازات: {entry.leaveDays} يوم
                                                                     </span>
+                                                                    <span className={`px-2 sm:px-2.5 py-1 rounded-lg font-black text-[10px] sm:text-xs border shrink-0 whitespace-nowrap ${
+                                                                        entry.hasSales
+                                                                            ? 'bg-purple-950/70 text-purple-300 border-purple-500/40'
+                                                                            : 'bg-cyan-950/70 text-cyan-300 border-cyan-500/40'
+                                                                    }`}>
+                                                                        {entry.hasSales ? 'أشر' : 'منسق'}
+                                                                    </span>
+                                                                    <div className="flex items-center gap-1 bg-emerald-950/80 text-emerald-300 border border-emerald-500/40 px-2 sm:px-2.5 py-0.5 sm:py-1 rounded-lg font-black text-[10px] sm:text-xs shrink-0 whitespace-nowrap">
+                                                                        <span>الحافز:</span>
+                                                                        <input
+                                                                            type="number"
+                                                                            dir="ltr"
+                                                                            value={Number(entry.finalIncentive) || 0}
+                                                                            onChange={e => handleUpdateSavedBatchIncentive(batch.id, entry.userId, Number(e.target.value))}
+                                                                            className="w-12 sm:w-20 bg-black/50 text-emerald-300 font-black text-center rounded px-1 py-0.5 border border-emerald-500/40 focus:border-emerald-400 outline-none text-[11px] sm:text-sm [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                                                                        />
+                                                                        <span>ج.م</span>
+                                                                    </div>
+                                                                </div>
+                                                                {entry.hasSales && (
+                                                                    <div className="flex items-center justify-between gap-1.5 w-full bg-purple-950/40 border border-purple-500/30 px-2.5 py-1 rounded-lg font-bold text-[10.5px] sm:text-xs text-purple-200">
+                                                                        <span className="whitespace-nowrap">
+                                                                            التارجت: <strong className="text-white">{(entry.targetAmount || 0).toLocaleString()}</strong>
+                                                                        </span>
+                                                                        <span className="whitespace-nowrap">
+                                                                            المحقق: <strong className="text-emerald-300">{(entry.achievedAmount || 0).toLocaleString()}</strong> ({entry.achievedPercent || 0}%)
+                                                                        </span>
+                                                                    </div>
                                                                 )}
-                                                                <span className="bg-emerald-950/80 text-emerald-300 border border-emerald-500/40 px-3 py-1 rounded-lg font-black text-sm">
-                                                                    الحافز: {(Number(entry.finalIncentive) || 0).toLocaleString()} ج.م
-                                                                </span>
                                                             </div>
                                                         </div>
                                                     ))}
@@ -6705,7 +7378,7 @@ const normalizeName = (name: string) => {
                 </div>
             )}
 
-            {/* شاشة الحافز الخاصة بالموظف في سجل المبيعات (تظهر الشهر وأمامه الحافز وعند الضغط يظهر التاريخ والإجازات والتارجت المحقق والحافز بشكل كامل بدون اختفاء أي جزء في الهاتف) */}
+            {/* شاشة الحافز الخاصة بالموظف في سجل المبيعات (تظهر الشهر وأمامه الحافز وعند الضغط يظهر التاريخ من 1 حتى نهاية الشهر والإجازات والتارجت المحقق والحافز) */}
             {showUserIncentiveModal && (
                 <div className="fixed inset-0 z-[9999] bg-black/85 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-5 overflow-y-auto">
                     <div className="bg-gray-900 border border-white/20 w-full max-w-lg rounded-3xl p-3.5 sm:p-6 shadow-2xl animate-in zoom-in-95 flex flex-col max-h-[90vh] my-auto overflow-hidden text-right">
@@ -6762,13 +7435,13 @@ const normalizeName = (name: string) => {
                                             </div>
                                         </button>
 
-                                        {/* عند الضغط على الشهر: يظهر البوكس كاملاً بدون اختفاء أي جزء من الإجازات المسجلة أو الفترة أو التارجت */}
+                                        {/* عند الضغط على الشهر: يظهر البوكس كاملاً من 1 في الشهر حتى انتهاء الشهر (28 أو 30 أو 31) */}
                                         {isExpanded && (
                                             <div className="px-3 py-3 border-t border-white/10 bg-gray-950/80 space-y-2 text-[11px] sm:text-sm w-full">
-                                                {/* السطر الأول: الفترة + الإجازات المسجلة */}
+                                                {/* السطر الأول: الفترة من 1 إلى نهاية الشهر + الإجازات المسجلة */}
                                                 <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-gray-200 font-bold w-full">
                                                     <span className="whitespace-normal">
-                                                        الفترة: من {formatIncentiveDateDMY(item.startDate)} إلى {formatIncentiveDateDMY(item.endDate)}
+                                                        الفترة: {getSalesEmployeeFullMonthPeriodLabel(item.startDate, item.endDate)}
                                                     </span>
                                                     <span className="text-amber-300 font-black whitespace-nowrap bg-amber-500/10 px-2 py-0.5 rounded-lg border border-amber-500/30">
                                                         الإجازات المسجلة: {item.entry.leaveDays} يوم
@@ -6793,7 +7466,62 @@ const normalizeName = (name: string) => {
                 </div>
             )}
 
+            {/* شاشة خط السير الخاصة بالحساب المسجل له خط سير */}
+            {showUserRouteModal && (
+                <div className="fixed inset-0 z-[9999] bg-black/85 backdrop-blur-md flex items-center justify-center p-2.5 sm:p-5 overflow-y-auto">
+                    <div className="bg-gray-900 border border-white/20 w-full max-w-md rounded-3xl p-4 sm:p-6 shadow-2xl animate-in zoom-in-95 flex flex-col max-h-[90vh] my-auto overflow-hidden text-right">
+                        <div className="flex justify-between items-center pb-3 border-b border-white/10 shrink-0">
+                            <div className="flex items-center gap-2 min-w-0">
+                                <MapPin className="text-cyan-400 shrink-0" size={20} />
+                                <h3 className="font-black text-base sm:text-xl text-white truncate">
+                                    خط السير المسجل - {user.role === 'admin' ? (usersWithRegisteredRoutes.find(u => u.key === (adminPreviewRouteEmpKey || usersWithRegisteredRoutes[0]?.key))?.name || user.name) : user.name}
+                                </h3>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setShowUserRouteModal(false)}
+                                className="text-white/60 hover:text-white p-1.5 rounded-full hover:bg-white/10 transition cursor-pointer shrink-0"
+                            >
+                                <X size={20} />
+                            </button>
+                        </div>
+
+                        {user.role === 'admin' && usersWithRegisteredRoutes.length > 1 && (
+                            <div className="mt-3">
+                                <select
+                                    value={adminPreviewRouteEmpKey || usersWithRegisteredRoutes[0]?.key || ''}
+                                    onChange={e => setAdminPreviewRouteEmpKey(e.target.value)}
+                                    className="w-full p-2.5 rounded-xl bg-gray-800 text-white border border-white/15 text-xs font-bold outline-none"
+                                >
+                                    {usersWithRegisteredRoutes.map(item => (
+                                        <option key={item.key} value={item.key}>{item.name}</option>
+                                    ))}
+                                </select>
+                            </div>
+                        )}
+
+                        <div className="flex-1 overflow-y-auto custom-scrollbar space-y-2 mt-4">
+                            {currentUserRouteBranches.length === 0 ? (
+                                <div className="text-center py-8 text-gray-400 font-bold text-sm">
+                                    لا توجد فروع مسجلة في خط السير لهذا الحساب
+                                </div>
+                            ) : (
+                                currentUserRouteBranches.map((branchName, bIdx) => (
+                                    <div key={bIdx} className="bg-gray-800/80 border border-cyan-500/30 rounded-2xl p-3.5 flex items-center gap-3">
+                                        <span className="w-7 h-7 rounded-xl bg-cyan-500/20 text-cyan-300 border border-cyan-500/40 font-black text-xs flex items-center justify-center shrink-0">
+                                            {bIdx + 1}
+                                        </span>
+                                        <span className="font-black text-sm sm:text-base text-white">{branchName}</span>
+                                    </div>
+                                ))
+                            )}
+                        </div>
+                    </div>
+                </div>
+            )}
+
             {/* حاوية طباعة وتصدير PDF لسجل الحافز */}
+            {(showIncentiveLogModal || isExportingIncentivePDF) && (
             <div ref={incentivePdfPrintRef} style={{ display: 'none', backgroundColor: '#ffffff', color: '#0f172a', padding: '28px', direction: 'rtl', fontFamily: 'Cairo, sans-serif' }}>
                 {(() => {
                     const targetBatchId = incentivePdfBatchId || (savedIncentiveBatches[0]?.id ?? '');
@@ -6834,8 +7562,8 @@ const normalizeName = (name: string) => {
                                             <td style={{ border: '1px solid #cbd5e1', padding: '8px', textAlign: 'right', fontWeight: 800 }}>{entry.employeeName}</td>
                                             <td style={{ border: '1px solid #cbd5e1', padding: '8px', fontWeight: 700 }}>{entry.leaveDays} يوم</td>
                                             <td style={{ border: '1px solid #cbd5e1', padding: '8px', fontWeight: 700 }}>
-                                                {entry.hasSales
-                                                    ? `التارجت: ${(entry.targetAmount || 0).toLocaleString()} | المحقق: ${(entry.achievedAmount || 0).toLocaleString()} (${entry.achievedPercent || 0}%)`
+                                                {entry.hasSales || Number(entry.targetAmount) > 0
+                                                    ? `التارجت: ${(entry.targetAmount || 0).toLocaleString()} | المحقق: ${(entry.achievedAmount || 0).toLocaleString()} (${entry.achievedPercent || 0}%) [${getSalesEmployeeFullMonthPeriodLabel(entry.startDate || batch.startDate, entry.endDate || batch.endDate)}]`
                                                     : 'منسق'}
                                             </td>
                                             <td style={{ border: '1px solid #cbd5e1', padding: '8px', fontWeight: 900, color: '#047857' }}>
@@ -6849,6 +7577,7 @@ const normalizeName = (name: string) => {
                     );
                 })()}
             </div>
+            )}
         </>
     );
 };

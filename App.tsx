@@ -7,7 +7,7 @@ import { User, AppSettings, AppNotification } from './types';
 import Login from './components/Login';
 import Sidebar from './components/Sidebar';
 import DailySales from './components/DailySales';
-import SalesLog from './components/SalesLog';
+import SalesLog, { isMenaAhmed, normalizeArabicText } from './components/SalesLog';
 import InventoryRegistration from './components/InventoryRegistration';
 import InventoryLog from './components/InventoryLog';
 import CompetitorPrices from './components/CompetitorPrices';
@@ -69,7 +69,9 @@ const App: React.FC = () => {
   const [showScrollTop, setShowScrollTop] = useState(false);
 
   // حالات تثبيت التطبيق (PWA) والنافذة المنبثقة للتثبيت
-  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(null);
+  const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(
+    () => (typeof window !== 'undefined' && (window as any).__deferredPrompt) || null
+  );
   const [isPWAInstalled, setIsPWAInstalled] = useState(false);
   const [showInstallModal, setShowInstallModal] = useState(false);
 
@@ -79,13 +81,20 @@ const App: React.FC = () => {
       (window.navigator as unknown as { standalone?: boolean }).standalone === true;
     setIsPWAInstalled(isStandalone);
 
+    if ((window as any).__deferredPrompt) {
+      setDeferredPrompt((window as any).__deferredPrompt);
+    }
+
     const handleBeforeInstallPrompt = (e: Event) => {
       e.preventDefault();
+      (window as any).__deferredPrompt = e;
       setDeferredPrompt(e as BeforeInstallPromptEvent);
+      console.log('تم التقاط حدث التثبيت بنجاح وجاهز للاستخدام');
     };
 
     const handleAppInstalled = () => {
       setIsPWAInstalled(true);
+      (window as any).__deferredPrompt = null;
       setDeferredPrompt(null);
     };
 
@@ -98,20 +107,31 @@ const App: React.FC = () => {
     };
   }, []);
 
-  const handleDirectPWAInstall = async () => {
-    if (!deferredPrompt) return false;
-    try {
-      await deferredPrompt.prompt();
-      const { outcome } = await deferredPrompt.userChoice;
-      if (outcome === 'accepted') {
-        setIsPWAInstalled(true);
-        setDeferredPrompt(null);
-        return true;
+  const handleInstallAppButtonClick = async () => {
+    const activePrompt: BeforeInstallPromptEvent | null =
+      deferredPrompt || (typeof window !== 'undefined' ? (window as any).__deferredPrompt : null);
+
+    if (activePrompt) {
+      try {
+        // إظهار نافذة التثبيت الرسمية للمتصفح مباشرة
+        await activePrompt.prompt();
+        const { outcome } = await activePrompt.userChoice;
+        if (outcome === 'accepted') {
+          console.log('المستخدم قام بتثبيت التطبيق بنجاح');
+          setIsPWAInstalled(true);
+        } else {
+          console.log('المستخدم ألغى عملية التثبيت');
+        }
+      } catch (err) {
+        console.error('PWA install error:', err);
       }
-    } catch (e) {
-      console.error('PWA install error:', e);
+      // تصفير المتغير بعد الاستخدام
+      (window as any).__deferredPrompt = null;
+      setDeferredPrompt(null);
+    } else {
+      // إذا كان المتصفح لا يدعم التثبيت المباشر أو كان التطبيق مثبتاً بالفعل
+      alert('التطبيق مثبت بالفعل، أو أن متصفحك يطلب منك التثبيت من القائمة الثلاثية بالأعلى.');
     }
-    return false;
   };
 
   const getConfiguredDownloadUrl = (): string => {
@@ -135,8 +155,8 @@ const App: React.FC = () => {
       document.body.removeChild(link);
       return;
     }
-    if (deferredPrompt) {
-      await handleDirectPWAInstall();
+    if (deferredPrompt || (typeof window !== 'undefined' && (window as any).__deferredPrompt)) {
+      await handleInstallAppButtonClick();
       return;
     }
     alert('يرجى إدخال رابط التطبيق في (الإعدادات > إعدادات التطبيق) أو اتباع تعليمات التثبيت بالأسفل.');
@@ -293,6 +313,7 @@ const App: React.FC = () => {
     if (!user || user.role === 'admin') return;
     const normName = (user.name || '').trim().toLowerCase();
     const normUser = (user.username || '').trim().toLowerCase();
+    const isUserMena = isMenaAhmed(user.name) || isMenaAhmed(user.username);
 
     let hasTarget = false;
     let hasSale = false;
@@ -308,9 +329,11 @@ const App: React.FC = () => {
         Object.values(val || {}).forEach((t: any) => {
           const tName = (t?.employeeName || '').trim().toLowerCase();
           const tUid = (t?.userId || '').trim().toLowerCase();
+          const isTargetMena = isMenaAhmed(tName) || isMenaAhmed(tUid);
           if (
-            (normName && tName === normName) ||
-            (normUser && (tName === normUser || tUid === normUser)) ||
+            (isUserMena && isTargetMena) ||
+            (normName && (tName === normName || normalizeArabicText(tName) === normalizeArabicText(normName))) ||
+            (normUser && (tName === normUser || tUid === normUser || normalizeArabicText(tName) === normalizeArabicText(normUser))) ||
             (user.key && t?.userId === user.key)
           ) {
             if (Number(t?.finalTarget || t?.targetAmount || 0) > 0) {
@@ -330,7 +353,12 @@ const App: React.FC = () => {
           const s = val[k];
           const sEmp = (s?.employeeName || '').trim().toLowerCase();
           const sUsr = (s?.username || '').trim().toLowerCase();
-          if ((normName && (sEmp === normName || sUsr === normName)) || (normUser && (sEmp === normUser || sUsr === normUser))) {
+          const isSaleMena = isMenaAhmed(sEmp) || isMenaAhmed(sUsr);
+          if (
+            (isUserMena && isSaleMena) ||
+            (normName && (sEmp === normName || sUsr === normName || normalizeArabicText(sEmp) === normalizeArabicText(normName))) ||
+            (normUser && (sEmp === normUser || sUsr === normUser || normalizeArabicText(sEmp) === normalizeArabicText(normUser)))
+          ) {
             hasSale = true;
             break;
           }
@@ -496,13 +524,16 @@ const App: React.FC = () => {
         </div>
       )}
 
-      <header className={`${isAnyModalOpen ? 'hidden' : isSidebarOpen ? 'hidden md:flex' : 'flex'} app-main-header sticky top-0 z-40 p-3 md:p-4 justify-between items-center backdrop-blur-xl bg-slate-900/65 border-b border-blue-500/40 shadow-[0_0_20px_rgba(59,130,246,0.35)] text-white transition-all duration-300 shrink-0 gap-2`}>
-        <div className="flex items-center gap-2 md:gap-4 min-w-0">
-            <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="md:hidden p-2 rounded-xl hover:bg-blue-500/20 text-white transition-all duration-300 border border-transparent hover:border-blue-500/40 shrink-0">
-                {isSidebarOpen ? <X size={24} /> : <Menu size={24} />}
+      <header className={`${isAnyModalOpen ? 'hidden' : isSidebarOpen ? 'hidden md:flex' : 'flex'} app-main-header sticky top-0 z-40 px-2 py-2.5 sm:p-3 md:p-4 justify-between items-center backdrop-blur-xl bg-slate-900/65 border-b border-blue-500/40 shadow-[0_0_20px_rgba(59,130,246,0.35)] text-white transition-all duration-300 shrink-0 gap-1 sm:gap-2`}>
+        <div className="flex items-center gap-1.5 sm:gap-2 md:gap-4 shrink-0">
+            <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="md:hidden p-1.5 sm:p-2 rounded-xl hover:bg-blue-500/20 text-white transition-all duration-300 border border-transparent hover:border-blue-500/40 shrink-0">
+                {isSidebarOpen ? <X size={22} className="sm:w-6 sm:h-6" /> : <Menu size={22} className="sm:w-6 sm:h-6" />}
             </button>
-            <h1 className="text-base sm:text-lg md:text-2xl font-bold truncate text-white drop-shadow-[0_0_12px_rgba(59,130,246,0.4)]">
-                {settings.appName}
+            <h1 className="text-[15px] sm:text-lg md:text-2xl font-black sm:font-bold whitespace-nowrap text-white drop-shadow-[0_0_12px_rgba(59,130,246,0.4)] shrink-0">
+                <span className="sm:hidden">
+                    {/^soft\s*rose/i.test(settings.appName || '') && (settings.appName || '').trim().length > 12 ? 'SoftRose' : settings.appName}
+                </span>
+                <span className="hidden sm:inline">{settings.appName}</span>
             </h1>
         </div>
 
@@ -510,18 +541,18 @@ const App: React.FC = () => {
         <div className="flex items-center justify-center shrink-0">
             <button
                 onClick={() => setShowInstallModal(true)}
-                className="px-3 md:px-4 py-1.5 md:py-2 rounded-xl bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 text-white font-bold text-xs md:text-sm flex items-center gap-1.5 shadow-[0_0_15px_rgba(6,182,212,0.4)] hover:shadow-[0_0_22px_rgba(6,182,212,0.65)] border border-cyan-400/40 transition-all duration-300 active:scale-95 cursor-pointer"
+                className="px-2 sm:px-3 md:px-4 py-1.5 md:py-2 rounded-xl bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 text-white font-bold text-[11px] sm:text-xs md:text-sm flex items-center gap-1 sm:gap-1.5 shadow-[0_0_15px_rgba(6,182,212,0.4)] hover:shadow-[0_0_22px_rgba(6,182,212,0.65)] border border-cyan-400/40 transition-all duration-300 active:scale-95 cursor-pointer whitespace-nowrap"
                 title="تثبيت التطبيق على الجهاز"
             >
-                <Download size={16} className="shrink-0" />
+                <Download size={14} className="shrink-0 sm:w-4 sm:h-4" />
                 <span>تثبيت</span>
             </button>
         </div>
         
-        <div className="flex items-center gap-1.5 sm:gap-2 md:gap-4 shrink-0">
+        <div className="flex items-center gap-0.5 sm:gap-2 md:gap-4 shrink-0">
             {/* زر الواتساب */}
-            <button onClick={openWhatsApp} className="p-2.5 rounded-xl hover:bg-green-500/20 text-green-400 hover:text-green-300 transition-all duration-300 border border-transparent hover:border-green-500/40 hover:shadow-[0_0_15px_rgba(34,197,94,0.35)]" title="واتساب الدعم">
-                <MessageCircle size={22} />
+            <button onClick={openWhatsApp} className="p-1.5 sm:p-2 md:p-2.5 rounded-xl hover:bg-green-500/20 text-green-400 hover:text-green-300 transition-all duration-300 border border-transparent hover:border-green-500/40 hover:shadow-[0_0_15px_rgba(34,197,94,0.35)]" title="واتساب الدعم">
+                <MessageCircle size={19} className="sm:w-[22px] sm:h-[22px]" />
             </button>
 
             <div className="relative">
@@ -534,9 +565,9 @@ const App: React.FC = () => {
             });
             setUnreadCount(0);
         }
-    }} className="relative p-2.5 rounded-xl hover:bg-blue-500/20 text-blue-300 hover:text-white transition-all duration-300 border border-transparent hover:border-blue-500/40">
-                    <Bell size={20} />
-                    {unreadCount > 0 && <span className="absolute top-1 right-1 bg-red-600 text-white text-[10px] w-4 h-4 flex items-center justify-center rounded-full shadow-[0_0_8px_rgba(239,68,68,0.8)]">{unreadCount}</span>}
+    }} className="relative p-1.5 sm:p-2 md:p-2.5 rounded-xl hover:bg-blue-500/20 text-blue-300 hover:text-white transition-all duration-300 border border-transparent hover:border-blue-500/40">
+                    <Bell size={19} className="sm:w-5 sm:h-5" />
+                    {unreadCount > 0 && <span className="absolute top-0.5 right-0.5 sm:top-1 sm:right-1 bg-red-600 text-white text-[10px] w-4 h-4 flex items-center justify-center rounded-full shadow-[0_0_8px_rgba(239,68,68,0.8)]">{unreadCount}</span>}
                 </button>
                 {showNotifDropdown && (
                     <div className="absolute left-0 mt-2 w-72 md:w-80 backdrop-blur-xl bg-slate-900/65 text-white rounded-3xl shadow-[0_0_20px_rgba(59,130,246,0.35)] border border-blue-500/40 overflow-hidden z-[60] transition-all duration-300">
@@ -580,8 +611,8 @@ const App: React.FC = () => {
                 )}
             </div>
             
-            <button onClick={handleLogout} className="text-red-400 hover:text-red-300 p-2.5 rounded-xl hover:bg-red-500/20 transition-all duration-300 border border-transparent hover:border-red-500/40 hover:shadow-[0_0_15px_rgba(239,68,68,0.35)]">
-                <LogOut size={20} />
+            <button onClick={handleLogout} className="text-red-400 hover:text-red-300 p-1.5 sm:p-2 md:p-2.5 rounded-xl hover:bg-red-500/20 transition-all duration-300 border border-transparent hover:border-red-500/40 hover:shadow-[0_0_15px_rgba(239,68,68,0.35)]">
+                <LogOut size={19} className="sm:w-5 sm:h-5" />
             </button>
         </div>
       </header>
@@ -609,26 +640,27 @@ const App: React.FC = () => {
               </button>
             </div>
 
-            {/* زر داون لود (يفتح رابط الملف المدخل في إعدادات التطبيق) + زر التثبيت المباشر */}
+            {/* زر داون لود (يفتح رابط الملف المدخل في إعدادات التطبيق) وأسفله زر تثبيت التطبيق */}
             <div className="bg-slate-950/70 border border-cyan-500/30 rounded-2xl p-4 mb-5 space-y-3">
-              <div className="flex flex-col sm:flex-row gap-3">
+              <div className="flex flex-col gap-3">
                 <button
+                  type="button"
                   onClick={handleDownloadAppClick}
-                  className="flex-1 py-3.5 px-5 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-black text-sm md:text-base flex items-center justify-center gap-2 shadow-[0_0_20px_rgba(16,185,129,0.4)] hover:shadow-[0_0_25px_rgba(16,185,129,0.65)] border border-emerald-400/40 transition-all active:scale-95 cursor-pointer"
+                  className="w-full py-3.5 px-5 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-black text-sm md:text-base flex items-center justify-center gap-2 shadow-[0_0_20px_rgba(16,185,129,0.4)] hover:shadow-[0_0_25px_rgba(16,185,129,0.65)] border border-emerald-400/40 transition-all active:scale-95 cursor-pointer"
                 >
                   <Download size={20} />
                   <span>داون لود (Download)</span>
                 </button>
 
-                {deferredPrompt && !isPWAInstalled && (
-                  <button
-                    onClick={handleDirectPWAInstall}
-                    className="flex-1 py-3.5 px-5 rounded-2xl bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 text-white font-black text-sm md:text-base flex items-center justify-center gap-2 shadow-[0_0_20px_rgba(6,182,212,0.4)] border border-cyan-400/40 transition-all active:scale-95 cursor-pointer"
-                  >
-                    <Smartphone size={20} />
-                    <span>تثبيت مباشر الآن</span>
-                  </button>
-                )}
+                <button
+                  id="download-install-btn"
+                  type="button"
+                  onClick={handleInstallAppButtonClick}
+                  className="w-full py-3.5 px-5 rounded-2xl bg-gradient-to-r from-green-600 to-emerald-600 hover:from-green-500 hover:to-emerald-500 text-white font-black text-sm md:text-base flex items-center justify-center gap-2 shadow-[0_0_20px_rgba(34,197,94,0.4)] hover:shadow-[0_0_25px_rgba(34,197,94,0.65)] border border-green-400/40 transition-all active:scale-95 cursor-pointer"
+                >
+                  <Smartphone size={20} />
+                  <span>تثبيت التطبيق</span>
+                </button>
               </div>
 
               {isPWAInstalled && (

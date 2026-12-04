@@ -20,6 +20,46 @@
     <link rel="stylesheet" href="style.css">
   </head>
   <body>
+    <script>
+      window.__deferredPrompt = null;
+      window.addEventListener('beforeinstallprompt', (e) => {
+        e.preventDefault();
+        window.__deferredPrompt = e;
+        console.log('تم التقاط حدث التثبيت بنجاح وجاهز للاستخدام');
+      });
+
+      if ('serviceWorker' in navigator) {
+        let refreshing = false;
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (refreshing) return;
+          refreshing = true;
+          window.location.reload();
+        });
+
+        window.addEventListener('load', () => {
+          navigator.serviceWorker
+            .register('/sw.js', { scope: '/', updateViaCache: 'none' })
+            .then((reg) => {
+              reg.update().catch(() => {});
+
+              setInterval(() => {
+                reg.update().catch(() => {});
+              }, 60 * 1000);
+
+              document.addEventListener('visibilitychange', () => {
+                if (document.visibilityState === 'visible') {
+                  reg.update().catch(() => {});
+                }
+              });
+
+              window.addEventListener('online', () => {
+                reg.update().catch(() => {});
+              });
+            })
+            .catch(() => {});
+        });
+      }
+    </script>
     <div id="root"></div>
     <script type="module" src="/index.tsx"></script>
   </body>

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { db } from '../firebase';
-import { ref, onValue, set, push, update, get } from 'firebase/database';
-import { onCachedValue } from '../firebaseCache';
+import { ref, set, push, update } from 'firebase/database';
+import { onCachedValue, removeCachedChild } from '../firebaseCache';
 import { User, ContactPerson, BranchContactRecord } from '../types';
 import { 
     PhoneCall, Plus, Trash2, Save, FileSpreadsheet, FileDown, 
@@ -23,6 +23,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
     // Firebase Data States
     const [allEmployeeLocations, setAllEmployeeLocations] = useState<Record<string, any>>({});
     const [customBranches, setCustomBranches] = useState<string[]>([]);
+    const [allCustomBranchesMap, setAllCustomBranchesMap] = useState<Record<string, Record<string, any>>>({});
     const [branchContactsMap, setBranchContactsMap] = useState<Record<string, BranchContactRecord>>({});
     const [usersList, setUsersList] = useState<User[]>([]);
     
@@ -82,29 +83,34 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
         return () => unsub();
     }, []);
 
-    // 2. Listen to custom added branches for this user (or all if admin)
+    // 2. Listen to custom added branches in real-time (offline-first cached)
     useEffect(() => {
-        const customRef = ref(db, `branch_numbers_custom_branches/${userIdentifier}`);
-        const unsub = onValue(customRef, (snapshot) => {
+        const allCustomRef = ref(db, 'branch_numbers_custom_branches');
+        const unsub = onCachedValue(allCustomRef, 'branch_numbers_custom_branches', (snapshot) => {
             if (snapshot.exists()) {
-                const val = snapshot.val();
-                if (typeof val === 'object' && val !== null) {
-                    const list: string[] = Object.values(val).map((item: any) => {
+                const allVal = snapshot.val() || {};
+                setAllCustomBranchesMap(allVal);
+                const userVal = allVal[userIdentifier];
+                if (typeof userVal === 'object' && userVal !== null) {
+                    const list: string[] = Object.values(userVal).map((item: any) => {
                         return typeof item === 'string' ? item : item?.name || '';
                     }).filter(Boolean);
                     setCustomBranches(Array.from(new Set(list)));
+                } else {
+                    setCustomBranches([]);
                 }
             } else {
+                setAllCustomBranchesMap({});
                 setCustomBranches([]);
             }
         });
         return () => unsub();
     }, [userIdentifier]);
 
-    // 3. Listen to all branch contacts in real-time
+    // 3. Listen to all branch contacts in real-time (offline-first cached)
     useEffect(() => {
         const contactsRef = ref(db, 'branch_contacts');
-        const unsub = onValue(contactsRef, (snapshot) => {
+        const unsub = onCachedValue(contactsRef, 'branch_contacts', (snapshot) => {
             if (snapshot.exists()) {
                 const data = snapshot.val() || {};
                 setBranchContactsMap(data);
@@ -551,40 +557,48 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
         try {
             const key = sanitizeKey(branchNameToDelete);
 
-            // 1. Remove contact data from Firebase
-            await set(ref(db, `branch_contacts/${key}`), null);
+            // 0. Optimistic immediate UI & cache update (0ms)
+            setBranchContactsMap(prev => {
+                const next = { ...prev };
+                delete next[key];
+                return next;
+            });
+            setCustomBranches(prev => prev.filter(b => b !== branchNameToDelete));
+            removeCachedChild('branch_contacts', key);
 
-            // 2. Remove from user's custom branches
-            const customRef = ref(db, `branch_numbers_custom_branches/${userIdentifier}`);
-            const customSnap = await get(customRef);
-            if (customSnap.exists()) {
-                const val = customSnap.val();
-                for (const childKey in val) {
-                    const item = val[childKey];
+            // 1. Remove contact data from Firebase
+            const writePromises: Promise<any>[] = [
+                set(ref(db, `branch_contacts/${key}`), null)
+            ];
+
+            // 2. Remove from user's custom branches using real-time synced map (Zero get() calls)
+            const userVal = allCustomBranchesMap[userIdentifier];
+            if (userVal && typeof userVal === 'object') {
+                for (const childKey in userVal) {
+                    const item = userVal[childKey];
                     const name = typeof item === 'string' ? item : item?.name;
                     if (name === branchNameToDelete) {
-                        await set(ref(db, `branch_numbers_custom_branches/${userIdentifier}/${childKey}`), null);
+                        writePromises.push(set(ref(db, `branch_numbers_custom_branches/${userIdentifier}/${childKey}`), null));
                     }
                 }
             }
 
-            // 3. If admin, check all custom branches
-            if (user.role === 'admin') {
-                const allCustomRef = ref(db, 'branch_numbers_custom_branches');
-                const allSnap = await get(allCustomRef);
-                if (allSnap.exists()) {
-                    const allData = allSnap.val();
-                    for (const uKey in allData) {
-                        for (const cKey in allData[uKey]) {
-                            const item = allData[uKey][cKey];
-                            const name = typeof item === 'string' ? item : item?.name;
-                            if (name === branchNameToDelete) {
-                                await set(ref(db, `branch_numbers_custom_branches/${uKey}/${cKey}`), null);
-                            }
+            // 3. If admin, check all custom branches from live map
+            if (user.role === 'admin' && allCustomBranchesMap) {
+                for (const uKey in allCustomBranchesMap) {
+                    const uBranches = allCustomBranchesMap[uKey];
+                    if (!uBranches || typeof uBranches !== 'object') continue;
+                    for (const cKey in uBranches) {
+                        const item = uBranches[cKey];
+                        const name = typeof item === 'string' ? item : item?.name;
+                        if (name === branchNameToDelete) {
+                            writePromises.push(set(ref(db, `branch_numbers_custom_branches/${uKey}/${cKey}`), null));
                         }
                     }
                 }
             }
+
+            Promise.all(writePromises).catch(err => console.error('Delete branch sync error:', err));
 
             setSaveToast(`تم حذف فرع "${branchNameToDelete}" بنجاح!`);
             setTimeout(() => setSaveToast(null), 3500);

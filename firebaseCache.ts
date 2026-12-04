@@ -1,4 +1,19 @@
-import { onValue, DatabaseReference, DataSnapshot } from "firebase/database";
+import {
+    onValue,
+    onChildAdded,
+    onChildChanged,
+    onChildRemoved,
+    query,
+    limitToLast,
+    set,
+    ref,
+    goOnline,
+    DatabaseReference,
+    DataSnapshot
+} from "firebase/database";
+import { db } from "./firebase";
+
+export const FIREBASE_DB_URL = "https://happyhome-bc5e7-default-rtdb.firebaseio.com";
 
 type SubscriberCallback = (snapshot: any, isCached?: boolean) => void;
 
@@ -7,6 +22,13 @@ const memorySignatures = new Map<string, string>();
 const pendingStorageTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const activeSubscribers = new Map<string, Set<SubscriberCallback>>();
 const activeFirebaseListeners = new Map<string, () => void>();
+const activeRefs = new Map<string, DatabaseReference>();
+
+// Cross-tab & PWA window instant broadcast channel
+const syncChannel: BroadcastChannel | null =
+    typeof window !== "undefined" && "BroadcastChannel" in window
+        ? new BroadcastChannel("soft_rose_realtime_sync")
+        : null;
 
 const IDB_NAME = "SoftRoseLocalCacheDB";
 const IDB_VERSION = 1;
@@ -15,6 +37,8 @@ const MAX_LOCALSTORAGE_CHARS = 200_000;
 
 let idbPromise: Promise<IDBDatabase | null> | null = null;
 let hydrationPromise: Promise<void> | null = null;
+let lastProcessedPulseTime = 0;
+let pulseListenerInitialized = false;
 
 const getLocalStorage = () => {
     try {
@@ -45,9 +69,9 @@ const openCacheDB = (): Promise<IDBDatabase | null> => {
             }
             const req = window.indexedDB.open(IDB_NAME, IDB_VERSION);
             req.onupgradeneeded = () => {
-                const db = req.result;
-                if (!db.objectStoreNames.contains(IDB_STORE)) {
-                    db.createObjectStore(IDB_STORE);
+                const dbInstance = req.result;
+                if (!dbInstance.objectStoreNames.contains(IDB_STORE)) {
+                    dbInstance.createObjectStore(IDB_STORE);
                 }
             };
             req.onsuccess = () => resolve(req.result);
@@ -60,11 +84,11 @@ const openCacheDB = (): Promise<IDBDatabase | null> => {
 };
 
 const readFromIDB = async (key: string): Promise<any> => {
-    const db = await openCacheDB();
-    if (!db) return undefined;
+    const dbInstance = await openCacheDB();
+    if (!dbInstance) return undefined;
     return new Promise((resolve) => {
         try {
-            const tx = db.transaction(IDB_STORE, "readonly");
+            const tx = dbInstance.transaction(IDB_STORE, "readonly");
             const store = tx.objectStore(IDB_STORE);
             const req = store.get(key);
             req.onsuccess = () => resolve(req.result);
@@ -76,11 +100,11 @@ const readFromIDB = async (key: string): Promise<any> => {
 };
 
 const writeToIDB = async (key: string, value: any): Promise<void> => {
-    const db = await openCacheDB();
-    if (!db) return;
+    const dbInstance = await openCacheDB();
+    if (!dbInstance) return;
     return new Promise((resolve) => {
         try {
-            const tx = db.transaction(IDB_STORE, "readwrite");
+            const tx = dbInstance.transaction(IDB_STORE, "readwrite");
             const store = tx.objectStore(IDB_STORE);
             if (value !== null && value !== undefined) {
                 store.put(value, key);
@@ -117,11 +141,11 @@ const hydrateMemoryFromIDB = (): Promise<void> => {
     if (hydrationPromise) return hydrationPromise;
     requestPersistentStorage();
     hydrationPromise = (async () => {
-        const db = await openCacheDB();
-        if (!db) return;
+        const dbInstance = await openCacheDB();
+        if (!dbInstance) return;
         await new Promise<void>((resolve) => {
             try {
-                const tx = db.transaction(IDB_STORE, "readonly");
+                const tx = dbInstance.transaction(IDB_STORE, "readonly");
                 const store = tx.objectStore(IDB_STORE);
                 const cursorReq = store.openCursor();
                 cursorReq.onsuccess = (event) => {
@@ -173,6 +197,10 @@ const scheduleDevicePersistence = (cacheKey: string, data: any) => {
         if (!storage) return;
         try {
             if (data !== null && data !== undefined) {
+                if (cacheKey === "sales") {
+                    storage.removeItem(`fb_cache_${cacheKey}`);
+                    return;
+                }
                 const serialized = JSON.stringify(data);
                 if (serialized.length <= MAX_LOCALSTORAGE_CHARS) {
                     storage.setItem(`fb_cache_${cacheKey}`, serialized);
@@ -185,7 +213,7 @@ const scheduleDevicePersistence = (cacheKey: string, data: any) => {
         } catch (e) {
             /* ignore localStorage quota errors since IndexedDB stores the full data */
         }
-    }, 200);
+    }, 60);
 
     pendingStorageTimers.set(cacheKey, timer);
 };
@@ -201,14 +229,293 @@ const getEffectiveCacheKey = (refObj: DatabaseReference, fallbackKey: string): s
     return fallbackKey;
 };
 
+const getRawPathFromRef = (refObj: DatabaseReference, fallbackKey: string): string => {
+    try {
+        const urlStr = refObj.toString();
+        const pathPart = urlStr.replace(/^https?:\/\/[^/]+\/?/, "");
+        if (pathPart) return pathPart;
+    } catch (e) {
+        /* ignore */
+    }
+    return fallbackKey;
+};
+
+const emitToSubscribers = (effectiveKey: string, snapshot: any, isCached: boolean) => {
+    const currentSubs = activeSubscribers.get(effectiveKey);
+    if (currentSubs) {
+        currentSubs.forEach((subCallback) => {
+            try {
+                subCallback(snapshot, isCached);
+            } catch (e) {
+                console.error("Error in cached value subscriber:", e);
+            }
+        });
+    }
+};
+
+// تحديث فوري (0ms) لعنصر فرعي داخل الكاش (مثل إضافة أو تعديل بيعة في sales) وإرساله لكل المشتركين لحظياً
+export const upsertCachedChild = (cacheKey: string, childKey: string, childValue: any) => {
+    if (!cacheKey || !childKey) return;
+    const current = memoryCache.get(cacheKey);
+    const baseObj = current && typeof current === "object" ? { ...current } : {};
+    baseObj[childKey] = childValue;
+
+    memoryCache.set(cacheKey, baseObj);
+    memorySignatures.set(cacheKey, computeQuickSignature(baseObj));
+    scheduleDevicePersistence(cacheKey, baseObj);
+
+    if (syncChannel) {
+        try {
+            syncChannel.postMessage({ key: cacheKey, data: baseObj, refKey: cacheKey });
+        } catch (e) {
+            /* ignore */
+        }
+    }
+
+    emitToSubscribers(cacheKey, createFakeSnapshot(baseObj, cacheKey), false);
+};
+
+// حذف فوري (0ms) لعنصر فرعي داخل الكاش (مثل حذف بيعة من sales) وإرساله لكل المشتركين لحظياً
+export const removeCachedChild = (cacheKey: string, childKey: string) => {
+    if (!cacheKey || !childKey) return;
+    const current = memoryCache.get(cacheKey);
+    if (!current || typeof current !== "object" || !(childKey in current)) return;
+    const baseObj = { ...current };
+    delete baseObj[childKey];
+
+    memoryCache.set(cacheKey, baseObj);
+    memorySignatures.set(cacheKey, computeQuickSignature(baseObj));
+    scheduleDevicePersistence(cacheKey, baseObj);
+
+    if (syncChannel) {
+        try {
+            syncChannel.postMessage({ key: cacheKey, data: baseObj, refKey: cacheKey });
+        } catch (e) {
+            /* ignore */
+        }
+    }
+
+    emitToSubscribers(cacheKey, createFakeSnapshot(baseObj, cacheKey), false);
+};
+
+// دمج تحديث جزئي فوري (0ms) لعنصر فرعي داخل الكاش وإبلاغ جميع المشتركين لحظياً قبل رد السيرفر (Optimistic UI)
+export const optimisticMergeChild = (cacheKey: string, childKey: string, partialValue: Record<string, any>) => {
+    if (!cacheKey || !childKey) return;
+    const current = memoryCache.get(cacheKey);
+    const baseObj = current && typeof current === "object" ? { ...current } : {};
+    const existingChild = baseObj[childKey] && typeof baseObj[childKey] === "object" ? baseObj[childKey] : {};
+    baseObj[childKey] = { ...existingChild, ...partialValue };
+
+    memoryCache.set(cacheKey, baseObj);
+    memorySignatures.set(cacheKey, computeQuickSignature(baseObj));
+    scheduleDevicePersistence(cacheKey, baseObj);
+
+    if (syncChannel) {
+        try {
+            syncChannel.postMessage({ key: cacheKey, data: baseObj, refKey: cacheKey });
+        } catch (e) {
+            /* ignore */
+        }
+    }
+
+    emitToSubscribers(cacheKey, createFakeSnapshot(baseObj, cacheKey), false);
+};
+
+export const optimisticUpsertChild = upsertCachedChild;
+export const optimisticRemoveChild = removeCachedChild;
+
+// إرسال نبضة تزامن فورية عبر WebSocket + HTTP REST لضمان وصول المبيعات لتطبيق الموبايل PWA في نفس اللحظة (0ms)
+export const broadcastSalesSyncPulse = (payload: {
+    action: "upsert" | "delete";
+    saleId: string;
+    sale?: any;
+    timestamp?: number;
+}) => {
+    const pulseData = {
+        action: payload.action,
+        saleId: payload.saleId,
+        sale: payload.sale || null,
+        timestamp: payload.timestamp || Date.now()
+    };
+
+    lastProcessedPulseTime = Math.max(lastProcessedPulseTime, pulseData.timestamp);
+
+    try {
+        set(ref(db, "sales_sync_pulse"), pulseData).catch(() => {});
+    } catch (e) {
+        /* ignore */
+    }
+
+    if (typeof fetch !== "undefined") {
+        fetch(`${FIREBASE_DB_URL}/sales_sync_pulse.json`, {
+            method: "PUT",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(pulseData),
+            cache: "no-store",
+            keepalive: true
+        }).catch(() => {});
+    }
+};
+
+// معالجة نبضة المبيعات فور وصولها لدمج البيعة الجديدة أو التعديل في الكاش لحظياً دون انتظار تحميل الجدول بالكامل
+const applyIncomingSalesPulse = (pulse: any) => {
+    if (!pulse || typeof pulse !== "object" || !pulse.saleId) return;
+    const pulseTime = Number(pulse.timestamp) || 0;
+    if (pulseTime > 0 && pulseTime <= lastProcessedPulseTime) return;
+    if (pulseTime > 0) {
+        lastProcessedPulseTime = pulseTime;
+    }
+
+    if (pulse.action === "delete") {
+        removeCachedChild("sales", String(pulse.saleId));
+    } else if (pulse.action === "upsert" && pulse.sale) {
+        upsertCachedChild("sales", String(pulse.saleId), pulse.sale);
+    }
+};
+
+// جلب مباشر عبر HTTP REST يتجاوز أي خمول في WebSocket على تطبيقات الهاتف (PWA)
+const fetchNodeViaRest = async (rawPath: string, effectiveKey: string, refKey: string | null) => {
+    if (typeof fetch === "undefined" || !rawPath) return;
+    try {
+        const res = await fetch(`${FIREBASE_DB_URL}/${rawPath}.json?t=${Date.now()}`, {
+            method: "GET",
+            cache: "no-store",
+            headers: {
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache"
+            }
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        const newSig = computeQuickSignature(data);
+        const oldSig = memorySignatures.get(effectiveKey);
+        memoryCache.set(effectiveKey, data);
+        memorySignatures.set(effectiveKey, newSig);
+        scheduleDevicePersistence(effectiveKey, data);
+        if (newSig !== oldSig) {
+            emitToSubscribers(effectiveKey, createFakeSnapshot(data, refKey), false);
+        }
+    } catch (e) {
+        /* ignore network errors */
+    }
+};
+
+const checkPulseViaRest = async () => {
+    if (typeof fetch === "undefined") return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    try {
+        const res = await fetch(`${FIREBASE_DB_URL}/sales_sync_pulse.json?t=${Date.now()}`, {
+            method: "GET",
+            cache: "no-store",
+            headers: {
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+                "Pragma": "no-cache"
+            }
+        });
+        if (!res.ok) return;
+        const pulse = await res.json();
+        if (pulse && pulse.saleId && Number(pulse.timestamp) > lastProcessedPulseTime) {
+            applyIncomingSalesPulse(pulse);
+            fetchNodeViaRest("sales", "sales", "sales");
+            fetchNodeViaRest("targets", "targets", "targets");
+        }
+    } catch (e) {
+        /* ignore */
+    }
+};
+
+const initRealtimeSalesPulseMonitor = () => {
+    if (pulseListenerInitialized || typeof window === "undefined") return;
+    pulseListenerInitialized = true;
+
+    try {
+        const pulseRef = ref(db, "sales_sync_pulse");
+        onValue(pulseRef, (snap) => {
+            if (snap.exists()) {
+                applyIncomingSalesPulse(snap.val());
+            }
+        });
+    } catch (e) {
+        /* ignore */
+    }
+
+    // فحص فائق السرعة وخفيف جداً (أقل من 300 بايت) كل 1.2 ثانية لضمان وصول المبيعات لتطبيق الموبايل PWA في نفس اللحظة
+    setInterval(() => {
+        checkPulseViaRest();
+    }, 1200);
+
+    // تنشيط اتصال WebSocket باستمرار في وضع تطبيق الهاتف PWA لمنع خمول الاتصال
+    setInterval(() => {
+        if (typeof document !== "undefined" && document.visibilityState === "visible") {
+            try {
+                goOnline(db);
+            } catch (e) {
+                /* ignore */
+            }
+        }
+    }, 10000);
+};
+
+if (syncChannel) {
+    syncChannel.onmessage = (event) => {
+        const { key, data, refKey } = event.data || {};
+        if (!key) return;
+        memoryCache.set(key, data);
+        memorySignatures.set(key, computeQuickSignature(data));
+        emitToSubscribers(key, createFakeSnapshot(data, refKey || null), false);
+    };
+}
+
+let lastWakeRefresh = 0;
+export const refreshAllActiveListeners = () => {
+    const now = Date.now();
+    if (now - lastWakeRefresh < 300) return;
+    lastWakeRefresh = now;
+
+    try {
+        goOnline(db);
+    } catch (e) {
+        /* ignore */
+    }
+
+    checkPulseViaRest();
+
+    activeRefs.forEach((refObj, effectiveKey) => {
+        const currentSubs = activeSubscribers.get(effectiveKey);
+        if (!currentSubs || currentSubs.size === 0) return;
+
+        const rawPath = getRawPathFromRef(refObj, effectiveKey);
+        fetchNodeViaRest(rawPath, effectiveKey, refObj.key);
+    });
+};
+
+if (typeof window !== "undefined") {
+    initRealtimeSalesPulseMonitor();
+    window.addEventListener("online", refreshAllActiveListeners);
+    window.addEventListener("focus", refreshAllActiveListeners);
+    window.addEventListener("pageshow", refreshAllActiveListeners);
+    window.addEventListener("touchstart", () => {
+        checkPulseViaRest();
+    }, { passive: true });
+    document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") {
+            refreshAllActiveListeners();
+        }
+    });
+}
+
 export const onCachedValue = (
     refObj: DatabaseReference,
     cacheKey: string,
     callback: SubscriberCallback
 ) => {
+    initRealtimeSalesPulseMonitor();
     const effectiveKey = getEffectiveCacheKey(refObj, cacheKey);
     let emittedFromCache = false;
     let isUnsubscribed = false;
+
+    activeRefs.set(effectiveKey, refObj);
 
     // Register subscriber in shared pool so switching tabs never tears down & re-downloads Firebase data
     let subs = activeSubscribers.get(effectiveKey);
@@ -259,35 +566,65 @@ export const onCachedValue = (
 
     // 4. Attach a single shared Firebase listener per path for the whole app session
     if (!activeFirebaseListeners.has(effectiveKey)) {
-        let isFirstRealtimeEvent = true;
         const unsubFirebase = onValue(refObj, (snapshot: DataSnapshot) => {
+            emittedFromCache = true;
             const data = snapshot.val();
             const newSig = computeQuickSignature(data);
-            const prevSig = memorySignatures.get(effectiveKey);
-            const prevData = memoryCache.get(effectiveKey);
 
             memoryCache.set(effectiveKey, data);
             memorySignatures.set(effectiveKey, newSig);
             scheduleDevicePersistence(effectiveKey, data);
 
-            if (isFirstRealtimeEvent && prevData !== undefined && (prevData === data || (prevSig && prevSig === newSig))) {
-                isFirstRealtimeEvent = false;
-                return;
+            if (syncChannel) {
+                try {
+                    syncChannel.postMessage({ key: effectiveKey, data, refKey: refObj.key });
+                } catch (e) {
+                    /* ignore */
+                }
             }
-            isFirstRealtimeEvent = false;
 
-            const currentSubs = activeSubscribers.get(effectiveKey);
-            if (currentSubs) {
-                currentSubs.forEach((subCallback) => {
-                    try {
-                        subCallback(snapshot, false);
-                    } catch (e) {
-                        console.error("Error in cached value subscriber:", e);
-                    }
-                });
-            }
+            emitToSubscribers(effectiveKey, snapshot, false);
         });
-        activeFirebaseListeners.set(effectiveKey, unsubFirebase);
+
+        // لعقدة المبيعات (sales): إضافة مستمعات فرعية فورية (Incremental Child Listeners) لضمان استلام أي بيعة جديدة أو تعديل أو حذف في 0ms
+        let unsubChildAdded: (() => void) | null = null;
+        let unsubChildChanged: (() => void) | null = null;
+        let unsubChildRemoved: (() => void) | null = null;
+
+        if (effectiveKey === "sales") {
+            const recentSalesQuery = query(refObj, limitToLast(25));
+            unsubChildAdded = onChildAdded(recentSalesQuery, (childSnap) => {
+                if (!childSnap.key) return;
+                const val = childSnap.val();
+                const currentSales = memoryCache.get("sales");
+                if (currentSales && typeof currentSales === "object") {
+                    const existing = currentSales[childSnap.key];
+                    if (!existing || JSON.stringify(existing) !== JSON.stringify(val)) {
+                        upsertCachedChild("sales", childSnap.key, val);
+                    }
+                }
+            });
+
+            unsubChildChanged = onChildChanged(refObj, (childSnap) => {
+                if (!childSnap.key) return;
+                upsertCachedChild("sales", childSnap.key, childSnap.val());
+            });
+
+            unsubChildRemoved = onChildRemoved(refObj, (childSnap) => {
+                if (!childSnap.key) return;
+                removeCachedChild("sales", childSnap.key);
+            });
+
+            // جلب فوري مباشر عبر REST عند بدء الاشتراك لضمان أحدث البيانات على تطبيق الهاتف PWA
+            fetchNodeViaRest("sales", "sales", refObj.key);
+        }
+
+        activeFirebaseListeners.set(effectiveKey, () => {
+            unsubFirebase();
+            if (unsubChildAdded) unsubChildAdded();
+            if (unsubChildChanged) unsubChildChanged();
+            if (unsubChildRemoved) unsubChildRemoved();
+        });
     }
 
     return () => {
