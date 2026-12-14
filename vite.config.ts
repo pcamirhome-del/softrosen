@@ -15,7 +15,7 @@ export default defineConfig(({ mode }) => {
       plugins: [
         react(),
         VitePWA({
-          registerType: 'prompt',
+          registerType: 'autoUpdate',
           injectRegister: null,
           includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png', 'fonts/Cairo-Regular.ttf', 'fonts/Cairo-Bold.ttf'],
           manifest: {
@@ -53,7 +53,7 @@ export default defineConfig(({ mode }) => {
             ],
           },
           workbox: {
-            skipWaiting: false,
+            skipWaiting: true,
             clientsClaim: true,
             cleanupOutdatedCaches: true,
             navigateFallback: null,

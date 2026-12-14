@@ -10,7 +10,7 @@
       ]
     },
     {
-      "source": "/(.*)\\.(js|css|mjs|svg|png|jpg|jpeg|webp|ico|woff|woff2)",
+      "source": "/(.*)\\.(css|mjs|svg|png|jpg|jpeg|webp|ico|woff|woff2|ttf)",
       "headers": [
         {
           "key": "Cache-Control",

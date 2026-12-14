@@ -127,8 +127,8 @@ const App: React.FC = () => {
   );
   const [isPWAInstalled, setIsPWAInstalled] = useState(false);
   const [showInstallModal, setShowInstallModal] = useState(false);
-  const [swWaitingWorker, setSwWaitingWorker] = useState<ServiceWorker | null>(null);
-  const userTriggeredSwUpdateRef = useRef(false);
+  const [swUpdateBanner, setSwUpdateBanner] = useState<'deferred' | 'reloading' | null>(null);
+  const hasReloadedForUpdateRef = useRef(false);
 
   useModalBodyLock(showInstallModal || Boolean(selectedNotif));
 
@@ -191,6 +191,30 @@ const App: React.FC = () => {
     }
   };
 
+  const clearOldAppCachesAndReload = useCallback(async () => {
+    if (hasReloadedForUpdateRef.current) return;
+    hasReloadedForUpdateRef.current = true;
+    const PRESERVED_CACHES = new Set([
+      'soft-rose-device-vault',
+      'imgbb-permanent-images',
+      'google-fonts-cache',
+      'gstatic-fonts-cache'
+    ]);
+    try {
+      if (typeof caches !== 'undefined') {
+        const cacheNames = await caches.keys();
+        await Promise.all(
+          cacheNames
+            .filter((name) => !PRESERVED_CACHES.has(name))
+            .map((name) => caches.delete(name).catch(() => false))
+        );
+      }
+    } catch {
+      // Non-fatal
+    }
+    window.location.reload();
+  }, []);
+
   useEffect(() => {
     if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
 
@@ -212,12 +236,88 @@ const App: React.FC = () => {
     let isDisposed = false;
     let swReg: ServiceWorkerRegistration | null = null;
     let updateInterval: ReturnType<typeof setInterval> | null = null;
+    let deferredTimer: ReturnType<typeof setTimeout> | null = null;
+    let reloadCountdownTimer: ReturnType<typeof setTimeout> | null = null;
     let trackedInstallingWorker: ServiceWorker | null = null;
+    let cleanupTypingWatchers: (() => void) | null = null;
+    let lastUpdateCheckAt = 0;
+
+    const hadControllerAtMount = Boolean(navigator.serviceWorker.controller);
+    let sawUpdateFound = false;
+
+    const isUserTypingInInput = (): boolean => {
+      const el = document.activeElement as HTMLElement | null;
+      if (!el) return false;
+      const tag = el.tagName?.toUpperCase();
+      if (tag === 'TEXTAREA' || el.isContentEditable) return true;
+      if (tag === 'INPUT') {
+        const type = ((el as HTMLInputElement).type || 'text').toLowerCase();
+        return !['button', 'submit', 'reset', 'checkbox', 'radio', 'file', 'hidden'].includes(type);
+      }
+      return false;
+    };
+
+    const scheduleDeferredReload = () => {
+      if (isDisposed || hasReloadedForUpdateRef.current) return;
+      setSwUpdateBanner('deferred');
+
+      const startTwoSecondFinalNotice = () => {
+        if (cleanupTypingWatchers) {
+          cleanupTypingWatchers();
+          cleanupTypingWatchers = null;
+        }
+        if (isDisposed || hasReloadedForUpdateRef.current) return;
+        setSwUpdateBanner('reloading');
+        if (reloadCountdownTimer) clearTimeout(reloadCountdownTimer);
+        reloadCountdownTimer = setTimeout(() => {
+          void clearOldAppCachesAndReload();
+        }, 2000);
+      };
+
+      const resetIdleTimer = () => {
+        if (deferredTimer) clearTimeout(deferredTimer);
+        deferredTimer = setTimeout(() => {
+          startTwoSecondFinalNotice();
+        }, 4000);
+      };
+
+      const onUserActivity = () => {
+        if (isUserTypingInInput()) {
+          resetIdleTimer();
+        }
+      };
+
+      const onFocusOut = () => {
+        setTimeout(() => {
+          if (!isUserTypingInInput()) {
+            if (deferredTimer) clearTimeout(deferredTimer);
+            startTwoSecondFinalNotice();
+          }
+        }, 250);
+      };
+
+      document.addEventListener('input', onUserActivity, true);
+      document.addEventListener('keydown', onUserActivity, true);
+      document.addEventListener('focusout', onFocusOut, true);
+
+      cleanupTypingWatchers = () => {
+        document.removeEventListener('input', onUserActivity, true);
+        document.removeEventListener('keydown', onUserActivity, true);
+        document.removeEventListener('focusout', onFocusOut, true);
+      };
+
+      resetIdleTimer();
+    };
 
     const handleControllerChange = () => {
-      if (userTriggeredSwUpdateRef.current) {
-        userTriggeredSwUpdateRef.current = false;
-        window.location.reload();
+      if (isDisposed || hasReloadedForUpdateRef.current) return;
+      if (!hadControllerAtMount && !sawUpdateFound) return;
+
+      if (!isUserTypingInInput()) {
+        setSwUpdateBanner('reloading');
+        void clearOldAppCachesAndReload();
+      } else {
+        scheduleDeferredReload();
       }
     };
 
@@ -227,12 +327,13 @@ const App: React.FC = () => {
         trackedInstallingWorker.state === 'installed' &&
         navigator.serviceWorker.controller
       ) {
-        setSwWaitingWorker(trackedInstallingWorker);
+        trackedInstallingWorker.postMessage({ type: 'SKIP_WAITING' });
       }
     };
 
     const handleUpdateFound = () => {
       if (!swReg || !swReg.installing) return;
+      sawUpdateFound = true;
       if (trackedInstallingWorker) {
         trackedInstallingWorker.removeEventListener('statechange', handleInstallingStateChange);
       }
@@ -240,21 +341,32 @@ const App: React.FC = () => {
       trackedInstallingWorker.addEventListener('statechange', handleInstallingStateChange);
     };
 
-    const triggerUpdateCheck = () => {
-      if (swReg && navigator.onLine) {
-        swReg.update().catch(() => {});
-      }
+    const triggerUpdateCheck = (force = false) => {
+      if (!swReg || !navigator.onLine) return;
+      const now = Date.now();
+      if (!force && now - lastUpdateCheckAt < 4000) return;
+      lastUpdateCheckAt = now;
+      swReg.update().catch(() => {});
     };
 
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        triggerUpdateCheck();
+        triggerUpdateCheck(false);
       }
+    };
+
+    const handleWindowFocus = () => {
+      triggerUpdateCheck(false);
+    };
+
+    const handleOnlineCheck = () => {
+      triggerUpdateCheck(false);
     };
 
     navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange);
     document.addEventListener('visibilitychange', handleVisibilityChange);
-    window.addEventListener('online', triggerUpdateCheck);
+    window.addEventListener('focus', handleWindowFocus);
+    window.addEventListener('online', handleOnlineCheck);
 
     navigator.serviceWorker
       .register('/sw.js', { updateViaCache: 'none' })
@@ -262,10 +374,12 @@ const App: React.FC = () => {
         if (isDisposed) return;
         swReg = reg;
         if (reg.waiting) {
-          setSwWaitingWorker(reg.waiting);
+          sawUpdateFound = true;
+          reg.waiting.postMessage({ type: 'SKIP_WAITING' });
         }
         reg.addEventListener('updatefound', handleUpdateFound);
-        updateInterval = setInterval(triggerUpdateCheck, 60000);
+        triggerUpdateCheck(true);
+        updateInterval = setInterval(() => triggerUpdateCheck(false), 60000);
       })
       .catch(() => {});
 
@@ -273,24 +387,31 @@ const App: React.FC = () => {
       isDisposed = true;
       navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      window.removeEventListener('online', triggerUpdateCheck);
+      window.removeEventListener('focus', handleWindowFocus);
+      window.removeEventListener('online', handleOnlineCheck);
       if (swReg) {
         swReg.removeEventListener('updatefound', handleUpdateFound);
       }
       if (trackedInstallingWorker) {
         trackedInstallingWorker.removeEventListener('statechange', handleInstallingStateChange);
       }
+      if (cleanupTypingWatchers) {
+        cleanupTypingWatchers();
+      }
+      if (deferredTimer) {
+        clearTimeout(deferredTimer);
+      }
+      if (reloadCountdownTimer) {
+        clearTimeout(reloadCountdownTimer);
+      }
       if (updateInterval) {
         clearInterval(updateInterval);
       }
     };
-  }, []);
+  }, [clearOldAppCachesAndReload]);
 
-  const handleApplySwUpdate = () => {
-    if (!swWaitingWorker) return;
-    userTriggeredSwUpdateRef.current = true;
-    swWaitingWorker.postMessage({ type: 'SKIP_WAITING' });
-    setSwWaitingWorker(null);
+  const handleApplyImmediateReload = () => {
+    void clearOldAppCachesAndReload();
   };
 
   const getConfiguredDownloadUrl = (): string => {
@@ -1347,36 +1468,37 @@ const App: React.FC = () => {
     </div>
     )}
 
-    {swWaitingWorker && (
+    {swUpdateBanner && (
       <div
         dir="rtl"
         className="fixed bottom-16 md:bottom-5 left-1/2 -translate-x-1/2 z-[10040] w-[92vw] max-w-md backdrop-blur-xl bg-slate-900/95 border border-blue-500/50 rounded-2xl p-3.5 shadow-[0_8px_30px_rgba(37,99,235,0.4)] flex items-center justify-between gap-3 text-white"
       >
         <div className="flex items-center gap-2.5 min-w-0">
           <div className="p-2 rounded-xl bg-blue-500/20 border border-blue-400/30 text-blue-300 shrink-0">
-            <RefreshCw size={18} />
+            <RefreshCw size={18} className={swUpdateBanner === 'reloading' ? 'animate-spin' : ''} />
           </div>
           <div className="min-w-0">
-            <div className="text-xs sm:text-sm font-black text-white">يوجد تحديث جديد للتطبيق</div>
-            <div className="text-[11px] text-blue-200/80 font-semibold truncate">اضغط تحديث لتطبيق التحسينات فوراً</div>
+            <div className="text-xs sm:text-sm font-black text-white">
+              {swUpdateBanner === 'reloading'
+                ? 'تم تحميل تحديث جديد للنظام'
+                : 'يوجد تحديث جاهز للتطبيق'}
+            </div>
+            <div className="text-[11px] text-blue-200/80 font-semibold truncate">
+              {swUpdateBanner === 'reloading'
+                ? 'جاري تحديث الصفحة لتطبيق آخر نسخة...'
+                : 'سيتم التحديث تلقائياً فور الانتهاء من الكتابة'}
+            </div>
           </div>
         </div>
-        <div className="flex items-center gap-1.5 shrink-0">
+        {swUpdateBanner === 'deferred' && (
           <button
             type="button"
-            onClick={handleApplySwUpdate}
-            className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-black text-xs transition cursor-pointer shadow active:scale-95 whitespace-nowrap"
+            onClick={handleApplyImmediateReload}
+            className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-black text-xs transition cursor-pointer shadow active:scale-95 whitespace-nowrap shrink-0"
           >
             تحديث الآن
           </button>
-          <button
-            type="button"
-            onClick={() => setSwWaitingWorker(null)}
-            className="px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-gray-300 font-bold text-xs transition cursor-pointer whitespace-nowrap"
-          >
-            لاحقاً
-          </button>
-        </div>
+        )}
       </div>
     )}
 
