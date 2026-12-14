@@ -1,8 +1,15 @@
-import { onCachedValue } from "../firebaseCache";
+import {
+    onCachedValue,
+    getLeaveYearStartMs,
+    enqueueOrExecuteWrite,
+    upsertCachedChild,
+    removeCachedChild,
+    optimisticMergeChild
+} from "../firebaseCache";
 
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { db } from '../firebase';
-import { ref, onValue, set, push, remove, update } from "firebase/database";
+import { ref, push, query, orderByChild, startAt, runTransaction } from "firebase/database";
 import { User, LeaveBalance, LeaveRecord } from '../types';
 import { 
     Trash2, Edit, CalendarPlus, X, Save, History, 
@@ -11,8 +18,9 @@ import {
     FileDown, Loader2, Sparkles, ChevronDown, ChevronUp, MapPin
 } from 'lucide-react';
 import { exportToCSV, exportToExcel } from '../utils';
-import html2canvas from 'html2canvas';
-import { jsPDF } from 'jspdf';
+import { exportHtmlReportToPdf, setPdfProgress } from '../utils/pdfExport';
+import { useModalBodyLock } from '../utils/modalLock';
+import { appAlert, appConfirm } from '../utils/dialog';
 
 interface Props {
     user: User;
@@ -20,18 +28,378 @@ interface Props {
     openAddLeaveTrigger?: number;
 }
 
+interface EmployeeLeaveCardProps {
+    u: User;
+    balance: LeaveBalance;
+    userAllHistory: ({ id: string } & LeaveRecord)[];
+    pStartMs: number;
+    pEndMs: number;
+    curYear: number;
+    periodMonthLabel: string;
+    isAdmin: boolean;
+    viewArchived: boolean;
+    onEditBalance: (balance: LeaveBalance) => void;
+    onDeleteUser: (userKey: string, userName: string) => void;
+    onArchiveUser: (userKey: string, isArchiving: boolean) => void;
+    onViewHistory: (userId: string, name: string) => void;
+    onStartEditRecord: (rec: LeaveRecord & { id: string }) => void;
+    onDeleteRecord: (id: string, rec: LeaveRecord & any) => void;
+    formatLeaveTitle: (rec: LeaveRecord) => string;
+    isFullWidthDesktop?: boolean;
+}
+
+const EmployeeLeaveCard: React.FC<EmployeeLeaveCardProps> = React.memo(({
+    u,
+    balance,
+    userAllHistory,
+    pStartMs,
+    pEndMs,
+    curYear,
+    periodMonthLabel,
+    isAdmin,
+    viewArchived,
+    onEditBalance,
+    onDeleteUser,
+    onArchiveUser,
+    onViewHistory,
+    onStartEditRecord,
+    onDeleteRecord,
+    formatLeaveTitle,
+    isFullWidthDesktop = false,
+}) => {
+    const {
+        userMonthHistory,
+        monthlyAnnual,
+        monthlyCasual,
+        monthlyOfficial,
+        monthlySick,
+        monthlyExams,
+        monthlyUnpaid,
+        monthlyPenalty,
+        monthlySummer,
+        monthlyCustom,
+        totalMonthDays,
+        totalSummerDays,
+        summerTooltip,
+    } = useMemo(() => {
+        const yStartMs = new Date(curYear, 0, 1, 0, 0, 0, 0).getTime();
+        const yEndMs = new Date(curYear, 11, 31, 23, 59, 59, 999).getTime();
+
+        const monthRecs: ({ id: string } & LeaveRecord)[] = [];
+        const summerRecs: ({ id: string } & LeaveRecord)[] = [];
+        let mAnnual = 0, mCasual = 0, mOfficial = 0, mSick = 0, mExams = 0, mUnpaid = 0, mPenalty = 0, mSummer = 0, mCustom = 0, mTotal = 0;
+
+        for (let i = 0; i < userAllHistory.length; i++) {
+            const h = userAllHistory[i];
+            const hMs = new Date(h.date).getTime();
+            if (h.type === 'summer') {
+                summerRecs.push(h);
+            }
+            if (hMs >= pStartMs && hMs <= pEndMs) {
+                monthRecs.push(h);
+                const d = Number(h.days) || 0;
+                if (h.type === 'annual') mAnnual += d;
+                else if (h.type === 'casual') mCasual += d;
+                else if (h.type === 'official') mOfficial += d;
+                else if (h.type === 'sick') mSick += d;
+                else if (h.type === 'exams') mExams += d;
+                else if (h.type === 'unpaid') mUnpaid += d;
+                else if (h.type === 'penalty') mPenalty += d;
+                else if (h.type === 'summer') mSummer += d;
+                else if (h.type === 'custom') mCustom += d;
+                if (h.type !== 'official') mTotal += d;
+            }
+            void yStartMs;
+            void yEndMs;
+        }
+
+        monthRecs.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+        summerRecs.sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+
+        const sDays = summerRecs.reduce((s, h) => s + (Number(h.days) || 0), 0) || Number((balance as any).summer || 0);
+        let sTooltip = '';
+        if (summerRecs.length > 0) {
+            sTooltip = summerRecs.map(rec => {
+                const startD = new Date(rec.date);
+                const numDays = Math.ceil(Number(rec.days) || 1);
+                if (numDays > 1) {
+                    const endD = new Date(startD);
+                    endD.setDate(endD.getDate() + numDays - 1);
+                    const y = endD.getFullYear();
+                    const m = String(endD.getMonth() + 1).padStart(2, '0');
+                    const d = String(endD.getDate()).padStart(2, '0');
+                    return `${numDays} يوم (من ${rec.date} إلى ${y}-${m}-${d})`;
+                }
+                return `${numDays} يوم (بتاريخ ${rec.date})`;
+            }).join('\n');
+        } else if (sDays > 0) {
+            sTooltip = 'رصيد مرحل أو مسجل بدون تواريخ تفصيلية';
+        } else {
+            sTooltip = 'لا توجد إجازات مصيف مسجلة';
+        }
+
+        return {
+            userMonthHistory: monthRecs,
+            monthlyAnnual: mAnnual,
+            monthlyCasual: mCasual,
+            monthlyOfficial: mOfficial,
+            monthlySick: mSick,
+            monthlyExams: mExams,
+            monthlyUnpaid: mUnpaid,
+            monthlyPenalty: mPenalty,
+            monthlySummer: mSummer,
+            monthlyCustom: mCustom,
+            totalMonthDays: mTotal,
+            totalSummerDays: sDays,
+            summerTooltip: sTooltip,
+        };
+    }, [userAllHistory, pStartMs, pEndMs, curYear, balance]);
+
+    return (
+        <div className="p-5 rounded-3xl border border-white/10 bg-gray-800 text-white shadow-xl relative overflow-hidden flex flex-col transition-all duration-200">
+            <div className={`flex justify-between gap-3 mb-4 pb-3 border-b border-white/10 ${isFullWidthDesktop ? 'flex-col md:flex-row md:items-center' : 'items-start'}`}>
+                <div className={isFullWidthDesktop ? 'flex flex-wrap md:flex-nowrap items-center gap-2 md:gap-3 min-w-0' : ''}>
+                    <div className="font-black text-xl text-blue-400 flex items-center gap-2 whitespace-nowrap">
+                        <span>{u.name}</span>
+                        <span className="text-[10px] bg-blue-500/20 text-blue-300 font-bold px-2 py-0.5 rounded-full border border-blue-500/30 whitespace-nowrap">{u.role === 'admin' ? 'مدير' : 'موظف'}</span>
+                    </div>
+                    <div className={`flex items-center gap-2 whitespace-nowrap ${isFullWidthDesktop ? 'mt-0' : 'mt-0.5'}`}>
+                        <span className="text-[11px] opacity-40 font-mono">@{u.username}</span>
+                        <span className="text-[10px] text-blue-300/80 font-bold bg-blue-500/10 px-2 py-0.5 rounded-md border border-blue-500/20">من 1/1 إلى 31/12</span>
+                    </div>
+                </div>
+                <div className="flex gap-1.5 items-center shrink-0 whitespace-nowrap">
+                    {isAdmin && (
+                        <>
+                            {!viewArchived ? (
+                                <>
+                                    <button 
+                                        onClick={() => onEditBalance(balance)} 
+                                        className="p-2 bg-white/5 hover:bg-blue-600/20 text-blue-400 rounded-xl transition border border-white/5"
+                                        title="تعديل الرصيد"
+                                    >
+                                        <Edit size={14}/>
+                                    </button>
+                                    <button 
+                                        onClick={() => onDeleteUser(u.key!, u.name)} 
+                                        className="p-2 bg-white/5 hover:bg-red-600/20 text-red-400 rounded-xl transition border border-white/5"
+                                        title="حذف البيانات"
+                                    >
+                                        <Trash2 size={14}/>
+                                    </button>
+                                    <button 
+                                        onClick={() => onArchiveUser(u.key!, true)} 
+                                        className="p-2 bg-white/5 hover:bg-orange-600/20 text-orange-400 rounded-xl transition border border-white/5"
+                                        title="أرشفة الحساب"
+                                    >
+                                        <Archive size={14}/>
+                                    </button>
+                                </>
+                            ) : (
+                                <button 
+                                    onClick={() => onArchiveUser(u.key!, false)} 
+                                    className="px-2.5 py-1.5 bg-teal-600/20 hover:bg-teal-600 text-teal-300 hover:text-white rounded-xl transition border border-teal-500/30 flex items-center gap-1 text-xs font-bold whitespace-nowrap"
+                                    title="إلغاء الأرشفة واستعادة الموظف"
+                                >
+                                    <RotateCcw size={13}/>
+                                    <span>إلغاء الأرشفة</span>
+                                </button>
+                            )}
+                        </>
+                    )}
+                    <button 
+                        onClick={() => onViewHistory(u.key!, u.name)} 
+                        className="text-xs font-bold bg-blue-600/20 text-blue-300 hover:bg-blue-600 hover:text-white px-3 py-2 rounded-xl transition border border-blue-500/30 flex items-center gap-1 whitespace-nowrap"
+                    >
+                        <History size={13} /> السجل الكلي
+                    </button>
+                </div>
+            </div>
+
+            <div className={`grid grid-cols-1 ${isFullWidthDesktop ? 'gap-4' : 'md:grid-cols-2 gap-4 items-start'}`}>
+                <div className="bg-black/25 p-3.5 rounded-2xl border border-white/5 flex flex-col">
+                    <div>
+                        <div className="text-xs font-black text-blue-300 mb-2.5 pb-1.5 border-b border-white/10 flex flex-wrap md:flex-nowrap items-center justify-between gap-2">
+                            <span className="flex items-center gap-1.5 whitespace-nowrap">
+                                <CalendarIcon size={13} className="text-blue-400 shrink-0"/>
+                                <span>قائمة أرصدة الإجازات</span>
+                            </span>
+                            <div className="flex items-center gap-2 whitespace-nowrap">
+                                {isFullWidthDesktop && balance.weeklyDays && balance.weeklyDays.length > 0 && (
+                                    <span className="text-[10px] text-purple-300 font-bold bg-purple-900/30 px-2.5 py-0.5 rounded-lg border border-purple-500/25">
+                                        إجازة أسبوعية: {balance.weeklyDays.join('، ')}
+                                    </span>
+                                )}
+                                <span className="text-[10px] text-green-400 font-bold">محدثة لحظياً</span>
+                            </div>
+                        </div>
+
+                        <div className={`grid grid-cols-2 gap-2 ${isFullWidthDesktop ? 'md:grid-cols-7' : ''}`}>
+                            <div className="p-2.5 bg-green-500/10 rounded-xl border border-green-500/20 flex flex-col items-center justify-center text-center">
+                                <span className="text-[10px] opacity-90 font-black uppercase text-green-300 whitespace-nowrap">متبقي السنوي</span>
+                                <span className="text-lg font-black text-green-400 mt-0.5 whitespace-nowrap">{balance.annual ?? 21} <span className="text-[9px]">يوم</span></span>
+                            </div>
+
+                            <div className="p-2.5 bg-yellow-500/10 rounded-xl border border-yellow-500/20 flex flex-col items-center justify-center text-center">
+                                <span className="text-[10px] opacity-90 font-black uppercase text-yellow-300 whitespace-nowrap">متبقي العارضة</span>
+                                <span className="text-lg font-black text-yellow-400 mt-0.5 whitespace-nowrap">{balance.casual ?? 7} <span className="text-[9px]">يوم</span></span>
+                            </div>
+
+                            <div className="p-2.5 bg-orange-500/10 rounded-xl border border-orange-500/20 flex flex-col items-center justify-center text-center">
+                                <span className="text-[10px] opacity-90 font-black uppercase text-orange-300 whitespace-nowrap">تخصم من الراتب</span>
+                                <span className="text-lg font-black text-orange-400 mt-0.5 whitespace-nowrap">{monthlyUnpaid} <span className="text-[9px]">يوم</span></span>
+                            </div>
+
+                            <div className="p-2.5 bg-red-500/10 rounded-xl border border-red-500/20 flex flex-col items-center justify-center text-center">
+                                <span className="text-[10px] opacity-90 font-black uppercase text-red-300 whitespace-nowrap">مرضي</span>
+                                <span className="text-lg font-black text-red-400 mt-0.5 whitespace-nowrap">{monthlySick} <span className="text-[9px]">يوم</span></span>
+                            </div>
+
+                            <div className="p-2.5 bg-purple-500/10 rounded-xl border border-purple-500/20 flex flex-col items-center justify-center text-center">
+                                <span className="text-[10px] opacity-75 font-black uppercase text-purple-300 whitespace-nowrap">امتحانات</span>
+                                <span className="text-lg font-black text-purple-400 whitespace-nowrap">{balance.exams ?? 0} <span className="text-[9px]">يوم</span></span>
+                            </div>
+
+                            <div className="p-2.5 bg-rose-500/10 rounded-xl border border-rose-500/20 flex flex-col items-center justify-center text-center">
+                                <span className="text-[10px] opacity-75 font-black uppercase text-rose-300 whitespace-nowrap">جزاء</span>
+                                <span className="text-lg font-black text-rose-400 whitespace-nowrap">{(balance as any).penalty ?? 0} <span className="text-[9px]">يوم</span></span>
+                            </div>
+
+                            <div 
+                                className={`${isFullWidthDesktop ? 'col-span-2 md:col-span-1 items-center text-center' : 'col-span-2 justify-between'} p-2.5 bg-teal-500/10 rounded-xl border border-teal-500/20 flex flex-col gap-1 cursor-help`}
+                                title={summerTooltip}
+                            >
+                                <div className={`flex items-center ${isFullWidthDesktop ? 'flex-col justify-center' : 'justify-between px-1'}`}>
+                                    <span className="text-[10px] opacity-90 font-black uppercase text-teal-300 whitespace-nowrap">إجازة مصيف</span>
+                                    <span className={`${isFullWidthDesktop ? 'text-lg mt-0.5' : 'text-base'} font-black text-teal-400 whitespace-nowrap`}>{totalSummerDays} <span className="text-[9px]">يوم</span></span>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    {!isFullWidthDesktop && balance.weeklyDays && balance.weeklyDays.length > 0 && (
+                        <div className="p-2 bg-purple-900/20 rounded-xl border border-purple-500/20 text-center mt-2.5">
+                            <span className="text-[10px] text-purple-300 font-bold">إجازة أسبوعية: {balance.weeklyDays.join('، ')}</span>
+                        </div>
+                    )}
+                </div>
+
+                <div className="bg-black/35 p-3.5 rounded-2xl border border-white/5 flex flex-col">
+                    <div className={isFullWidthDesktop ? 'flex flex-col md:flex-row md:items-center md:justify-between gap-2.5 pb-2.5 mb-2 border-b border-white/10' : ''}>
+                        <div className={`text-xs font-black text-amber-300 flex items-center justify-between gap-2 whitespace-nowrap ${isFullWidthDesktop ? '' : 'mb-2.5 pb-1.5 border-b border-white/10'}`}>
+                            <span className="flex items-center gap-1.5 whitespace-nowrap">
+                                <CalendarIcon size={13} className="text-amber-400 shrink-0"/>
+                                <span>سجل إجازات شهر {periodMonthLabel}</span>
+                            </span>
+                            <span className="text-[10px] bg-amber-500/20 text-amber-300 px-2 py-0.5 rounded-md font-bold whitespace-nowrap">
+                                إجمالي: {totalMonthDays} يوم
+                            </span>
+                        </div>
+
+                        <div className={isFullWidthDesktop ? 'flex flex-wrap md:flex-nowrap items-center gap-1.5 whitespace-nowrap' : 'grid grid-cols-3 gap-1.5 mb-2.5'}>
+                            <div className={`bg-green-500/15 border border-green-500/30 rounded-xl ${isFullWidthDesktop ? 'px-2.5 py-1 flex items-center gap-1.5' : 'p-2 text-center'}`}>
+                                <div className="text-[10px] font-bold text-green-300 whitespace-nowrap">أخذ سنوي</div>
+                                <div className={`${isFullWidthDesktop ? 'text-xs' : 'text-base mt-0.5'} font-black text-green-400 whitespace-nowrap`}>{monthlyAnnual} <span className="text-[9px]">يوم</span></div>
+                            </div>
+                            <div className={`bg-yellow-500/15 border border-yellow-500/30 rounded-xl ${isFullWidthDesktop ? 'px-2.5 py-1 flex items-center gap-1.5' : 'p-2 text-center'}`}>
+                                <div className="text-[10px] font-bold text-yellow-300 whitespace-nowrap">أخذ عارضة</div>
+                                <div className={`${isFullWidthDesktop ? 'text-xs' : 'text-base mt-0.5'} font-black text-yellow-400 whitespace-nowrap`}>{monthlyCasual} <span className="text-[9px]">يوم</span></div>
+                            </div>
+                            <div className={`bg-blue-500/15 border border-blue-500/30 rounded-xl ${isFullWidthDesktop ? 'px-2.5 py-1 flex items-center gap-1.5' : 'p-2 text-center'}`}>
+                                <div className="text-[10px] font-bold text-blue-300 whitespace-nowrap">إضافي</div>
+                                <div className={`${isFullWidthDesktop ? 'text-xs' : 'text-base mt-0.5'} font-black text-blue-400 whitespace-nowrap`}>{monthlyOfficial} <span className="text-[9px]">يوم</span></div>
+                            </div>
+                            {isFullWidthDesktop && monthlySick > 0 && <span className="text-[10px] bg-red-500/20 text-red-300 border border-red-500/30 px-2.5 py-1 rounded-xl font-bold whitespace-nowrap">مرضي: {monthlySick} يوم</span>}
+                            {isFullWidthDesktop && monthlyExams > 0 && <span className="text-[10px] bg-purple-500/20 text-purple-300 border border-purple-500/30 px-2.5 py-1 rounded-xl font-bold whitespace-nowrap">امتحانات: {monthlyExams} يوم</span>}
+                            {isFullWidthDesktop && monthlyUnpaid > 0 && <span className="text-[10px] bg-orange-500/20 text-orange-300 border border-orange-500/30 px-2.5 py-1 rounded-xl font-bold whitespace-nowrap">غياب بإذن: {monthlyUnpaid} يوم</span>}
+                            {isFullWidthDesktop && monthlyPenalty > 0 && <span className="text-[10px] bg-rose-500/20 text-rose-300 border border-rose-500/30 px-2.5 py-1 rounded-xl font-bold whitespace-nowrap">جزاء: {monthlyPenalty} يوم</span>}
+                            {isFullWidthDesktop && monthlySummer > 0 && <span className="text-[10px] bg-teal-500/20 text-teal-300 border border-teal-500/30 px-2.5 py-1 rounded-xl font-bold whitespace-nowrap">مصيف: {monthlySummer} يوم</span>}
+                            {isFullWidthDesktop && monthlyCustom > 0 && <span className="text-[10px] bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 px-2.5 py-1 rounded-xl font-bold whitespace-nowrap">مخصص: {monthlyCustom} يوم</span>}
+                        </div>
+
+                        {!isFullWidthDesktop && (monthlySick > 0 || monthlyExams > 0 || monthlyUnpaid > 0 || monthlyPenalty > 0 || monthlySummer > 0 || monthlyCustom > 0) && (
+                            <div className="flex flex-wrap gap-1 mb-2">
+                                {monthlySick > 0 && <span className="text-[9px] bg-red-500/20 text-red-300 border border-red-500/30 px-2 py-0.5 rounded-md font-bold">مرضي: {monthlySick} يوم</span>}
+                                {monthlyExams > 0 && <span className="text-[9px] bg-purple-500/20 text-purple-300 border border-purple-500/30 px-2 py-0.5 rounded-md font-bold">امتحانات: {monthlyExams} يوم</span>}
+                                {monthlyUnpaid > 0 && <span className="text-[9px] bg-orange-500/20 text-orange-300 border border-orange-500/30 px-2 py-0.5 rounded-md font-bold">غياب بإذن: {monthlyUnpaid} يوم</span>}
+                                {monthlyPenalty > 0 && <span className="text-[9px] bg-rose-500/20 text-rose-300 border border-rose-500/30 px-2 py-0.5 rounded-md font-bold">جزاء: {monthlyPenalty} يوم</span>}
+                                {monthlySummer > 0 && <span className="text-[9px] bg-teal-500/20 text-teal-300 border border-teal-500/30 px-2 py-0.5 rounded-md font-bold">مصيف: {monthlySummer} يوم</span>}
+                                {monthlyCustom > 0 && <span className="text-[9px] bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 px-2 py-0.5 rounded-md font-bold">مخصص: {monthlyCustom} يوم</span>}
+                            </div>
+                        )}
+                    </div>
+
+                    <div className="space-y-1.5 mt-1">
+                        {userMonthHistory.length === 0 ? (
+                            <div className="text-center py-4 text-[11px] text-white/40 italic bg-white/5 rounded-xl border border-white/5">
+                                لا توجد إجازات مسجلة لدورة هذا الشهر
+                            </div>
+                        ) : (
+                            userMonthHistory.map(rec => (
+                                <div key={rec.id} className="bg-white/5 hover:bg-white/10 rounded-xl p-2 flex items-center justify-between gap-2 border border-white/5 transition text-xs">
+                                    <div className="flex items-center gap-2 min-w-0">
+                                        <span className={`w-2 h-2 rounded-full shrink-0 ${
+                                            rec.type === 'annual' ? 'bg-green-400' :
+                                            rec.type === 'casual' ? 'bg-yellow-400' :
+                                            rec.type === 'official' ? 'bg-blue-400' :
+                                            rec.type === 'sick' ? 'bg-red-400' :
+                                            rec.type === 'exams' ? 'bg-purple-400' :
+                                            rec.type === 'unpaid' ? 'bg-orange-400' :
+                                            rec.type === 'penalty' ? 'bg-rose-500' :
+                                            rec.type === 'summer' ? 'bg-teal-400' : 'bg-cyan-400'
+                                        }`}></span>
+                                        <div className={isFullWidthDesktop ? 'flex items-center gap-2.5 min-w-0 whitespace-nowrap' : ''}>
+                                            <div className="font-bold text-[11px] text-white truncate">
+                                                {formatLeaveTitle(rec)}
+                                            </div>
+                                            <div className={`${isFullWidthDesktop ? 'text-[10px]' : 'text-[9px]'} text-gray-400 font-mono whitespace-nowrap`}>{rec.date}</div>
+                                        </div>
+                                    </div>
+                                    <div className="flex items-center gap-2 shrink-0 whitespace-nowrap">
+                                        <span className="font-black text-xs text-white bg-white/10 px-2 py-0.5 rounded-lg whitespace-nowrap">{rec.days} يوم</span>
+                                        {isAdmin && (
+                                            <div className="flex items-center gap-1">
+                                                <button 
+                                                    onClick={() => onStartEditRecord(rec)}
+                                                    className="text-blue-400 hover:text-blue-300 p-1 hover:bg-blue-500/10 rounded-lg transition"
+                                                    title="تعديل الإجازة"
+                                                >
+                                                    <Edit size={12}/>
+                                                </button>
+                                                <button 
+                                                    onClick={() => onDeleteRecord(rec.id, rec)}
+                                                    className="text-red-400 hover:text-red-300 p-1 hover:bg-red-500/10 rounded-lg transition"
+                                                    title="حذف"
+                                                >
+                                                    <Trash2 size={12}/>
+                                                </button>
+                                            </div>
+                                        )}
+                                    </div>
+                                </div>
+                            ))
+                        )}
+                    </div>
+                </div>
+            </div>
+        </div>
+    );
+});
+
 const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigger }) => {
     const [balances, setBalances] = useState<Record<string, LeaveBalance>>({});
     const [usersList, setUsersList] = useState<User[]>([]);
     const [allHistory, setAllHistory] = useState<({id: string} & LeaveRecord)[]>([]);
     
     const [showAddLeaveModal, setShowAddLeaveModal] = useState(false);
+    const [showAddLeaveMonthLogModal, setShowAddLeaveMonthLogModal] = useState(false);
 
     useEffect(() => {
         if (openAddLeaveTrigger && openAddLeaveTrigger > 0) {
             setShowAddLeaveModal(true);
         } else {
             setShowAddLeaveModal(false);
+            setShowAddLeaveMonthLogModal(false);
         }
     }, [openAddLeaveTrigger]);
     const [showHistoryDetailsModal, setShowHistoryDetailsModal] = useState(false);
@@ -53,6 +421,10 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         const now = new Date();
         return now.getDate() >= 21 ? new Date(now.getFullYear(), now.getMonth(), 21) : new Date(now.getFullYear(), now.getMonth() - 1, 21);
     });
+    const [loadOlderLeaves, setLoadOlderLeaves] = useState(false);
+    const unpaidResetInFlightRef = useRef<Set<string>>(new Set());
+    const userRoleRef = useRef(user.role);
+    userRoleRef.current = user.role;
 
     const [selectedUser, setSelectedUser] = useState('');
     const [leaveDate, setLeaveDate] = useState('');
@@ -121,12 +493,33 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
     const [expandedCoordYear, setExpandedCoordYear] = useState<number | null>(null);
     const [expandedCoordMonthKey, setExpandedCoordMonthKey] = useState<string | null>(null);
     const [adminPreviewCoordEmp, setAdminPreviewCoordEmp] = useState<string>('all');
+    const [exportingCoordMonthKey, setExportingCoordMonthKey] = useState<string | null>(null);
 
     // شاشات خط السير وجدول خط السير الخاصة بحساب الموظف
     const [showMyRouteBranchesModal, setShowMyRouteBranchesModal] = useState(false);
     const [showMyRouteScheduleModal, setShowMyRouteScheduleModal] = useState(false);
     const [adminPreviewMyRouteKey, setAdminPreviewMyRouteKey] = useState<string>('');
     const [adminPreviewMyScheduleKey, setAdminPreviewMyScheduleKey] = useState<string>('');
+
+    // ترقيم/تجزئة العرض (Pagination) لمنع رندرة مئات البطاقات والسجلات دفعة واحدة
+    const [visibleUsersCount, setVisibleUsersCount] = useState(30);
+    const [historyVisibleCount, setHistoryVisibleCount] = useState(30);
+    const usersLoadMoreRef = useRef<HTMLDivElement>(null);
+
+    useModalBodyLock(
+        showAddLeaveModal ||
+        showAddLeaveMonthLogModal ||
+        showHistoryDetailsModal ||
+        showExportModal ||
+        Boolean(showEditBalanceModal) ||
+        Boolean(editingRecord) ||
+        showWeeklyModal ||
+        showRouteModal ||
+        showScheduleModal ||
+        showCoordIncentiveModal ||
+        showMyRouteBranchesModal ||
+        showMyRouteScheduleModal
+    );
 
     const getRoleTitle = (role?: string) => {
         if (!role) return 'موظف مبيعات';
@@ -267,18 +660,29 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         };
     };
 
-    const handleArchiveUser = async (userId: string, isArchiving: boolean) => {
-        const target = usersList.find(u => u.key === userId);
+    const usersListRef = useRef(usersList);
+    usersListRef.current = usersList;
+    const balancesRef = useRef(balances);
+    balancesRef.current = balances;
+
+    const handleArchiveUser = useCallback(async (userId: string, isArchiving: boolean) => {
+        const target = usersListRef.current.find(u => u.key === userId);
         const name = target?.name || target?.username || 'الموظف';
         const confirmMsg = isArchiving 
             ? `تأكيد الأرشفة:\nهل أنت متأكد من أرشفة حساب "${name}"؟\nسيتم إخفاؤه من جميع القوائم المنسدلة والحسابات المسجلة النشطة مع إبقائه في الأرشيف.`
             : `تأكيد استعادة الحساب:\nهل أنت متأكد من استعادة حساب "${name}" وإلغاء الأرشفة؟\nسيتم رجوع الاسم مرة أخرى للظهور في كافة القوائم المنسدلة المسجلة.`;
-        if (window.confirm(confirmMsg)) {
+        if (await appConfirm(confirmMsg)) {
             setUsersList(prev => prev.map(u => u.key === userId ? { ...u, isArchived: isArchiving } : u));
-            update(ref(db, `users/${userId}`), { isArchived: isArchiving });
-            alert(isArchiving ? `تمت أرشفة حساب "${name}" بنجاح.` : `تمت استعادة حساب "${name}" وإلغاء الأرشفة بنجاح.`);
+            optimisticMergeChild('users', userId, { isArchived: isArchiving });
+            enqueueOrExecuteWrite({
+                type: 'update',
+                path: `users/${userId}`,
+                payload: { isArchived: isArchiving },
+                createdAt: Date.now()
+            }).catch(err => console.error("Error archiving user:", err));
+            appAlert(isArchiving ? `تمت أرشفة حساب "${name}" بنجاح.` : `تمت استعادة حساب "${name}" وإلغاء الأرشفة بنجاح.`);
         }
-    };
+    }, []);
 
 
     // نوع البيانات: "remaining" (يتم الطرح) أو "accrued" (يتم الجمع كعداد)
@@ -295,38 +699,40 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
             }
         });
         
-        const unsubBalances = onCachedValue(ref(db, 'leave_balances'), 'leave_balances', snapshot => {
+        const unsubBalances = onCachedValue(ref(db, 'leave_balances'), 'leave_balances', (snapshot, isCached) => {
             if (snapshot.exists()) {
                 const data = snapshot.val() as Record<string, LeaveBalance>;
                 setBalances(data);
                 
-                // منطق التصفير التلقائي لخانة "غياب بأذن" في يوم 21 من كل شهر
+                // منطق التصفير التلقائي لخانة "غياب بأذن" في يوم 21 من كل شهر — مقصور على الأدمن فقط وبمعاملة ذرية
                 const now = new Date();
                 const day = now.getDate();
                 const currentMonthKey = `${now.getFullYear()}-${now.getMonth() + 1}`;
                 
-                if (day >= 21) {
-                    Object.keys(data).forEach(async (uKey) => {
+                if (userRoleRef.current === 'admin' && !isCached && day >= 21) {
+                    Object.keys(data).forEach((uKey) => {
                         const balance = data[uKey];
-                        if (balance.lastUnpaidReset !== currentMonthKey) {
-                            await update(ref(db, `leave_balances/${uKey}`), {
+                        if (!balance || balance.lastUnpaidReset === currentMonthKey) return;
+                        const lockKey = `${uKey}_${currentMonthKey}`;
+                        if (unpaidResetInFlightRef.current.has(lockKey)) return;
+                        unpaidResetInFlightRef.current.add(lockKey);
+                        runTransaction(ref(db, `leave_balances/${uKey}`), (current) => {
+                            if (!current || current.lastUnpaidReset === currentMonthKey) return;
+                            return {
+                                ...current,
                                 unpaid: 0,
                                 lastUnpaidReset: currentMonthKey
+                            };
+                        })
+                            .catch(() => {})
+                            .finally(() => {
+                                unpaidResetInFlightRef.current.delete(lockKey);
                             });
-                        }
                     });
                 }
             } else {
                 setBalances({});
             }
-        });
-        
-        const unsubHistory = onCachedValue(ref(db, 'leave_history'), 'leave_history', snapshot => {
-            if (snapshot.exists()) {
-                const data = snapshot.val();
-                const h: any = Object.keys(data).map(key => ({ id: key, ...data[key] }));
-                setAllHistory(h);
-            } else { setAllHistory([]); }
         });
         
         const unsubRoutes = onCachedValue(ref(db, 'routes'), 'routes', snapshot => {
@@ -356,8 +762,37 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
             }
         });
 
-        return () => { unsubUsers(); unsubBalances(); unsubHistory(); unsubRoutes(); unsubSchedules(); unsubIncentives(); };
+        return () => { unsubUsers(); unsubBalances(); unsubRoutes(); unsubSchedules(); unsubIncentives(); };
     }, []);
+
+    // اشتراك منفصل ومقيد لنطاق السنة الحالية في سجل الإجازات لتقليل استهلاك RTDB، مع زر لتحميل الأقدم عند الحاجة
+    useEffect(() => {
+        const historyQuery = loadOlderLeaves
+            ? ref(db, 'leave_history')
+            : query(ref(db, 'leave_history'), orderByChild('timestamp'), startAt(getLeaveYearStartMs()));
+        const historyCacheKey = loadOlderLeaves ? 'leave_history' : 'leave_history_recent';
+
+        const unsubHistory = onCachedValue(historyQuery, historyCacheKey, snapshot => {
+            if (snapshot.exists()) {
+                const data = snapshot.val();
+                const h: any = Object.keys(data).map(key => ({ id: key, ...data[key] }));
+                setAllHistory(h);
+            } else {
+                setAllHistory([]);
+            }
+        });
+
+        return () => { unsubHistory(); };
+    }, [loadOlderLeaves]);
+
+    useEffect(() => {
+        if (exportStartDate) {
+            const ts = new Date(exportStartDate).getTime();
+            if (!isNaN(ts) && ts < getLeaveYearStartMs()) {
+                setLoadOlderLeaves(true);
+            }
+        }
+    }, [exportStartDate]);
 
     const getPeriodEnd = (start: Date) => {
         const end = new Date(start);
@@ -369,6 +804,9 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
     const changePeriod = (direction: number) => {
         const next = new Date(periodDate);
         next.setMonth(next.getMonth() + direction);
+        if (next.getFullYear() < new Date().getFullYear()) {
+            setLoadOlderLeaves(true);
+        }
         setPeriodDate(next);
     };
 
@@ -380,78 +818,113 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         return allHistory.filter(r => r.userId === userId && new Date(r.date) >= pStart && new Date(r.date) <= pEnd);
     };
 
-    const handleDeleteRecord = async (id: string, record: LeaveRecord & any) => {
-        if(!confirm("حذف السجل وإعادة الرصيد للموظف؟")) return;
+    const handleDeleteRecord = useCallback(async (id: string, record: LeaveRecord & any) => {
+        if(!(await appConfirm("حذف السجل وإعادة الرصيد للموظف؟"))) return;
         
-        const balanceRef = ref(db, `leave_balances/${record.userId}`);
-        const existingBal = balances[record.userId];
+        const existingBal = balancesRef.current[record.userId];
+        const fallbackBase = existingBal || {
+            userId: record.userId,
+            employeeName: record.employeeName || 'Unknown',
+            annual: 21,
+            casual: 7,
+            sick: 0,
+            exams: 0,
+            unpaid: 0
+        };
         const writePromises: Promise<any>[] = [];
 
         if (existingBal && record.type !== 'official') {
             const bal = { ...existingBal };
             const updates: any = {};
+            const deltas: Record<string, number> = {};
             
             if (record.type === 'penalty') {
-                updates.penalty = Math.max(0, (Number((bal as any).penalty) || 0) - Number(record.days || 0));
+                const delta = -Number(record.days || 0);
+                if (delta !== 0) {
+                    deltas.penalty = delta;
+                    updates.penalty = Math.max(0, (Number((bal as any).penalty) || 0) + delta);
+                }
             } else if (record.deductedFromAnnual != null || record.deductedFromCasual != null || record.deductedFromUnpaid != null) {
                 if (record.deductedFromAnnual) {
-                    updates.annual = (Number(bal.annual) || 0) + Number(record.deductedFromAnnual);
+                    const delta = Number(record.deductedFromAnnual);
+                    deltas.annual = delta;
+                    updates.annual = (Number(bal.annual) || 0) + delta;
                 }
                 if (record.deductedFromCasual) {
-                    updates.casual = (Number(bal.casual) || 0) + Number(record.deductedFromCasual);
+                    const delta = Number(record.deductedFromCasual);
+                    deltas.casual = delta;
+                    updates.casual = (Number(bal.casual) || 0) + delta;
                 }
                 if (record.deductedFromUnpaid) {
-                    updates.unpaid = Math.max(0, (Number(bal.unpaid) || 0) - Number(record.deductedFromUnpaid));
+                    const delta = -Number(record.deductedFromUnpaid);
+                    deltas.unpaid = delta;
+                    updates.unpaid = Math.max(0, (Number(bal.unpaid) || 0) + delta);
                 }
             } else if (typeLogic[record.type] && typeLogic[record.type] !== 'none') {
                 const multiplier = typeLogic[record.type] === 'remaining' ? 1 : -1;
-                updates[record.type] = (Number(bal[record.type]) || 0) + (multiplier * Number(record.days));
+                const delta = multiplier * Number(record.days);
+                if (delta !== 0) {
+                    deltas[record.type] = delta;
+                    updates[record.type] = Math.max(0, (Number(bal[record.type]) || 0) + delta);
+                }
                 if (record.type === 'summer' && record.deductedFromAnnual !== false) {
+                    deltas.annual = (deltas.annual || 0) + Number(record.days);
                     updates.annual = (Number(bal.annual) || 0) + Number(record.days);
                 }
             }
 
-            if (Object.keys(updates).length > 0) {
+            if (Object.keys(deltas).length > 0) {
                 setBalances(prev => ({
                     ...prev,
                     [record.userId]: { ...(prev[record.userId] || bal), ...updates }
                 }));
-                writePromises.push(update(balanceRef, updates));
+                optimisticMergeChild('leave_balances', record.userId, updates);
+                writePromises.push(enqueueOrExecuteWrite({
+                    type: 'transaction_leave_balance_delta',
+                    path: `leave_balances/${record.userId}`,
+                    deltas,
+                    fallbackBase,
+                    createdAt: Date.now()
+                }));
             }
         }
         
-        // تحديث فوري للسجل في الواجهة
+        // تحديث فوري للسجل في الواجهة والكاش مع الإرسال عبر الطابور الآمن
         setAllHistory(prev => prev.filter(r => r.id !== id));
-        writePromises.push(remove(ref(db, `leave_history/${id}`)));
+        removeCachedChild('leave_history', id);
+        writePromises.push(enqueueOrExecuteWrite({
+            type: 'remove',
+            path: `leave_history/${id}`,
+            createdAt: Date.now()
+        }));
         Promise.all(writePromises).catch(err => console.error("Error deleting leave record:", err));
-        alert("تم الحذف وتحديث الرصيد بنجاح");
-    };
+        appAlert("تم الحذف وتحديث الرصيد بنجاح");
+    }, []);
 
-    const formatLeaveTitle = (rec: LeaveRecord) => {
+    const formatLeaveTitle = useCallback((rec: LeaveRecord) => {
         if (rec.type === 'official') {
             const occasion = rec.customLabel ? ` - ${rec.customLabel}` : '';
             return `إجازة رسمية${occasion} - إضافي للموظف`;
         }
         return rec.customLabel ? `${typeLabels[rec.type] || rec.type} - ${rec.customLabel}` : (typeLabels[rec.type] || rec.type);
-    };
+    }, []);
 
-    const handleStartEditRecord = (rec: LeaveRecord & { id: string }) => {
+    const handleStartEditRecord = useCallback((rec: LeaveRecord & { id: string }) => {
         setEditingRecord(rec);
         setEditDate(rec.date);
         setEditDays(rec.days);
         setEditType(rec.type as any);
         setEditLabel(rec.customLabel || '');
-    };
+    }, []);
 
     const handleSaveEditRecord = async () => {
         if (!editingRecord) return;
         const days = Number(editDays);
-        if (days <= 0) return alert("عدد الأيام يجب أن يكون أكبر من 0");
-        if (!editDate) return alert("اختر التاريخ");
+        if (days <= 0) return appAlert("عدد الأيام يجب أن يكون أكبر من 0");
+        if (!editDate) return appAlert("اختر التاريخ");
 
         const targetRecord = editingRecord;
-        const balanceRef = ref(db, `leave_balances/${targetRecord.userId}`);
-        let cur: any = balances[targetRecord.userId]
+        const initialBal: any = balances[targetRecord.userId]
             ? { ...balances[targetRecord.userId] }
             : { 
                 userId: targetRecord.userId, 
@@ -462,6 +935,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                 exams: 0, 
                 unpaid: 0 
             };
+        let cur: any = { ...initialBal };
 
         // 1. Revert previous deduction (official leaves never deduct from any balance)
         if (targetRecord.type === 'official') {
@@ -635,42 +1109,82 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
             updatedRecordData.customLabel = null;
         }
 
-        // تحديث فوري للواجهة وإغلاق نافذة التعديل قبل انتظار الشبكة
-        if (editType !== 'official') {
+        // حساب صافي التغييرات لتنفيذها بمعاملة ذرية تمنع تضارب الأرصدة
+        const deltas: Record<string, number> = {};
+        const trackedFields = Array.from(new Set([
+            'annual', 'casual', 'unpaid', 'penalty', 'sick', 'exams', 'summer', 'custom',
+            ...Object.keys(cur)
+        ]));
+        trackedFields.forEach((field) => {
+            if (typeof cur[field] === 'number' || typeof initialBal[field] === 'number') {
+                const diff = Math.round(((Number(cur[field]) || 0) - (Number(initialBal[field]) || 0)) * 100) / 100;
+                if (diff !== 0) deltas[field] = diff;
+            }
+        });
+
+        // تحديث فوري للواجهة والكاش وإغلاق نافذة التعديل قبل انتظار الشبكة
+        if (editType !== 'official' || Object.keys(deltas).length > 0) {
             setBalances(prev => ({ ...prev, [targetRecord.userId]: cur }));
+            optimisticMergeChild('leave_balances', targetRecord.userId, cur);
         }
         setAllHistory(prev => prev.map(r => r.id === targetRecord.id ? { ...r, ...updatedRecordData } : r));
+        optimisticMergeChild('leave_history', targetRecord.id, updatedRecordData);
         setEditingRecord(null);
 
         const writePromises: Promise<any>[] = [
-            update(ref(db, `leave_history/${targetRecord.id}`), updatedRecordData)
+            enqueueOrExecuteWrite({
+                type: 'update',
+                path: `leave_history/${targetRecord.id}`,
+                payload: updatedRecordData,
+                createdAt: Date.now()
+            })
         ];
-        if (editType !== 'official') {
-            writePromises.push(set(balanceRef, cur));
+        if (Object.keys(deltas).length > 0) {
+            writePromises.push(enqueueOrExecuteWrite({
+                type: 'transaction_leave_balance_delta',
+                path: `leave_balances/${targetRecord.userId}`,
+                deltas,
+                fallbackBase: initialBal,
+                createdAt: Date.now()
+            }));
         }
         Promise.all(writePromises).catch(err => console.error("Error updating leave record:", err));
-        alert("تم تعديل الإجازة وتحديث الرصيد بنجاح");
+        appAlert("تم تعديل الإجازة وتحديث الرصيد بنجاح");
     };
 
-    const handleDeleteEmployeeData = async (userId: string, userName: string) => {
-        if(!confirm(`هل أنت متأكد من حذف بيانات إجازات الموظف "${userName}" نهائياً؟`)) return;
+    const handleDeleteEmployeeData = useCallback(async (userId: string, userName: string) => {
+        if(!(await appConfirm(`هل أنت متأكد من حذف بيانات إجازات الموظف "${userName}" نهائياً؟`))) return;
         setBalances(prev => {
             const next = { ...prev };
             delete next[userId];
             return next;
         });
-        remove(ref(db, `leave_balances/${userId}`));
-        alert("تم حذف سجل الرصيد للموظف");
-    };
+        removeCachedChild('leave_balances', userId);
+        enqueueOrExecuteWrite({
+            type: 'remove',
+            path: `leave_balances/${userId}`,
+            createdAt: Date.now()
+        }).catch(err => console.error("Error deleting employee balance:", err));
+        appAlert("تم حذف سجل الرصيد للموظف");
+    }, []);
+
+    const handleEditBalanceClick = useCallback((balance: LeaveBalance) => {
+        setShowEditBalanceModal(balance);
+    }, []);
+
+    const handleViewHistoryClick = useCallback((userId: string, name: string) => {
+        setHistoryUserView({ userId, name });
+        setShowHistoryDetailsModal(true);
+    }, []);
 
     const handleAddLeave = async () => {
-        if (!leaveDate) return alert("اختر التاريخ");
-        if (leaveType === 'custom' && !customLeaveName.trim()) return alert("اكتب نوع الإجازة المخصصة");
-        if (leaveType === 'official' && !officialOccasion.trim()) return alert("اكتب المناسبة للإجازة الرسمية");
+        if (!leaveDate) return appAlert("اختر التاريخ");
+        if (leaveType === 'custom' && !customLeaveName.trim()) return appAlert("اكتب نوع الإجازة المخصصة");
+        if (leaveType === 'official' && !officialOccasion.trim()) return appAlert("اكتب المناسبة للإجازة الرسمية");
         
         if (leaveType === 'official') {
             const isOfficialDuplicate = allHistory.some(r => r.date === leaveDate && r.type === 'official');
-            if (isOfficialDuplicate) return alert("تم تسجيل إجازة رسمية في هذا اليوم مسبقاً");
+            if (isOfficialDuplicate) return appAlert("تم تسجيل إجازة رسمية في هذا اليوم مسبقاً");
             const ts = new Date(leaveDate).getTime();
             const updates: any = {};
             const optimisticOfficialRecords: any[] = [];
@@ -689,24 +1203,32 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                 optimisticOfficialRecords.push({ id: newRef.key!, ...recObj });
             });
             setAllHistory(prev => [...prev, ...optimisticOfficialRecords]);
+            optimisticOfficialRecords.forEach(rec => {
+                upsertCachedChild('leave_history', rec.id, updates[rec.id]);
+            });
             setShowAddLeaveModal(false);
             setOfficialOccasion('');
-            update(ref(db, 'leave_history'), updates).catch(err => console.error("Error adding official leave:", err));
-            return alert("تم تعميم الإجازة الرسمية بنجاح");
+            enqueueOrExecuteWrite({
+                type: 'update',
+                path: 'leave_history',
+                payload: updates,
+                createdAt: Date.now()
+            }).catch(err => console.error("Error adding official leave:", err));
+            return appAlert("تم تعميم الإجازة الرسمية بنجاح");
         }
 
-        if (!selectedUser) return alert("اختر الموظف");
+        if (!selectedUser) return appAlert("اختر الموظف");
 
         const targetUser = usersList.find(u => u.key === selectedUser);
         if (!targetUser) return;
 
         const isDuplicate = allHistory.some(r => r.userId === selectedUser && r.date === leaveDate);
-        if (isDuplicate) return alert("تم تسجيل هذا اليوم مسبقاً لهذا الموظف");
+        if (isDuplicate) return appAlert("تم تسجيل هذا اليوم مسبقاً لهذا الموظف");
 
-        const balanceRef = ref(db, `leave_balances/${selectedUser}`);
-        let cur: any = balances[selectedUser]
+        const initialCur: any = balances[selectedUser]
             ? { ...balances[selectedUser] }
             : { userId: selectedUser, employeeName: targetUser.name || targetUser.username || 'Unknown', annual: 21, casual: 7, sick: 0, exams: 0, unpaid: 0 };
+        let cur: any = { ...initialCur };
         
         const days = Number(leaveDays);
         let effectiveType = leaveType;
@@ -901,31 +1423,54 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         }
 
         const newLeaveRef = push(ref(db, 'leave_history'));
+        const deltas: Record<string, number> = {};
+        ['annual', 'casual', 'unpaid', 'penalty'].forEach((k) => {
+            const diff = Math.round(((Number((cur as any)[k]) || 0) - (Number((initialCur as any)[k]) || 0)) * 100) / 100;
+            if (diff !== 0) deltas[k] = diff;
+        });
 
-        // تحديث لحظي للرصيد والسجل وإغلاق النافذة فوراً بدون انتظار الشبكة
+        // تحديث لحظي للرصيد والسجل والكاش وإغلاق النافذة فوراً بدون انتظار الشبكة
         setBalances(prev => ({ ...prev, [selectedUser]: cur }));
         setAllHistory(prev => [...prev, { id: newLeaveRef.key!, ...newLeaveData }]);
+        optimisticMergeChild('leave_balances', selectedUser, cur);
+        upsertCachedChild('leave_history', newLeaveRef.key!, newLeaveData);
         setShowAddLeaveModal(false);
         setCustomLeaveName('');
 
         const writePromises: Promise<any>[] = [
-            set(balanceRef, cur),
-            set(newLeaveRef, newLeaveData)
+            enqueueOrExecuteWrite({
+                type: 'transaction_leave_balance_delta',
+                path: `leave_balances/${selectedUser}`,
+                deltas,
+                fallbackBase: initialCur,
+                createdAt: Date.now()
+            }),
+            enqueueOrExecuteWrite({
+                type: 'set',
+                path: `leave_history/${newLeaveRef.key!}`,
+                payload: newLeaveData,
+                createdAt: Date.now()
+            })
         ];
 
         // إرسال إشعار في التطبيق للموظف في حال وجود خصم أو نفاد رصيد
         if (shouldSendInAppNotif && targetUser.key) {
             try {
                 const notifRef = push(ref(db, `notifications/${targetUser.key}`));
-                writePromises.push(set(notifRef, {
-                    id: notifRef.key,
-                    message: alertMessage,
-                    sender: user.name || 'الإدارة',
-                    timestamp: Date.now(),
-                    isRead: false,
-                    actionType: 'leave',
-                    dateString: new Date().toLocaleDateString('ar-EG'),
-                    timeString: new Date().toLocaleTimeString('ar-EG')
+                writePromises.push(enqueueOrExecuteWrite({
+                    type: 'set',
+                    path: `notifications/${targetUser.key}/${notifRef.key!}`,
+                    payload: {
+                        id: notifRef.key,
+                        message: alertMessage,
+                        sender: user.name || 'الإدارة',
+                        timestamp: Date.now(),
+                        isRead: false,
+                        actionType: 'leave',
+                        dateString: new Date().toLocaleDateString('ar-EG'),
+                        timeString: new Date().toLocaleTimeString('ar-EG')
+                    },
+                    createdAt: Date.now()
                 }));
             } catch (err) {
                 console.error("Error sending leave notification:", err);
@@ -933,24 +1478,30 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         }
         
         Promise.all(writePromises).catch(err => console.error("Error saving leave:", err));
-        alert(alertMessage);
+        appAlert(alertMessage);
     };
 
     const handleUpdateBalance = async () => {
         if(!showEditBalanceModal) return;
         const updatedBal = { ...showEditBalanceModal };
         setBalances(prev => ({ ...prev, [updatedBal.userId]: updatedBal }));
+        optimisticMergeChild('leave_balances', updatedBal.userId, updatedBal);
         setShowEditBalanceModal(null);
-        set(ref(db, `leave_balances/${updatedBal.userId}`), updatedBal).catch(err => console.error("Error updating balance:", err));
-        alert("تم تحديث الرصيد بنجاح");
+        enqueueOrExecuteWrite({
+            type: 'update',
+            path: `leave_balances/${updatedBal.userId}`,
+            payload: updatedBal,
+            createdAt: Date.now()
+        }).catch(err => console.error("Error updating balance:", err));
+        appAlert("تم تحديث الرصيد بنجاح");
     };
 
     const handleExportExcel = () => {
         if (!exportStartDate || !exportEndDate) {
-            return alert("يرجى تحديد فترة التقرير (من وإلى)");
+            return appAlert("يرجى تحديد فترة التقرير (من وإلى)");
         }
         if (new Date(exportStartDate) > new Date(exportEndDate)) {
-            return alert("تاريخ البداية يجب أن يكون قبل تاريخ النهاية");
+            return appAlert("تاريخ البداية يجب أن يكون قبل تاريخ النهاية");
         }
 
         const startTS = new Date(exportStartDate);
@@ -986,7 +1537,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
             usersToExport = usersList.filter(u => u.key === selectedEmployeeForExport);
         }
 
-        if(usersToExport.length === 0) return alert("لا توجد بيانات تطابق الاختيارات المختارة");
+        if(usersToExport.length === 0) return appAlert("لا توجد بيانات تطابق الاختيارات المختارة");
 
         const sheets: any[] = [];
 
@@ -1183,16 +1734,11 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
 
     const handleExportCustomAttendancePDF = async () => {
         if (!exportStartDate || !exportEndDate) {
-            return alert("يرجى تحديد فترة التقرير (من وإلى)");
+            return appAlert("يرجى تحديد فترة التقرير (من وإلى)");
         }
         if (new Date(exportStartDate) > new Date(exportEndDate)) {
-            return alert("تاريخ البداية يجب أن يكون قبل تاريخ النهاية");
+            return appAlert("تاريخ البداية يجب أن يكون قبل تاريخ النهاية");
         }
-
-        const startTS = new Date(exportStartDate);
-        startTS.setHours(0, 0, 0, 0);
-        const endTS = new Date(exportEndDate);
-        endTS.setHours(23, 59, 59, 999);
 
         const getRandomTime = (startHour: number, startMin: number, endHour: number, endMin: number) => {
             const totalStartMins = startHour * 60 + startMin;
@@ -1217,7 +1763,12 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         if (selectedEmployeeForExport !== 'all') {
             usersToExport = usersList.filter(u => u.key === selectedEmployeeForExport);
         }
-        if (usersToExport.length === 0) return alert("لا توجد بيانات تطابق الاختيارات المختارة");
+        if (usersToExport.length === 0) return appAlert("لا توجد بيانات تطابق الاختيارات المختارة");
+
+        const startTS = new Date(exportStartDate);
+        startTS.setHours(0, 0, 0, 0);
+        const endTS = new Date(exportEndDate);
+        endTS.setHours(23, 59, 59, 999);
 
         const pages: Array<{
             headerTitle: string;
@@ -1377,76 +1928,74 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                 });
             }
 
-            const ROWS_PER_PAGE = 32;
-            for (let i = 0; i < allRows.length; i += ROWS_PER_PAGE) {
+            if (allRows.length > 0) {
                 pages.push({
                     headerTitle,
-                    rows: allRows.slice(i, i + ROWS_PER_PAGE)
+                    rows: allRows,
                 });
             }
         });
 
-        setCustomReportPdfPages(pages);
-        setIsExportingCustomReportPDF(true);
-        try {
-            await new Promise(r => setTimeout(r, 180));
-            const container = customReportPrintContainerRef.current;
-            if (!container) return;
-
-            container.style.display = 'block';
-            container.style.position = 'fixed';
-            container.style.top = '0px';
-            container.style.left = '0px';
-            container.style.zIndex = '99999';
-
-            await new Promise(r => setTimeout(r, 150));
-
-            const pageBlocks = Array.from(container.querySelectorAll('[data-custom-pdf-page="true"]')) as HTMLElement[];
-            if (pageBlocks.length === 0) return;
-
-            const pdf = new jsPDF('p', 'mm', 'a4');
-            const pdfWidth = pdf.internal.pageSize.getWidth();
-            const pdfHeight = pdf.internal.pageSize.getHeight();
-            const margin = 6;
-            const availW = pdfWidth - margin * 2;
-            const availH = pdfHeight - margin * 2;
-
-            for (let pIdx = 0; pIdx < pageBlocks.length; pIdx++) {
-                const block = pageBlocks[pIdx];
-                const canvas = await html2canvas(block, {
-                    scale: 2,
-                    useCORS: true,
-                    backgroundColor: '#ffffff',
-                    logging: false,
-                    width: block.offsetWidth || 900,
-                    height: block.offsetHeight,
-                    windowWidth: 1000
-                });
-                const imgData = canvas.toDataURL('image/jpeg', 0.98);
-                if (pIdx > 0) pdf.addPage();
-                const ratio = Math.min(availW / canvas.width, availH / canvas.height);
-                const renderW = canvas.width * ratio;
-                const renderH = canvas.height * ratio;
-                const posX = margin + (availW - renderW) / 2;
-                pdf.addImage(imgData, 'JPEG', posX, margin, renderW, renderH);
+        // تجميع الصفوف لكل موظف منفصلاً لبدء كل موظف في صفحة جديدة
+        const employeeSections: Array<{
+            headerTitle: string;
+            rows: typeof pages[number]['rows'];
+        }> = [];
+        pages.forEach((p) => {
+            const existing = employeeSections[employeeSections.length - 1];
+            if (existing && existing.headerTitle === p.headerTitle) {
+                existing.rows.push(...p.rows);
+            } else {
+                employeeSections.push({ headerTitle: p.headerTitle, rows: [...p.rows] });
             }
+        });
 
-            container.style.display = 'none';
-            container.style.position = '';
-
+        setIsExportingCustomReportPDF(true);
+        setPdfProgress(true, 'جاري تجهيز التقرير المخصص...', 25);
+        try {
             const singleName = selectedEmployeeForExport === 'all'
                 ? 'جميع_الموظفين'
                 : (usersToExport[0]?.name || 'الموظف').replace(/\s+/g, '_');
-            pdf.save(`تقرير_${singleName}.pdf`);
+
+            await exportHtmlReportToPdf({
+                filename: `تقرير_${singleName}.pdf`,
+                orientation: 'p',
+                reportLabel: 'تقرير الحضور والإجازات المخصص',
+                sections: employeeSections.map((section) => ({
+                    title: section.headerTitle,
+                    subtitle: `الفترة: من ${formatToDDMMYYYY(exportStartDate)} إلى ${formatToDDMMYYYY(exportEndDate)}`,
+                    compactHeader: true,
+                    headerBg: '#1e293b',
+                    accentColor: '#1e293b',
+                    headRows: [['اليوم', 'التاريخ', 'الحضور', 'الانصراف', 'الملاحظات']],
+                    columnWidths: ['15%', '17%', '15%', '15%', '38%'],
+                    tableFontSize: '11px',
+                    cellPadding: '5px 6px',
+                    bodyRows: section.rows.map((row) => {
+                        let rowBg = '#ffffff';
+                        if (row.rowType === 'weekly') rowBg = '#e5e7eb';
+                        else if (row.rowType === 'annual' || row.rowType === 'casual') rowBg = '#fef08a';
+                        else if (row.rowType === 'unpaid') rowBg = '#f87171';
+
+                        return {
+                            bg: rowBg,
+                            cells: [
+                                { text: row.dayName, bold: true },
+                                { text: row.dateStr, bold: true, dir: 'ltr' as const },
+                                { text: row.attIn, bold: true },
+                                { text: row.attOut, bold: true },
+                                { text: row.notes || '', align: 'right' as const, bold: true },
+                            ],
+                        };
+                    }),
+                })),
+            });
             setShowExportModal(false);
         } catch (err) {
             console.error('Error exporting custom attendance PDF:', err);
-            alert('حدث خطأ أثناء تصدير ملف PDF');
+            appAlert('حدث خطأ أثناء تصدير ملف PDF');
         } finally {
-            if (customReportPrintContainerRef.current) {
-                customReportPrintContainerRef.current.style.display = 'none';
-                customReportPrintContainerRef.current.style.position = '';
-            }
+            setPdfProgress(false);
             setIsExportingCustomReportPDF(false);
         }
     };
@@ -1459,6 +2008,32 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
             ? (viewArchived ? archivedUsersList : activeUsersList).filter(u => filterUser === 'all' || u.key === filterUser)
             : activeUsersList.filter(u => u.name === user.name)
     ), [user.role, user.name, viewArchived, archivedUsersList, activeUsersList, filterUser]);
+
+    useEffect(() => {
+        setVisibleUsersCount(30);
+    }, [filterUser, viewArchived]);
+
+    useEffect(() => {
+        if (showHistoryDetailsModal) {
+            setHistoryVisibleCount(30);
+        }
+    }, [showHistoryDetailsModal, historyFilterType]);
+
+    useEffect(() => {
+        if (displayedUsers.length <= visibleUsersCount) return;
+        const el = usersLoadMoreRef.current;
+        if (!el || typeof IntersectionObserver === 'undefined') return;
+        const observer = new IntersectionObserver(
+            (entries) => {
+                if (entries[0]?.isIntersecting) {
+                    setVisibleUsersCount(prev => prev + 30);
+                }
+            },
+            { rootMargin: '250px' }
+        );
+        observer.observe(el);
+        return () => observer.disconnect();
+    }, [displayedUsers.length, visibleUsersCount]);
 
     const historyByUserMap = useMemo(() => {
         const map = new Map<string, any[]>();
@@ -1479,9 +2054,9 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         setWeeklyDay(newDay);
         if (!targetUserKey || !newDay) return;
         const targetUserObj = activeUsersList.find(u => u.key === targetUserKey);
-        const balanceRef = ref(db, `leave_balances/${targetUserKey}`);
-        const cur: any = balances[targetUserKey]
-            ? { ...balances[targetUserKey] }
+        const existingBal = balances[targetUserKey];
+        const cur: any = existingBal
+            ? { ...existingBal, weeklyDays: [newDay] }
             : {
                 userId: targetUserKey,
                 employeeName: targetUserObj?.name || targetUserObj?.username || 'Unknown',
@@ -1489,19 +2064,34 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                 casual: 7,
                 sick: 0,
                 exams: 0,
-                unpaid: 0
+                unpaid: 0,
+                weeklyDays: [newDay]
             };
 
-        cur.weeklyDays = [newDay];
         setBalances(prev => ({ ...prev, [targetUserKey]: cur }));
-        set(balanceRef, cur).catch(err => console.error("Error updating weekly leave instantly:", err));
+        optimisticMergeChild('leave_balances', targetUserKey, { weeklyDays: [newDay], employeeName: cur.employeeName });
+        if (existingBal) {
+            enqueueOrExecuteWrite({
+                type: 'update',
+                path: `leave_balances/${targetUserKey}`,
+                payload: { weeklyDays: [newDay], employeeName: cur.employeeName },
+                createdAt: Date.now()
+            }).catch(err => console.error("Error updating weekly leave instantly:", err));
+        } else {
+            enqueueOrExecuteWrite({
+                type: 'set',
+                path: `leave_balances/${targetUserKey}`,
+                payload: cur,
+                createdAt: Date.now()
+            }).catch(err => console.error("Error updating weekly leave instantly:", err));
+        }
     };
 
     const handleSaveWeekly = async () => {
-        if (!weeklyUser || !weeklyDay) return alert("اكمل البيانات");
+        if (!weeklyUser || !weeklyDay) return appAlert("اكمل البيانات");
         handleInstantWeeklyDayChange(weeklyUser, weeklyDay);
         setShowWeeklyModal(false);
-        alert("تم حفظ الإجازة الأسبوعية للحساب");
+        appAlert("تم حفظ الإجازة الأسبوعية للحساب");
     };
 
     const selectedRouteUserName = activeUsersList.find(u => u.key === selectedRouteUser)?.name || '';
@@ -1509,7 +2099,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
     const handleExportRouteExcel = (targetUserKey?: string) => {
         const filterKey = targetUserKey !== undefined ? targetUserKey : selectedRouteUser;
         if (!filterKey) {
-            alert('يرجى اختيار اسم الموظف أو اختيار "الكل" للتصدير');
+            appAlert('يرجى اختيار اسم الموظف أو اختيار "الكل" للتصدير');
             return;
         }
 
@@ -1522,7 +2112,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
             : eligibleUsers.filter(u => u.key === filterKey);
 
         if (usersToExport.length === 0) {
-            alert('لا يوجد موظف محدد للتصدير');
+            appAlert('لا يوجد موظف محدد للتصدير');
             return;
         }
 
@@ -1546,7 +2136,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
             : sortedUsers;
 
         if (activeUsersWithRoutes.length === 0 && filterKey === 'all') {
-            alert('لا توجد أي فروع مسجلة لتصديرها');
+            appAlert('لا توجد أي فروع مسجلة لتصديرها');
             return;
         }
 
@@ -1592,7 +2182,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
     const handleExportRoutePDF = async (targetUserKey?: string) => {
         const filterKey = targetUserKey !== undefined ? targetUserKey : selectedRouteUser;
         if (!filterKey) {
-            alert('يرجى اختيار اسم الموظف أو اختيار "الكل" لتصدير PDF');
+            appAlert('يرجى اختيار اسم الموظف أو اختيار "الكل" لتصدير PDF');
             return;
         }
 
@@ -1600,104 +2190,89 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
             u => u.name !== 'المدير العام' && u.name !== 'Mr. Khaled attef' && !(u.name && u.name.includes('@'))
         );
 
-        if (filterKey === 'all') {
-            const hasAny = eligibleUsers.some(u => {
-                const b = allRoutes[u.key!] || [];
-                return b.some(x => x && x.trim() !== '');
-            });
-            if (!hasAny) {
-                alert('لا توجد أي فروع مسجلة لتصديرها');
-                return;
-            }
+        const usersToShow = filterKey === 'all'
+            ? eligibleUsers.filter(u => (allRoutes[u.key!] || []).some(x => x && x.trim() !== ''))
+            : eligibleUsers.filter(u => u.key === filterKey);
+
+        if (usersToShow.length === 0) {
+            appAlert('لا توجد أي فروع مسجلة لتصديرها');
+            return;
         }
 
-        setRouteExportTarget(filterKey);
+        const userBranchesMap: Record<string, string[]> = {};
+        usersToShow.forEach(u => {
+            let branches = allRoutes[u.key!] || [];
+            if (filterKey === u.key && routeBranches && routeBranches.length > 0) {
+                const nonEmpty = routeBranches.filter(b => b && b.trim() !== '');
+                if (nonEmpty.length > 0) branches = routeBranches;
+            }
+            userBranchesMap[u.key!] = branches.filter(b => b && b.trim() !== '');
+        });
+
+        const sortedUsers = [...usersToShow].sort((a, b) =>
+            (userBranchesMap[b.key!]?.length || 0) - (userBranchesMap[a.key!]?.length || 0)
+        );
+
+        const chunks: (typeof sortedUsers)[] = [];
+        for (let i = 0; i < sortedUsers.length; i += 5) {
+            chunks.push(sortedUsers.slice(i, i + 5));
+        }
+
         setIsExportingRoutePDF(true);
+        setPdfProgress(true, 'جاري تجهيز خطوط السير...', 25);
 
         try {
-            await new Promise(r => setTimeout(r, 100));
-            const container = routePrintContainerRef.current;
-            if (!container) return;
-
-            // ضبط الحاوية بموضع ثابت أعلى الشاشة لمنع أي اقتطاع بسبب التمرير أو حدود الحاويات الأبوية
-            container.style.display = 'flex';
-            container.style.position = 'fixed';
-            container.style.top = '0px';
-            container.style.left = '0px';
-            container.style.zIndex = '99999';
-            container.style.width = '1300px';
-
-            await new Promise(r => setTimeout(r, 200));
-
-            const canvas = await html2canvas(container, {
-                scale: 2,
-                useCORS: true,
-                backgroundColor: '#ffffff',
-                logging: false,
-                scrollX: 0,
-                scrollY: 0,
-                x: 0,
-                y: 0,
-                width: container.offsetWidth || 1300,
-                height: container.offsetHeight,
-                windowWidth: 1400
-            });
-
-            container.style.display = 'none';
-            container.style.position = '';
-            container.style.top = '';
-            container.style.left = '';
-            container.style.zIndex = '';
-
-            const imgData = canvas.toDataURL('image/jpeg', 0.98);
-            // الورقة بالعرض (Landscape A4: 297mm x 210mm)
-            const pdf = new jsPDF('l', 'mm', 'a4');
-            const pdfWidth = pdf.internal.pageSize.getWidth(); // 297 mm
-            const pdfHeight = pdf.internal.pageSize.getHeight(); // 210 mm
-
-            // أخذ مساحة الورقة كاملة حتى الحواف (هامش 3 مم فقط)
-            const margin = 3;
-            const availableWidth = pdfWidth - (margin * 2); // 291 mm
-            const availableHeight = pdfHeight - (margin * 2); // 204 mm
-
-            const canvasRatio = canvas.width / canvas.height;
-            const pageRatio = availableWidth / availableHeight;
-
-            let finalWidth = availableWidth;
-            let finalHeight = availableHeight;
-
-            if (canvasRatio > pageRatio) {
-                finalWidth = availableWidth;
-                finalHeight = availableWidth / canvasRatio;
-            } else {
-                finalHeight = availableHeight;
-                finalWidth = availableHeight * canvasRatio;
-            }
-
-            const posX = margin + (availableWidth - finalWidth) / 2;
-            const posY = margin + (availableHeight - finalHeight) / 2;
-
-            // ورقة واحدة فقط بالكامل
-            pdf.addImage(imgData, 'JPEG', posX, posY, finalWidth, finalHeight);
+            const targetUserName = filterKey === 'all'
+                ? 'تقرير شامل (جميع الموظفين)'
+                : `الموظف: ${eligibleUsers.find(u => u.key === filterKey)?.name || 'الموظف المحدد'}`;
 
             const targetUserObj = eligibleUsers.find(u => u.key === filterKey);
             const targetName = filterKey === 'all'
                 ? 'جميع_الموظفين'
                 : (targetUserObj?.name || 'الموظف').replace(/\s+/g, '_');
-
             const dateStr = new Date().toISOString().split('T')[0];
-            pdf.save(`خط_السير_${targetName}_${dateStr}.pdf`);
+
+            await exportHtmlReportToPdf({
+                filename: `خط_السير_${targetName}_${dateStr}.pdf`,
+                orientation: 'l',
+                reportLabel: 'خطوط السير',
+                sections: chunks.map((chunk, chunkIdx) => {
+                    const cols = filterKey !== 'all' ? [chunk[0]] : [0, 1, 2, 3, 4].map(cIdx => chunk[cIdx]);
+                    const maxBranchesInChunk = Math.max(1, ...chunk.map(u => (userBranchesMap[u.key!] || []).length));
+                    const headRow = cols.map(u => (u ? u.name : ''));
+                    const bodyRows = [];
+                    for (let r = 0; r < maxBranchesInChunk; r++) {
+                        bodyRows.push({
+                            cells: cols.map(u => {
+                                if (!u) return '-';
+                                const bName = (userBranchesMap[u.key!] || [])[r];
+                                return bName
+                                    ? { text: bName, bold: true, bg: '#eef2ff', color: '#0f172a' }
+                                    : '-';
+                            }),
+                        });
+                    }
+                    return {
+                        title: 'جدول خطوط السير والفروع المسجلة',
+                        subtitle: chunks.length > 1 ? `${targetUserName} — مجموعة ${chunkIdx + 1} من ${chunks.length}` : targetUserName,
+                        metaLeft: [
+                            `التاريخ: ${new Date().toLocaleDateString('ar-EG')}`,
+                            `الوقت: ${new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}`,
+                        ],
+                        compactHeader: true,
+                        accentColor: '#4f46e5',
+                        headerBg: '#0f172a',
+                        headRows: [headRow],
+                        bodyRows,
+                        tableFontSize: filterKey !== 'all' ? '12.5px' : '11px',
+                    };
+                }),
+            });
         } catch (err) {
             console.error('Error exporting route PDF:', err);
-            alert('حدث خطأ أثناء تصدير ملف PDF');
+            appAlert('حدث خطأ أثناء تصدير ملف PDF');
         } finally {
-            if (routePrintContainerRef.current) {
-                routePrintContainerRef.current.style.display = 'none';
-                routePrintContainerRef.current.style.position = '';
-                routePrintContainerRef.current.style.top = '';
-                routePrintContainerRef.current.style.left = '';
-                routePrintContainerRef.current.style.zIndex = '';
-            }
+            setPdfProgress(false);
             setIsExportingRoutePDF(false);
         }
     };
@@ -1705,94 +2280,101 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
     const handleExportFullLeavePDF = async () => {
         if (!historyUserView) return;
         setIsExportingFullLeavePDF(true);
+        setPdfProgress(true, 'جاري تجهيز السجل الكامل للإجازات...', 25);
         const now = new Date();
-        setPdfExportTime(now);
 
         try {
-            await new Promise(r => setTimeout(r, 100));
-            const container = fullHistoryPrintContainerRef.current;
-            if (!container) return;
+            const targetUser = usersList.find(u => u.key === historyUserView.userId || u.username === historyUserView.userId);
+            const userBal = balances[historyUserView.userId] || {
+                userId: historyUserView.userId,
+                employeeName: historyUserView.name,
+                annual: 21,
+                casual: 7,
+                sick: 0,
+                exams: 0,
+                unpaid: 0
+            };
 
-            // ضبط الحاوية بموضع ثابت أعلى الشاشة لمنع أي اقتطاع بسبب التمرير أو أبعاد الشاشة
-            container.style.display = 'block';
-            container.style.position = 'fixed';
-            container.style.top = '0px';
-            container.style.left = '0px';
-            container.style.zIndex = '99999';
-            container.style.width = '1050px';
+            const userAllRecords = allHistory
+                .filter(r => r.userId === historyUserView.userId)
+                .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
 
-            await new Promise(r => setTimeout(r, 200));
+            const totalAnnualTaken = userAllRecords
+                .filter(r => r.type === 'annual' || (r.deductedFromAnnual && r.deductedFromAnnual > 0))
+                .reduce((sum, r) => sum + (Number(r.deductedFromAnnual || r.days) || 0), 0);
 
-            const pageElements = container.querySelectorAll('.leave-pdf-page');
-            const pdf = new jsPDF('p', 'mm', 'a4');
-            const pdfWidth = pdf.internal.pageSize.getWidth(); // 210 mm
-            const pdfPageHeight = pdf.internal.pageSize.getHeight(); // 297 mm
+            const totalCasualTaken = userAllRecords
+                .filter(r => r.type === 'casual' || (r.deductedFromCasual && r.deductedFromCasual > 0))
+                .reduce((sum, r) => sum + (Number(r.deductedFromCasual || r.days) || 0), 0);
 
-            if (pageElements && pageElements.length > 0) {
-                for (let i = 0; i < pageElements.length; i++) {
-                    const pageEl = pageElements[i] as HTMLElement;
-                    const canvas = await html2canvas(pageEl, {
-                        scale: 2,
-                        useCORS: true,
-                        backgroundColor: '#ffffff',
-                        logging: false,
-                        scrollX: 0,
-                        scrollY: 0,
-                        x: 0,
-                        y: 0,
-                        width: pageEl.offsetWidth || 1050,
-                        height: pageEl.offsetHeight,
-                        windowWidth: 1100
-                    });
+            const totalSickTaken = userAllRecords
+                .filter(r => r.type === 'sick')
+                .reduce((sum, r) => sum + (Number(r.days) || 0), 0);
 
-                    const imgData = canvas.toDataURL('image/jpeg', 0.98);
-                    const imgHeight = (canvas.height * pdfWidth) / canvas.width;
+            const remainingAnnual = userBal.annual ?? 21;
+            const remainingCasual = userBal.casual ?? 7;
+            const totalRemaining = remainingAnnual + remainingCasual;
 
-                    if (i > 0) {
-                        pdf.addPage();
-                    }
-                    pdf.addImage(imgData, 'JPEG', 0, 0, pdfWidth, Math.min(pdfPageHeight, imgHeight));
-                }
-            } else {
-                const canvas = await html2canvas(container, {
-                    scale: 2,
-                    useCORS: true,
-                    backgroundColor: '#ffffff',
-                    logging: false,
-                    scrollX: 0,
-                    scrollY: 0,
-                    x: 0,
-                    y: 0,
-                    width: container.offsetWidth || 1050,
-                    height: container.offsetHeight,
-                    windowWidth: 1100
-                });
-
-                const imgData = canvas.toDataURL('image/jpeg', 0.98);
-                const imgHeight = (canvas.height * pdfWidth) / canvas.width;
-                pdf.addImage(imgData, 'JPEG', 0, 0, pdfWidth, Math.min(pdfPageHeight, imgHeight));
-            }
-
-            container.style.display = 'none';
-            container.style.position = '';
-            container.style.top = '';
-            container.style.left = '';
-            container.style.zIndex = '';
+            const empArabicName = historyUserView.name || targetUser?.name || '-';
+            const empJobTitle = getRoleTitle(targetUser?.role || (targetUser as any)?.jobTitle);
 
             const safeEmpName = (historyUserView.name || 'الموظف').replace(/\s+/g, '_');
             const dateStr = now.toISOString().split('T')[0];
-            pdf.save(`سجل_إجازات_${safeEmpName}_${dateStr}.pdf`);
+
+            await exportHtmlReportToPdf({
+                filename: `سجل_إجازات_${safeEmpName}_${dateStr}.pdf`,
+                orientation: 'p',
+                reportLabel: 'سجل الإجازات والرصيد',
+                sections: [
+                    {
+                        title: 'السجل الكامل للإجازات والغياب ورصيد الموظف',
+                        subtitle: `الموظف: ${empArabicName} (${empJobTitle})`,
+                        metaRight: [`اسم المستخدم: @${targetUser?.username || '-'}`],
+                        metaLeft: [
+                            `التاريخ: ${formatToDDMMYYYY(now)}`,
+                            `الساعة: ${now.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}`,
+                        ],
+                        accentColor: '#1e3a8a',
+                        headerBg: '#1e3a8a',
+                        summaryCards: [
+                            { label: 'السنوي المستهلك', value: `${totalAnnualTaken} يوم`, bg: '#f0fdf4', border: '#bbf7d0', textColor: '#166534' },
+                            { label: 'العارضة المستهلكة', value: `${totalCasualTaken} يوم`, bg: '#fefce8', border: '#fef08a', textColor: '#713f12' },
+                            { label: 'أيام المرضي', value: `${totalSickTaken} يوم`, bg: '#fef2f2', border: '#fecaca', textColor: '#991b1b' },
+                            { label: 'الرصيد المتبقي', value: `${totalRemaining} يوم (${remainingAnnual} س + ${remainingCasual} ع)`, bg: '#eff6ff', border: '#2563eb', textColor: '#1e3a8a' },
+                        ],
+                        headRows: [['م', 'يوم الإجازة', 'التاريخ', 'عدد الأيام', 'نوع الإجازة والبيان', 'حالة الخصم']],
+                        columnWidths: ['7%', '14%', '15%', '13%', '33%', '18%'],
+                        tableFontSize: '11.5px',
+                        emptyMessage: 'لا توجد إجازات مسجلة لهذا الموظف',
+                        bodyRows: userAllRecords.map((rec, idx) => {
+                            const dayOfWeek = getDayOfWeekName(rec);
+                            const deduction = getDeductionBadgeInfo(rec);
+                            const displayDate = getDisplayDate(rec);
+                            const daysLabel = `${rec.days} ${rec.days === 1 ? 'يوم' : rec.days === 2 ? 'يومان' : 'أيام'}`;
+                            return {
+                                cells: [
+                                    idx + 1,
+                                    dayOfWeek,
+                                    { text: displayDate, bold: true, dir: 'ltr' as const },
+                                    { text: daysLabel, bold: true },
+                                    { text: formatLeaveTitle(rec), bold: true, align: 'right' as const },
+                                    { text: deduction.badge, bold: true },
+                                ],
+                            };
+                        }),
+                        signatureLabels: [
+                            'توقيع الموظف: ....................',
+                            'الموارد البشرية: ....................',
+                            'اعتماد الإدارة: ....................',
+                        ],
+                    },
+                ],
+            });
         } catch (error) {
             console.error('Error generating leave history PDF:', error);
-            alert('حدث خطأ أثناء إنشاء ملف الـ PDF، يرجى المحاولة مرة أخرى.');
+            appAlert('حدث خطأ أثناء إنشاء ملف الـ PDF، يرجى المحاولة مرة أخرى.');
         } finally {
-            if (fullHistoryPrintContainerRef.current) {
-                fullHistoryPrintContainerRef.current.style.display = 'none';
-                fullHistoryPrintContainerRef.current.style.position = '';
-                fullHistoryPrintContainerRef.current.style.top = '';
-                fullHistoryPrintContainerRef.current.style.left = '';
-                fullHistoryPrintContainerRef.current.style.zIndex = '';
-            }
+            setPdfProgress(false);
             setIsExportingFullLeavePDF(false);
         }
     };
@@ -1800,7 +2382,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
     const handlePrintRoute = (targetUserKey?: string) => {
         const filterKey = targetUserKey !== undefined ? targetUserKey : selectedRouteUser;
         if (!filterKey) {
-            alert('يرجى اختيار اسم الموظف أو اختيار "الكل" للطباعة');
+            appAlert('يرجى اختيار اسم الموظف أو اختيار "الكل" للطباعة');
             return;
         }
 
@@ -1814,7 +2396,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                 return b.some(x => x && x.trim() !== '');
             });
             if (!hasAny) {
-                alert('لا توجد أي فروع مسجلة لطباعتها');
+                appAlert('لا توجد أي فروع مسجلة لطباعتها');
                 return;
             }
         }
@@ -1978,16 +2560,22 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
 
     const handleSaveSchedule = async () => {
         if (!selectedScheduleUser || selectedScheduleUser === 'all') {
-            alert('يرجى اختيار موظف لحفظ خط السير');
+            appAlert('يرجى اختيار موظف لحفظ خط السير');
             return;
         }
         setIsSavingSchedule(true);
         setAllRouteSchedules(prev => ({ ...prev, [selectedScheduleUser]: currentSchedule }));
         try {
-            await set(ref(db, `routeSchedules/${selectedScheduleUser}`), currentSchedule);
-            alert('تم حفظ جدول خط السير بنجاح للموظف');
+            upsertCachedChild('routeSchedules', selectedScheduleUser, currentSchedule);
+            await enqueueOrExecuteWrite({
+                type: 'set',
+                path: `routeSchedules/${selectedScheduleUser}`,
+                payload: currentSchedule,
+                createdAt: Date.now()
+            });
+            appAlert('تم حفظ جدول خط السير بنجاح للموظف');
         } catch (e: any) {
-            alert('حدث خطأ أثناء حفظ جدول خط السير: ' + e.message);
+            appAlert('حدث خطأ أثناء حفظ جدول خط السير: ' + e.message);
         } finally {
             setIsSavingSchedule(false);
         }
@@ -1997,7 +2585,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         if (!selectedScheduleUser || selectedScheduleUser === 'all') return;
         const branches = allRoutes[selectedScheduleUser] || [];
         if (branches.filter(b => b.trim() !== '').length === 0) {
-            alert('لا توجد فروع مسجلة في خط سير هذا الموظف بعد');
+            appAlert('لا توجد فروع مسجلة في خط سير هذا الموظف بعد');
             return;
         }
         setCurrentSchedule(generateDefaultScheduleForBranches(branches));
@@ -2068,68 +2656,47 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
     const handleExportSingleSchedulePDF = async (userKey: string) => {
         const userObj = activeUsersList.find(u => u.key === userKey);
         const userName = userObj?.name || 'الموظف';
+        const schedule = getEffectiveSchedule(userKey);
         setScheduleExportTarget(userKey);
         setIsExportingSchedulePDF(true);
+        setPdfProgress(true, 'جاري تجهيز جدول خط السير...', 25);
 
         try {
-            await new Promise(r => setTimeout(r, 100));
-            const container = schedulePrintContainerRef.current;
-            if (!container) return;
-
-            container.style.display = 'flex';
-            container.style.position = 'fixed';
-            container.style.top = '0px';
-            container.style.left = '0px';
-            container.style.zIndex = '99999';
-            container.style.width = '1300px';
-
-            await new Promise(r => setTimeout(r, 200));
-
-            const canvas = await html2canvas(container, {
-                scale: 2,
-                useCORS: true,
-                backgroundColor: '#ffffff',
-                logging: false,
-                scrollX: 0,
-                scrollY: 0,
-                x: 0,
-                y: 0,
-                width: container.offsetWidth || 1300,
-                height: container.offsetHeight,
-                windowWidth: 1400
-            });
-
-            container.style.display = 'none';
-            container.style.position = '';
-            container.style.top = '';
-            container.style.left = '';
-            container.style.zIndex = '';
-
-            const imgData = canvas.toDataURL('image/jpeg', 0.98);
-            const pdf = new jsPDF('l', 'mm', 'a4');
-            const pdfWidth = pdf.internal.pageSize.getWidth();
-            const pdfHeight = pdf.internal.pageSize.getHeight();
-            const margin = 3;
-            const availableWidth = pdfWidth - (margin * 2);
-            const availableHeight = pdfHeight - (margin * 2);
-
-            const canvasRatio = canvas.width / canvas.height;
-            let renderWidth = availableWidth;
-            let renderHeight = renderWidth / canvasRatio;
-            if (renderHeight > availableHeight) {
-                renderHeight = availableHeight;
-                renderWidth = renderHeight * canvasRatio;
+            const maxBranches = Math.max(1, ...WEEK_DAYS.map(d => (schedule[d] || []).length));
+            const bodyRows = [];
+            for (let r = 0; r < maxBranches; r++) {
+                bodyRows.push({
+                    cells: WEEK_DAYS.map(day => ({
+                        text: (schedule[day] || [])[r] || '-',
+                        bold: Boolean((schedule[day] || [])[r]),
+                    })),
+                });
             }
 
-            const posX = margin + (availableWidth - renderWidth) / 2;
-            const posY = margin + (availableHeight - renderHeight) / 2;
-
-            pdf.addImage(imgData, 'JPEG', posX, posY, renderWidth, renderHeight);
             const fileName = `جدول_سير_${userName.replace(/\s+/g, '_')}_${new Date().toLocaleDateString('ar-EG').replace(/\//g, '-')}.pdf`;
-            pdf.save(fileName);
+            await exportHtmlReportToPdf({
+                filename: fileName,
+                orientation: 'l',
+                reportLabel: 'جدول خط السير الأسبوعي',
+                sections: [
+                    {
+                        title: `جدول خط السير الأسبوعي للموظف: ${userName}`,
+                        metaLeft: [
+                            `تاريخ الاستخراج: ${new Date().toLocaleDateString('ar-EG')}`,
+                            `الساعة: ${new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}`,
+                        ],
+                        accentColor: '#4f46e5',
+                        headerBg: '#4f46e5',
+                        headRows: [WEEK_DAYS],
+                        bodyRows,
+                        tableFontSize: '12px',
+                    },
+                ],
+            });
         } catch (e: any) {
-            alert('حدث خطأ أثناء تصدير PDF: ' + e.message);
+            appAlert('حدث خطأ أثناء تصدير PDF: ' + e.message);
         } finally {
+            setPdfProgress(false);
             setIsExportingSchedulePDF(false);
         }
     };
@@ -2208,7 +2775,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
             });
 
         if (eligibleUsers.length === 0) {
-            alert('لا توجد جداول خطوط سير مسجلة لأي موظف للتصدير');
+            appAlert('لا توجد جداول خطوط سير مسجلة لأي موظف للتصدير');
             return;
         }
 
@@ -2245,71 +2812,49 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
             });
 
         if (eligibleUsers.length === 0) {
-            alert('لا توجد جداول خطوط سير مسجلة لأي موظف للتصدير');
+            appAlert('لا توجد جداول خطوط سير مسجلة لأي موظف للتصدير');
             return;
         }
 
         setIsExportingSchedulePDF(true);
+        setPdfProgress(true, 'جاري تجهيز جدول خطوط السير الشامل...', 25);
 
         try {
-            await new Promise(r => setTimeout(r, 100));
-            const container = allSchedulePrintContainerRef.current;
-            if (!container) return;
-
-            container.style.display = 'flex';
-            container.style.position = 'fixed';
-            container.style.top = '0px';
-            container.style.left = '0px';
-            container.style.zIndex = '99999';
-            container.style.width = '1300px';
-
-            await new Promise(r => setTimeout(r, 200));
-
-            const canvas = await html2canvas(container, {
-                scale: 2,
-                useCORS: true,
-                backgroundColor: '#ffffff',
-                logging: false,
-                scrollX: 0,
-                scrollY: 0,
-                x: 0,
-                y: 0,
-                width: container.offsetWidth || 1300,
-                height: container.offsetHeight,
-                windowWidth: 1400
-            });
-
-            container.style.display = 'none';
-            container.style.position = '';
-            container.style.top = '';
-            container.style.left = '';
-            container.style.zIndex = '';
-
-            const imgData = canvas.toDataURL('image/jpeg', 0.98);
-            const pdf = new jsPDF('l', 'mm', 'a4');
-            const pdfWidth = pdf.internal.pageSize.getWidth();
-            const pdfHeight = pdf.internal.pageSize.getHeight();
-            const margin = 3;
-            const availableWidth = pdfWidth - (margin * 2);
-            const availableHeight = pdfHeight - (margin * 2);
-
-            const canvasRatio = canvas.width / canvas.height;
-            let renderWidth = availableWidth;
-            let renderHeight = renderWidth / canvasRatio;
-            if (renderHeight > availableHeight) {
-                renderHeight = availableHeight;
-                renderWidth = renderHeight * canvasRatio;
-            }
-
-            const posX = margin + (availableWidth - renderWidth) / 2;
-            const posY = margin + (availableHeight - renderHeight) / 2;
-
-            pdf.addImage(imgData, 'JPEG', posX, posY, renderWidth, renderHeight);
             const fileName = `جدول_سير_جميع_الموظفين_${new Date().toLocaleDateString('ar-EG').replace(/\//g, '-')}.pdf`;
-            pdf.save(fileName);
+            await exportHtmlReportToPdf({
+                filename: fileName,
+                orientation: 'l',
+                reportLabel: 'جدول خطوط السير الشامل',
+                sections: [
+                    {
+                        title: 'جدول خطوط السير الأسبوعية لكافة الموظفين',
+                        metaRight: [`عدد الموظفين: ${eligibleUsers.length}`],
+                        metaLeft: [`تاريخ الاستخراج: ${new Date().toLocaleDateString('ar-EG')}`],
+                        accentColor: '#4f46e5',
+                        headerBg: '#4f46e5',
+                        headRows: [['م', 'اسم الموظف', ...WEEK_DAYS]],
+                        columnWidths: ['5%', '17%', '13%', '13%', '13%', '13%', '13%', '13%'],
+                        tableFontSize: '10.5px',
+                        bodyRows: eligibleUsers.map((u, idx) => {
+                            const sched = getEffectiveSchedule(u.key!);
+                            return {
+                                cells: [
+                                    idx + 1,
+                                    { text: u.name, bold: true, align: 'right' as const },
+                                    ...WEEK_DAYS.map(day => {
+                                        const dayBranches = sched[day] || [];
+                                        return dayBranches.length === 0 ? '-' : dayBranches.join(' - ');
+                                    }),
+                                ],
+                            };
+                        }),
+                    },
+                ],
+            });
         } catch (e: any) {
-            alert('حدث خطأ أثناء تصدير PDF: ' + e.message);
+            appAlert('حدث خطأ أثناء تصدير PDF: ' + e.message);
         } finally {
+            setPdfProgress(false);
             setIsExportingSchedulePDF(false);
         }
     };
@@ -2503,71 +3048,210 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         return list;
     }, [savedIncentiveBatches, user, adminPreviewCoordEmp, coordIncentiveEmployeeNames, activeUsersList]);
 
-    // تجميع السنوات والشهور المنفصلة (من 21 إلى 20 لكل شهر مع الاسم والتاريخ والسنة) لعرضها في شاشة الحافز الشهري
+    // تجميع الأعوام التي تحتوي على حافز مسجل فقط، وبداخل كل عام الأشهر التي تم تسجيل حافز بها فعلياً فقط
     const coordYearsWithMonthBoxes = useMemo(() => {
-        const nowYear = new Date().getFullYear();
         const arabicMonths = [
             'يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو',
             'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر'
         ];
 
-        const yearsSet = new Set<number>([nowYear]);
+        const yearsSet = new Set<number>();
         myCoordIncentiveRecords.forEach(r => {
-            const yrNum = Number(r.year) || (r.endDate ? Number(String(r.endDate).slice(0, 4)) : nowYear);
+            const yrNum = Number(r.year) || (r.endDate ? Number(String(r.endDate).slice(0, 4)) : 0);
             if (!isNaN(yrNum) && yrNum > 2000) yearsSet.add(yrNum);
         });
 
         const sortedYears = Array.from(yearsSet).sort((a, b) => b - a);
 
-        return sortedYears.map(yr => {
-            const monthsList: Array<{
-                monthKey: string;
-                monthNum: number;
-                monthNameWithYear: string;
-                dateRangeStr: string;
-                matchedRecords: typeof myCoordIncentiveRecords;
-                hasSavedRecord: boolean;
-                leaveDays: number;
-                incentiveAmount: number | null;
-            }> = [];
-
-            for (let m = 12; m >= 1; m--) {
-                const startYear = m === 1 ? yr - 1 : yr;
-                const startMonth = m === 1 ? 12 : m - 1;
-                const endYear = yr;
-                const endMonth = m;
-                const startISO = `${startYear}-${String(startMonth).padStart(2, '0')}-21`;
-                const endISO = `${endYear}-${String(endMonth).padStart(2, '0')}-20`;
-                const cycleId = `${startISO}_${endISO}`;
-                const targetMonthPrefix = `${endYear}-${String(endMonth).padStart(2, '0')}`;
-
-                const matched = myCoordIncentiveRecords.filter(r => {
-                    if (r.batchId === cycleId) return true;
-                    const rEnd = String(r.endDate || '');
-                    if (rEnd && rEnd.slice(0, 7) === targetMonthPrefix) return true;
-                    if (Number(r.year) === yr && r.shortMonthName && r.shortMonthName.includes(arabicMonths[m - 1])) return true;
-                    return false;
+        return sortedYears
+            .map(yr => {
+                const yearRecords = myCoordIncentiveRecords.filter(r => {
+                    const rYr = Number(r.year) || (r.endDate ? Number(String(r.endDate).slice(0, 4)) : 0);
+                    return rYr === yr;
                 });
 
-                const firstRec = matched[0];
-                monthsList.push({
-                    monthKey: cycleId,
-                    monthNum: m,
-                    monthNameWithYear: `${arabicMonths[m - 1]} ${yr}`,
-                    dateRangeStr: `21/${String(startMonth).padStart(2, '0')}/${startYear} - 20/${String(endMonth).padStart(2, '0')}/${endYear}`,
-                    matchedRecords: matched,
-                    hasSavedRecord: matched.length > 0,
-                    leaveDays: firstRec ? (Number(firstRec.entry?.leaveDays) || 0) : 0,
-                    incentiveAmount: firstRec ? (Number(firstRec.entry?.finalIncentive) || 0) : null
-                });
-            }
+                const monthsList: Array<{
+                    monthKey: string;
+                    monthNum: number;
+                    monthNameWithYear: string;
+                    dateRangeStr: string;
+                    matchedRecords: typeof myCoordIncentiveRecords;
+                    hasSavedRecord: boolean;
+                    leaveDays: number;
+                    incentiveAmount: number;
+                }> = [];
 
-            return {
-                year: yr,
-                months: monthsList
-            };
-        });
+                const consumedBatchIds = new Set<string>();
+
+                for (let m = 12; m >= 1; m--) {
+                    const startYear = m === 1 ? yr - 1 : yr;
+                    const startMonth = m === 1 ? 12 : m - 1;
+                    const endYear = yr;
+                    const endMonth = m;
+                    const startISO = `${startYear}-${String(startMonth).padStart(2, '0')}-21`;
+                    const endISO = `${endYear}-${String(endMonth).padStart(2, '0')}-20`;
+                    const cycleId = `${startISO}_${endISO}`;
+                    const targetMonthPrefix = `${endYear}-${String(endMonth).padStart(2, '0')}`;
+
+                    const matched = yearRecords.filter(r => {
+                        if (r.batchId === cycleId) return true;
+                        const rEnd = String(r.endDate || '');
+                        if (rEnd && rEnd.slice(0, 7) === targetMonthPrefix) return true;
+                        if (Number(r.year) === yr && r.shortMonthName && r.shortMonthName.includes(arabicMonths[m - 1])) return true;
+                        return false;
+                    });
+
+                    // عرض الأشهر التي تم تسجيل حافز بها فعلياً فقط
+                    if (matched.length > 0) {
+                        matched.forEach(r => consumedBatchIds.add(r.batchId));
+                        const firstRec = matched[0];
+                        const displayDateRange = firstRec.startDate && firstRec.endDate
+                            ? `${formatToDDMMYYYY(firstRec.startDate)} - ${formatToDDMMYYYY(firstRec.endDate)}`
+                            : `21/${String(startMonth).padStart(2, '0')}/${startYear} - 20/${String(endMonth).padStart(2, '0')}/${endYear}`;
+
+                        monthsList.push({
+                            monthKey: cycleId,
+                            monthNum: m,
+                            monthNameWithYear: `${arabicMonths[m - 1]} ${yr}`,
+                            dateRangeStr: displayDateRange,
+                            matchedRecords: matched,
+                            hasSavedRecord: true,
+                            leaveDays: Number(firstRec.entry?.leaveDays) || 0,
+                            incentiveAmount: Number(firstRec.entry?.finalIncentive) || 0
+                        });
+                    }
+                }
+
+                // تضمين أي دفعة مسجلة بتواريخ مخصصة ضمن نفس العام إن لم تطابق الدورة القياسية
+                const remainingByBatch = new Map<string, typeof myCoordIncentiveRecords>();
+                yearRecords.forEach(r => {
+                    if (!consumedBatchIds.has(r.batchId)) {
+                        const list = remainingByBatch.get(r.batchId) || [];
+                        list.push(r);
+                        remainingByBatch.set(r.batchId, list);
+                    }
+                });
+                remainingByBatch.forEach((recs, bId) => {
+                    const first = recs[0];
+                    const endM = first.endDate ? Number(String(first.endDate).slice(5, 7)) || 0 : 0;
+                    monthsList.push({
+                        monthKey: bId,
+                        monthNum: endM,
+                        monthNameWithYear: first.shortMonthName || `${yr}`,
+                        dateRangeStr: first.cycleLabel || `${formatToDDMMYYYY(first.startDate)} - ${formatToDDMMYYYY(first.endDate)}`,
+                        matchedRecords: recs,
+                        hasSavedRecord: true,
+                        leaveDays: Number(first.entry?.leaveDays) || 0,
+                        incentiveAmount: Number(first.entry?.finalIncentive) || 0
+                    });
+                });
+
+                monthsList.sort((a, b) => b.monthNum - a.monthNum);
+
+                return {
+                    year: yr,
+                    months: monthsList
+                };
+            })
+            .filter(y => y.months.length > 0);
     }, [myCoordIncentiveRecords]);
+
+    const handleExportCoordIncentiveMonthPDF = async (mBox: (typeof coordYearsWithMonthBoxes)[number]['months'][number]) => {
+        if (!mBox || mBox.matchedRecords.length === 0) {
+            appAlert('لا توجد بيانات حافز مسجلة لهذا الشهر للتصدير');
+            return;
+        }
+        setExportingCoordMonthKey(mBox.monthKey);
+        setPdfProgress(true, `جاري تجهيز تقرير حافز ${mBox.monthNameWithYear}...`, 25);
+        const now = new Date();
+        try {
+            const isAllAdmin = user.role === 'admin' && (adminPreviewCoordEmp === 'all' || !adminPreviewCoordEmp);
+            const subjectName = isAllAdmin
+                ? 'جميع المنسقين'
+                : (user.role === 'admin' ? adminPreviewCoordEmp : user.name) || 'منسق';
+
+            const totalLeaves = mBox.matchedRecords.reduce(
+                (sum, r) => sum + (Number(r.entry?.leaveDays) || 0),
+                0
+            );
+            const totalIncentive = mBox.matchedRecords.reduce(
+                (sum, r) => sum + (Number(r.entry?.finalIncentive) || 0),
+                0
+            );
+
+            const safeMonth = (mBox.monthNameWithYear || 'الحافز').replace(/[^\u0600-\u06FFa-zA-Z0-9_-]+/g, '_');
+            const safeSubject = subjectName.replace(/[^\u0600-\u06FFa-zA-Z0-9_-]+/g, '_');
+
+            await exportHtmlReportToPdf({
+                filename: `تقرير_الحافز_${safeSubject}_${safeMonth}.pdf`,
+                orientation: 'p',
+                reportLabel: `الحافز الشهري - ${mBox.monthNameWithYear}`,
+                sections: [
+                    {
+                        title: `تقرير الحافز الشهري - ${mBox.monthNameWithYear}`,
+                        subtitle: isAllAdmin ? `البيان: ${subjectName}` : `الموظف: ${subjectName} (منسق)`,
+                        metaRight: [
+                            `الشهر: ${mBox.monthNameWithYear}`,
+                            `الفترة المعتمدة: ${mBox.dateRangeStr}`,
+                        ],
+                        metaLeft: [
+                            `تاريخ الاستخراج: ${formatToDDMMYYYY(now)}`,
+                            `الساعة: ${now.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}`,
+                        ],
+                        accentColor: '#d97706',
+                        headerBg: '#b45309',
+                        summaryCards: isAllAdmin
+                            ? [
+                                { label: 'الشهر', value: mBox.monthNameWithYear, bg: '#fffbeb', border: '#fde68a', textColor: '#92400e' },
+                                { label: 'عدد المنسقين', value: `${mBox.matchedRecords.length} موظف`, bg: '#ecfeff', border: '#a5f3fc', textColor: '#155e75' },
+                                { label: 'إجمالي الإجازات', value: `${totalLeaves} يوم`, bg: '#fef2f2', border: '#fecaca', textColor: '#991b1b' },
+                                { label: 'إجمالي الحافز', value: `${totalIncentive.toLocaleString('en-US')} ج.م`, bg: '#ecfdf5', border: '#a7f3d0', textColor: '#065f46' },
+                            ]
+                            : [
+                                { label: 'الشهر', value: mBox.monthNameWithYear, bg: '#fffbeb', border: '#fde68a', textColor: '#92400e' },
+                                { label: 'الوظيفة', value: 'منسق', bg: '#ecfeff', border: '#a5f3fc', textColor: '#155e75' },
+                                { label: 'الإجازات المسجلة', value: `${mBox.leaveDays} يوم`, bg: '#fef2f2', border: '#fecaca', textColor: '#991b1b' },
+                                { label: 'قيمة الحافز', value: `${mBox.incentiveAmount.toLocaleString('en-US')} ج.م`, bg: '#ecfdf5', border: '#a7f3d0', textColor: '#065f46' },
+                            ],
+                        headRows: [['م', 'اسم الموظف', 'الوظيفة', 'الفترة المعتمدة', 'الإجازات المسجلة', 'قيمة الحافز']],
+                        columnWidths: ['7%', '24%', '12%', '25%', '15%', '17%'],
+                        tableFontSize: '11.5px',
+                        bodyRows: mBox.matchedRecords.map((rec, idx) => {
+                            const empName = rec.matchedEmployeeName || rec.entry?.employeeName || subjectName || 'موظف';
+                            const empLeaves = Number(rec.entry?.leaveDays) || 0;
+                            const empInc = Number(rec.entry?.finalIncentive) || 0;
+                            const empCycle = rec.startDate && rec.endDate
+                                ? `${formatToDDMMYYYY(rec.startDate)} - ${formatToDDMMYYYY(rec.endDate)}`
+                                : mBox.dateRangeStr;
+
+                            return {
+                                cells: [
+                                    idx + 1,
+                                    { text: empName, bold: true, align: 'right' as const },
+                                    'منسق',
+                                    { text: empCycle, dir: 'ltr' as const },
+                                    { text: `${empLeaves} يوم`, bold: true },
+                                    { text: `${empInc.toLocaleString('en-US')} ج.م`, bold: true, color: '#065f46' },
+                                ],
+                            };
+                        }),
+                        footRows: mBox.matchedRecords.length > 1
+                            ? [[
+                                { text: 'الإجمالي', colSpan: 4, align: 'center' as const, bold: true, bg: '#f1f5f9', color: '#0f172a' },
+                                { text: `${totalLeaves} يوم`, bold: true, bg: '#f1f5f9', color: '#0f172a' },
+                                { text: `${totalIncentive.toLocaleString('en-US')} ج.م`, bold: true, bg: '#ecfdf5', color: '#065f46' },
+                            ]]
+                            : undefined,
+                    },
+                ],
+            });
+        } catch (e: any) {
+            appAlert('حدث خطأ أثناء تصدير PDF: ' + (e?.message || 'خطأ غير معروف'));
+        } finally {
+            setPdfProgress(false);
+            setExportingCoordMonthKey(null);
+        }
+    };
 
     // جلب الحسابات المسجل لها خط سير أو جدول خط سير
     const usersWithRoutesList = useMemo(() => {
@@ -2616,7 +3300,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
 
     const usersWithSchedulesList = useMemo(() => {
         const list: Array<{ key: string; name: string; schedule: Record<string, string[]> }> = [];
-        Object.entries(allRouteSchedules || {}).forEach(([uKey, sched]) => {
+        Object.entries((allRouteSchedules || {}) as Record<string, Record<string, string[]>>).forEach(([uKey, sched]) => {
             if (sched && typeof sched === 'object') {
                 const hasAnyDayBranch = Object.values(sched).some(dayBranches => Array.isArray(dayBranches) && dayBranches.some(b => b && b.trim() !== ''));
                 if (hasAnyDayBranch) {
@@ -2662,16 +3346,65 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         return Object.values(myRegisteredRouteSchedule || {}).some(dayBranches => Array.isArray(dayBranches) && dayBranches.some(b => b && b.trim() !== ''));
     }, [myRegisteredRouteSchedule]);
 
+    const periodWindow = useMemo(() => {
+        const pStart = new Date(periodDate);
+        pStart.setHours(0, 0, 0, 0);
+        const pEnd = getPeriodEnd(periodDate);
+        pEnd.setHours(23, 59, 59, 999);
+        return {
+            pStartMs: pStart.getTime(),
+            pEndMs: pEnd.getTime(),
+            curYear: new Date().getFullYear(),
+            periodMonthLabel: periodDate.toLocaleDateString('ar-EG', { month: 'long' }),
+        };
+    }, [periodDate]);
+
+    const quickSummaryStats = useMemo(() => {
+        let currentUserKey = user.key || usersList.find(u => u.name === user.name)?.key || (displayedUsers.length === 1 ? displayedUsers[0].key : null);
+        if (user.role === 'admin') {
+            const gm = usersList.find(u => u.name === 'المدير العام');
+            if (gm && gm.key) {
+                currentUserKey = gm.key;
+            }
+        }
+        const userBal = currentUserKey && balances[currentUserKey] ? balances[currentUserKey] : {
+            annual: 21,
+            casual: 7,
+            unpaid: 0,
+            sick: 0
+        };
+
+        const curYear = periodWindow.curYear;
+        const yStartMs = new Date(curYear, 0, 1, 0, 0, 0, 0).getTime();
+        const yEndMs = new Date(curYear, 11, 31, 23, 59, 59, 999).getTime();
+
+        let currentYearUnpaid = 0;
+        let currentYearSick = 0;
+        if (currentUserKey) {
+            const uHist = historyByUserMap.get(currentUserKey) || [];
+            for (let i = 0; i < uHist.length; i++) {
+                const h = uHist[i];
+                const t = new Date(h.date).getTime();
+                if (t >= yStartMs && t <= yEndMs) {
+                    if (h.type === 'unpaid') currentYearUnpaid += Number(h.days) || 0;
+                    else if (h.type === 'sick') currentYearSick += Number(h.days) || 0;
+                }
+            }
+        }
+
+        return { userBal, currentYearUnpaid, currentYearSick };
+    }, [user.key, user.name, user.role, usersList, displayedUsers, balances, periodWindow.curYear, historyByUserMap]);
+
     return (
         <div className="space-y-6">
-            <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
-                <div className="flex flex-col items-start w-full md:w-auto gap-2.5">
-                    <h2 className="text-xl sm:text-2xl font-bold flex items-center gap-2 text-white whitespace-nowrap">
+            <div className="flex flex-col md:flex-row md:flex-wrap 2xl:flex-nowrap justify-between items-start md:items-center gap-4">
+                <div className="flex flex-col items-start w-full md:w-auto gap-2.5 shrink-0">
+                    <h2 className="text-xl sm:text-2xl font-bold flex items-center gap-2 text-white whitespace-nowrap shrink-0">
                         <History className="text-blue-500 shrink-0" />
                         <span>رصيد الإجازات والغياب</span>
                     </h2>
                     {((user.role === 'admin' && coordIncentiveEmployeeNames.length > 0) || myCoordIncentiveRecords.length > 0 || myRegisteredRouteBranches.length > 0 || hasMyRouteSchedule) && (
-                        <div className="flex flex-wrap items-center gap-2 w-full">
+                        <div className="flex flex-wrap md:flex-nowrap items-center gap-2 w-full md:w-auto shrink-0">
                             {((user.role === 'admin' && coordIncentiveEmployeeNames.length > 0) || myCoordIncentiveRecords.length > 0) && (
                                 <button
                                     type="button"
@@ -2680,7 +3413,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                                         setExpandedCoordMonthKey(null);
                                         setShowCoordIncentiveModal(true);
                                     }}
-                                    className="bg-gradient-to-r from-amber-500 to-yellow-600 hover:from-amber-400 hover:to-yellow-500 text-gray-950 font-black px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm shadow-lg transition active:scale-95 cursor-pointer whitespace-nowrap"
+                                    className="bg-gradient-to-r from-amber-500 to-yellow-600 hover:from-amber-400 hover:to-yellow-500 text-gray-950 font-black px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm shadow-lg transition active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
                                     title="عرض الحافز الشهري"
                                 >
                                     <Sparkles size={14} className="shrink-0" />
@@ -2691,7 +3424,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                                 <button
                                     type="button"
                                     onClick={() => setShowMyRouteBranchesModal(true)}
-                                    className="bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-black px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm shadow-lg transition active:scale-95 cursor-pointer whitespace-nowrap"
+                                    className="bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-black px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm shadow-lg transition active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
                                     title="عرض الفروع المسجلة في خط السير"
                                 >
                                     <MapPin size={14} className="shrink-0" />
@@ -2702,7 +3435,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                                 <button
                                     type="button"
                                     onClick={() => setShowMyRouteScheduleModal(true)}
-                                    className="bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white font-black px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm shadow-lg transition active:scale-95 cursor-pointer whitespace-nowrap"
+                                    className="bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white font-black px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm shadow-lg transition active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
                                     title="عرض جدول خط السير الأسبوعي"
                                 >
                                     <CalendarIcon size={14} className="shrink-0" />
@@ -2713,7 +3446,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                     )}
                 </div>
                 {user.role === 'admin' && (
-                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full md:w-auto">
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full lg:w-auto shrink-0">
                         <select 
                             value={filterUser}
                             onChange={(e) => setFilterUser(e.target.value)}
@@ -2749,7 +3482,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                                 >
                                     <span className="truncate">المزيد ▼</span>
                                 </button>
-                                <div className={`absolute left-0 sm:right-0 sm:left-auto mt-1 w-44 sm:w-48 bg-gray-800 border border-white/10 rounded-xl shadow-2xl transition-all flex flex-col overflow-hidden max-h-[60vh] overflow-y-auto z-[99999] ${showMoreMenu ? 'opacity-100 visible' : 'opacity-0 invisible group-hover:opacity-100 group-hover:visible'}`}>
+                                <div className={`absolute left-0 right-auto mt-1 w-44 sm:w-48 bg-gray-800 border border-white/10 rounded-xl shadow-2xl transition-all flex flex-col overflow-hidden max-h-[60vh] overflow-y-auto z-[99999] ${showMoreMenu ? 'opacity-100 visible' : 'opacity-0 invisible group-hover:opacity-100 group-hover:visible'}`}>
                                     <button 
                                         onClick={() => {
                                             setViewArchived(false);
@@ -2841,68 +3574,41 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                                 </button>
                             ) : null;
                         })()}
+                        {!loadOlderLeaves && (
+                            <button
+                                onClick={() => setLoadOlderLeaves(true)}
+                                className="p-2 bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/30 rounded-xl transition flex items-center gap-1 text-xs font-bold"
+                                title="تحميل سجلات الإجازات من السنوات السابقة"
+                            >
+                                <History size={14} /> تحميل الإجازات الأقدم
+                            </button>
+                        )}
                     </div>
                 </div>
 
                 {/* بطاقات الرصيد المتبقي السريع */}
-                {(() => {
-                    let currentUserKey = user.key || usersList.find(u => u.name === user.name)?.key || (displayedUsers.length === 1 ? displayedUsers[0].key : null);
-                    if (user.role === 'admin') {
-                        const gm = usersList.find(u => u.name === 'المدير العام');
-                        if (gm && gm.key) {
-                            currentUserKey = gm.key;
-                        }
-                    }
-                    const userBal = currentUserKey && balances[currentUserKey] ? balances[currentUserKey] : {
-                        annual: 21,
-                        casual: 7,
-                        unpaid: 0,
-                        sick: 0
-                    };
-
-                    const curYear = new Date().getFullYear();
-                    const yStart = new Date(curYear, 0, 1, 0, 0, 0, 0);
-                    const yEnd = new Date(curYear, 11, 31, 23, 59, 59, 999);
-
-                    const currentUserYearHistory = currentUserKey ? allHistory.filter(h => {
-                        if (h.userId !== currentUserKey) return false;
-                        const d = new Date(h.date);
-                        return d >= yStart && d <= yEnd;
-                    }) : [];
-
-                    const currentYearUnpaid = currentUserYearHistory
-                        .filter(h => h.type === 'unpaid')
-                        .reduce((sum, h) => sum + (Number(h.days) || 0), 0);
-
-                    const currentYearSick = currentUserYearHistory
-                        .filter(h => h.type === 'sick')
-                        .reduce((sum, h) => sum + (Number(h.days) || 0), 0);
-
-                    return (
-                        <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-                            <div className="bg-black/30 p-3.5 rounded-2xl border border-green-500/20 flex flex-col items-center justify-center text-center">
-                                <span className="text-[11px] font-black text-green-400 uppercase">متبقي السنوي</span>
-                                <span className="text-2xl font-black text-green-400 mt-1">{userBal.annual ?? 21} <span className="text-xs">يوم</span></span>
-                                <span className="text-[9px] text-green-300/60 mt-0.5">محدث لحظياً</span>
-                            </div>
-                            <div className="bg-black/30 p-3.5 rounded-2xl border border-yellow-500/20 flex flex-col items-center justify-center text-center">
-                                <span className="text-[11px] font-black text-yellow-400 uppercase">متبقي العارضة</span>
-                                <span className="text-2xl font-black text-yellow-400 mt-1">{userBal.casual ?? 7} <span className="text-xs">يوم</span></span>
-                                <span className="text-[9px] text-yellow-300/60 mt-0.5">محدث لحظياً</span>
-                            </div>
-                            <div className="bg-black/30 p-3.5 rounded-2xl border border-orange-500/20 flex flex-col items-center justify-center text-center">
-                                <span className="text-[11px] font-black text-orange-400 uppercase">تخصم من الراتب (غياب بأذن)</span>
-                                <span className="text-2xl font-black text-orange-400 mt-1">{currentYearUnpaid} <span className="text-xs">يوم</span></span>
-                                <span className="text-[9px] text-orange-300/80 mt-0.5 font-bold">من بداية العام (1/1 إلى 31/12)</span>
-                            </div>
-                            <div className="bg-black/30 p-3.5 rounded-2xl border border-red-500/20 flex flex-col items-center justify-center text-center">
-                                <span className="text-[11px] font-black text-red-400 uppercase">مرضي</span>
-                                <span className="text-2xl font-black text-red-400 mt-1">{currentYearSick} <span className="text-xs">يوم</span></span>
-                                <span className="text-[9px] text-red-300/80 mt-0.5 font-bold">من بداية العام (1/1 إلى 31/12)</span>
-                            </div>
-                        </div>
-                    );
-                })()}
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                    <div className="bg-black/30 p-3.5 rounded-2xl border border-green-500/20 flex flex-col items-center justify-center text-center">
+                        <span className="text-[11px] font-black text-green-400 uppercase">متبقي السنوي</span>
+                        <span className="text-2xl font-black text-green-400 mt-1">{quickSummaryStats.userBal.annual ?? 21} <span className="text-xs">يوم</span></span>
+                        <span className="text-[9px] text-green-300/60 mt-0.5">محدث لحظياً</span>
+                    </div>
+                    <div className="bg-black/30 p-3.5 rounded-2xl border border-yellow-500/20 flex flex-col items-center justify-center text-center">
+                        <span className="text-[11px] font-black text-yellow-400 uppercase">متبقي العارضة</span>
+                        <span className="text-2xl font-black text-yellow-400 mt-1">{quickSummaryStats.userBal.casual ?? 7} <span className="text-xs">يوم</span></span>
+                        <span className="text-[9px] text-yellow-300/60 mt-0.5">محدث لحظياً</span>
+                    </div>
+                    <div className="bg-black/30 p-3.5 rounded-2xl border border-orange-500/20 flex flex-col items-center justify-center text-center">
+                        <span className="text-[11px] font-black text-orange-400 uppercase">تخصم من الراتب (غياب بأذن)</span>
+                        <span className="text-2xl font-black text-orange-400 mt-1">{quickSummaryStats.currentYearUnpaid} <span className="text-xs">يوم</span></span>
+                        <span className="text-[9px] text-orange-300/80 mt-0.5 font-bold">من بداية العام (1/1 إلى 31/12)</span>
+                    </div>
+                    <div className="bg-black/30 p-3.5 rounded-2xl border border-red-500/20 flex flex-col items-center justify-center text-center">
+                        <span className="text-[11px] font-black text-red-400 uppercase">مرضي</span>
+                        <span className="text-2xl font-black text-red-400 mt-1">{quickSummaryStats.currentYearSick} <span className="text-xs">يوم</span></span>
+                        <span className="text-[9px] text-red-300/80 mt-0.5 font-bold">من بداية العام (1/1 إلى 31/12)</span>
+                    </div>
+                </div>
             </div>
 
             {viewArchived && (
@@ -2932,7 +3638,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                                     if (sel && sel.value) {
                                         handleArchiveUser(sel.value, false);
                                     } else {
-                                        alert("يرجى اختيار موظف أولاً من القائمة");
+                                        appAlert("يرجى اختيار موظف أولاً من القائمة");
                                     }
                                 }}
                                 className="bg-teal-600 hover:bg-teal-500 text-white px-3 py-2 rounded-xl font-bold text-xs flex items-center gap-1 transition shadow-md active:scale-95 shrink-0 cursor-pointer"
@@ -2945,8 +3651,8 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                 </div>
             )}
 
-            <div className="grid grid-cols-1 xl:grid-cols-2 gap-5 items-start">
-                {displayedUsers.map(u => {
+            <div className={`grid grid-cols-1 ${(user.role === 'admin' && filterUser !== 'all') ? '' : 'xl:grid-cols-2'} gap-5 items-start`}>
+                {displayedUsers.slice(0, visibleUsersCount).map(u => {
                     const balance = balances[u.key!] || {
                         userId: u.key!,
                         employeeName: u.name,
@@ -2956,306 +3662,43 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                         exams: 0,
                         unpaid: 0
                     };
-
                     const userAllHistory = historyByUserMap.get(u.key!) || [];
-
-                    const curYear = new Date().getFullYear();
-                    const yStart = new Date(curYear, 0, 1, 0, 0, 0, 0);
-                    const yEnd = new Date(curYear, 11, 31, 23, 59, 59, 999);
-
-                    const userYearHistory = userAllHistory.filter(h => {
-                        const hDate = new Date(h.date);
-                        return hDate >= yStart && hDate <= yEnd;
-                    });
-
-                    const yearlyUnpaid = userYearHistory
-                        .filter(h => h.type === 'unpaid')
-                        .reduce((sum, h) => sum + (Number(h.days) || 0), 0);
-
-                    const yearlySick = userYearHistory
-                        .filter(h => h.type === 'sick')
-                        .reduce((sum, h) => sum + (Number(h.days) || 0), 0);
-
-                    const pStart = new Date(periodDate);
-                    pStart.setHours(0,0,0,0);
-                    const pEnd = getPeriodEnd(periodDate);
-                    pEnd.setHours(23,59,59,999);
-
-                    const userMonthHistory = userAllHistory.filter(h => {
-                        const hDate = new Date(h.date);
-                        return hDate >= pStart && hDate <= pEnd;
-                    }).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-
-                    const monthlyAnnual = userMonthHistory.filter(h => h.type === 'annual').reduce((s, h) => s + (Number(h.days) || 0), 0);
-                    const monthlyCasual = userMonthHistory.filter(h => h.type === 'casual').reduce((s, h) => s + (Number(h.days) || 0), 0);
-                    const monthlyOfficial = userMonthHistory.filter(h => h.type === 'official').reduce((s, h) => s + (Number(h.days) || 0), 0);
-                    const monthlySick = userMonthHistory.filter(h => h.type === 'sick').reduce((s, h) => s + (Number(h.days) || 0), 0);
-                    const monthlyExams = userMonthHistory.filter(h => h.type === 'exams').reduce((s, h) => s + (Number(h.days) || 0), 0);
-                    const monthlyUnpaid = userMonthHistory.filter(h => h.type === 'unpaid').reduce((s, h) => s + (Number(h.days) || 0), 0);
-                    const monthlyPenalty = userMonthHistory.filter(h => h.type === 'penalty').reduce((s, h) => s + (Number(h.days) || 0), 0);
-                    const monthlySummer = userMonthHistory.filter(h => h.type === 'summer').reduce((s, h) => s + (Number(h.days) || 0), 0);
-                    const monthlyCustom = userMonthHistory.filter(h => h.type === 'custom').reduce((s, h) => s + (Number(h.days) || 0), 0);
-
-                    // إجمالي إجازات الشهر (سنوي + عارضة + مصيف + امتحانات + غياب بأذن / تخصم من الراتب + مرضي + جزاء + مخصص) مع استبعاد الإجازات الرسمية
-                    const totalMonthDays = userMonthHistory
-                        .filter(h => h.type !== 'official')
-                        .reduce((s, h) => s + (Number(h.days) || 0), 0);
-
                     return (
-                        <div key={u.key} className="p-5 rounded-3xl border border-white/10 bg-gray-800 text-white shadow-xl relative overflow-hidden flex flex-col transition-all duration-200">
-                            <div className="flex justify-between items-start mb-4 pb-3 border-b border-white/10">
-                                <div>
-                                    <div className="font-black text-xl text-blue-400 flex items-center gap-2">
-                                        <span>{u.name}</span>
-                                        <span className="text-[10px] bg-blue-500/20 text-blue-300 font-bold px-2 py-0.5 rounded-full border border-blue-500/30">{u.role === 'admin' ? 'مدير' : 'موظف'}</span>
-                                    </div>
-                                    <div className="flex items-center gap-2 mt-0.5">
-                                        <span className="text-[11px] opacity-40 font-mono">@{u.username}</span>
-                                        <span className="text-[10px] text-blue-300/80 font-bold bg-blue-500/10 px-2 py-0.5 rounded-md border border-blue-500/20">من 1/1 إلى 31/12</span>
-                                    </div>
-                                </div>
-                                <div className="flex gap-1.5 items-center">
-                                    {user.role === 'admin' && (
-                                        <>
-                                            {!viewArchived ? (
-                                                <>
-                                                    <button 
-                                                        onClick={() => setShowEditBalanceModal(balance)} 
-                                                        className="p-2 bg-white/5 hover:bg-blue-600/20 text-blue-400 rounded-xl transition border border-white/5"
-                                                        title="تعديل الرصيد"
-                                                    >
-                                                        <Edit size={14}/>
-                                                    </button>
-                                                    <button 
-                                                        onClick={() => handleDeleteEmployeeData(u.key!, u.name)} 
-                                                        className="p-2 bg-white/5 hover:bg-red-600/20 text-red-400 rounded-xl transition border border-white/5"
-                                                        title="حذف البيانات"
-                                                    >
-                                                        <Trash2 size={14}/>
-                                                    </button>
-                                                    <button 
-                                                        onClick={() => handleArchiveUser(u.key!, true)}
-                                                        className="p-2 bg-white/5 hover:bg-orange-600/20 text-orange-400 rounded-xl transition border border-white/5"
-                                                        title="أرشفة الحساب"
-                                                    >
-                                                        <Archive size={14}/>
-                                                    </button>
-                                                </>
-                                            ) : (
-                                                <button 
-                                                    onClick={() => handleArchiveUser(u.key!, false)}
-                                                    className="px-2.5 py-1.5 bg-teal-600/20 hover:bg-teal-600 text-teal-300 hover:text-white rounded-xl transition border border-teal-500/30 flex items-center gap-1 text-xs font-bold"
-                                                    title="إلغاء الأرشفة واستعادة الموظف"
-                                                >
-                                                    <RotateCcw size={13}/>
-                                                    <span>إلغاء الأرشفة</span>
-                                                </button>
-                                            )}
-                                        </>
-                                    )}
-                                    <button 
-                                        onClick={() => { setHistoryUserView({userId: u.key!, name: u.name}); setShowHistoryDetailsModal(true); }} 
-                                        className="text-xs font-bold bg-blue-600/20 text-blue-300 hover:bg-blue-600 hover:text-white px-3 py-2 rounded-xl transition border border-blue-500/30 flex items-center gap-1"
-                                    >
-                                        <History size={13} /> السجل الكلي
-                                    </button>
-                                </div>
-                            </div>
-
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 items-start">
-                                <div className="bg-black/25 p-3.5 rounded-2xl border border-white/5 flex flex-col">
-                                    <div>
-                                        <div className="text-xs font-black text-blue-300 mb-2.5 pb-1.5 border-b border-white/10 flex items-center justify-between">
-                                            <span className="flex items-center gap-1.5">
-                                                <CalendarIcon size={13} className="text-blue-400"/>
-                                                <span>قائمة أرصدة الإجازات</span>
-                                            </span>
-                                            <span className="text-[10px] text-green-400 font-bold">محدثة لحظياً</span>
-                                        </div>
-
-                                        <div className="grid grid-cols-2 gap-2">
-                                            <div className="p-2.5 bg-green-500/10 rounded-xl border border-green-500/20 flex flex-col items-center justify-center text-center">
-                                                <span className="text-[10px] opacity-90 font-black uppercase text-green-300">متبقي السنوي</span>
-                                                <span className="text-lg font-black text-green-400 mt-0.5">{balance.annual ?? 21} <span className="text-[9px]">يوم</span></span>
-                                            </div>
-
-                                            <div className="p-2.5 bg-yellow-500/10 rounded-xl border border-yellow-500/20 flex flex-col items-center justify-center text-center">
-                                                <span className="text-[10px] opacity-90 font-black uppercase text-yellow-300">متبقي العارضة</span>
-                                                <span className="text-lg font-black text-yellow-400 mt-0.5">{balance.casual ?? 7} <span className="text-[9px]">يوم</span></span>
-                                            </div>
-
-                                            <div className="p-2.5 bg-orange-500/10 rounded-xl border border-orange-500/20 flex flex-col items-center justify-center text-center">
-                                                <span className="text-[10px] opacity-90 font-black uppercase text-orange-300">تخصم من الراتب</span>
-                                                <span className="text-lg font-black text-orange-400 mt-0.5">{monthlyUnpaid} <span className="text-[9px]">يوم</span></span>
-                                            </div>
-
-                                            <div className="p-2.5 bg-red-500/10 rounded-xl border border-red-500/20 flex flex-col items-center justify-center text-center">
-                                                <span className="text-[10px] opacity-90 font-black uppercase text-red-300">مرضي</span>
-                                                <span className="text-lg font-black text-red-400 mt-0.5">{monthlySick} <span className="text-[9px]">يوم</span></span>
-                                            </div>
-
-                                            <div className="p-2.5 bg-purple-500/10 rounded-xl border border-purple-500/20 flex flex-col items-center justify-center text-center">
-                                                <span className="text-[10px] opacity-75 font-black uppercase text-purple-300">امتحانات</span>
-                                                <span className="text-lg font-black text-purple-400">{balance.exams ?? 0} <span className="text-[9px]">يوم</span></span>
-                                            </div>
-
-                                            <div className="p-2.5 bg-rose-500/10 rounded-xl border border-rose-500/20 flex flex-col items-center justify-center text-center">
-                                                <span className="text-[10px] opacity-75 font-black uppercase text-rose-300">جزاء</span>
-                                                <span className="text-lg font-black text-rose-400">{(balance as any).penalty ?? 0} <span className="text-[9px]">يوم</span></span>
-                                            </div>
-
-                                            {(() => {
-                                                const userSummerLeaves = userAllHistory
-                                                    .filter(h => h.type === 'summer')
-                                                    .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-                                                const totalSummerDays = userSummerLeaves.reduce((s, h) => s + (Number(h.days) || 0), 0) || Number((balance as any).summer || 0);
-
-                                                let summerTooltip = "";
-                                                if (userSummerLeaves.length > 0) {
-                                                    const ranges = userSummerLeaves.map(rec => {
-                                                        const startD = new Date(rec.date);
-                                                        const numDays = Math.ceil(Number(rec.days) || 1);
-                                                        const endD = new Date(startD);
-                                                        if (numDays > 1) {
-                                                            endD.setDate(endD.getDate() + numDays - 1);
-                                                        }
-                                                        const sStr = rec.date;
-                                                        if (numDays > 1) {
-                                                            const y = endD.getFullYear();
-                                                            const m = String(endD.getMonth() + 1).padStart(2, '0');
-                                                            const d = String(endD.getDate()).padStart(2, '0');
-                                                            const eStr = `${y}-${m}-${d}`;
-                                                            return `${numDays} يوم (من ${sStr} إلى ${eStr})`;
-                                                        }
-                                                        return `${numDays} يوم (بتاريخ ${sStr})`;
-                                                    });
-                                                    summerTooltip = ranges.join('\n');
-                                                } else if (totalSummerDays > 0) {
-                                                    summerTooltip = "رصيد مرحل أو مسجل بدون تواريخ تفصيلية";
-                                                } else {
-                                                    summerTooltip = "لا توجد إجازات مصيف مسجلة";
-                                                }
-
-                                                return (
-                                                    <div 
-                                                        className="col-span-2 p-2.5 bg-teal-500/10 rounded-xl border border-teal-500/20 flex flex-col justify-between gap-1 cursor-help"
-                                                        title={summerTooltip}
-                                                    >
-                                                        <div className="flex items-center justify-between px-1">
-                                                            <span className="text-[10px] opacity-90 font-black uppercase text-teal-300">إجازة مصيف</span>
-                                                            <span className="text-base font-black text-teal-400">{totalSummerDays} <span className="text-[9px]">يوم</span></span>
-                                                        </div>
-                                                    </div>
-                                                );
-                                            })()}
-                                        </div>
-                                    </div>
-
-                                    {balance.weeklyDays && balance.weeklyDays.length > 0 && (
-                                        <div className="p-2 bg-purple-900/20 rounded-xl border border-purple-500/20 text-center mt-2.5">
-                                            <span className="text-[10px] text-purple-300 font-bold">إجازة أسبوعية: {balance.weeklyDays.join('، ')}</span>
-                                        </div>
-                                    )}
-                                </div>
-
-                                <div className="bg-black/35 p-3.5 rounded-2xl border border-white/5 flex flex-col">
-                                    <div>
-                                        <div className="text-xs font-black text-amber-300 mb-2.5 pb-1.5 border-b border-white/10 flex items-center justify-between">
-                                            <span className="flex items-center gap-1.5">
-                                                <CalendarIcon size={13} className="text-amber-400"/>
-                                                <span>سجل إجازات شهر {periodDate.toLocaleDateString('ar-EG', { month: 'long' })}</span>
-                                            </span>
-                                            <span className="text-[10px] bg-amber-500/20 text-amber-300 px-2 py-0.5 rounded-md font-bold">
-                                                إجمالي: {totalMonthDays} يوم
-                                            </span>
-                                        </div>
-
-                                        <div className="grid grid-cols-3 gap-1.5 mb-2.5">
-                                            <div className="bg-green-500/15 border border-green-500/30 rounded-xl p-2 text-center">
-                                                <div className="text-[9px] font-bold text-green-300">أخذ سنوي</div>
-                                                <div className="text-base font-black text-green-400 mt-0.5">{monthlyAnnual} <span className="text-[9px]">يوم</span></div>
-                                            </div>
-                                            <div className="bg-yellow-500/15 border border-yellow-500/30 rounded-xl p-2 text-center">
-                                                <div className="text-[9px] font-bold text-yellow-300">أخذ عارضة</div>
-                                                <div className="text-base font-black text-yellow-400 mt-0.5">{monthlyCasual} <span className="text-[9px]">يوم</span></div>
-                                            </div>
-                                            <div className="bg-blue-500/15 border border-blue-500/30 rounded-xl p-2 text-center">
-                                                <div className="text-[9px] font-bold text-blue-300">إضافي</div>
-                                                <div className="text-base font-black text-blue-400 mt-0.5">{monthlyOfficial} <span className="text-[9px]">يوم</span></div>
-                                            </div>
-                                        </div>
-
-                                        {(monthlySick > 0 || monthlyExams > 0 || monthlyUnpaid > 0 || monthlyPenalty > 0 || monthlySummer > 0 || monthlyCustom > 0) && (
-                                            <div className="flex flex-wrap gap-1 mb-2">
-                                                {monthlySick > 0 && <span className="text-[9px] bg-red-500/20 text-red-300 border border-red-500/30 px-2 py-0.5 rounded-md font-bold">مرضي: {monthlySick} يوم</span>}
-                                                {monthlyExams > 0 && <span className="text-[9px] bg-purple-500/20 text-purple-300 border border-purple-500/30 px-2 py-0.5 rounded-md font-bold">امتحانات: {monthlyExams} يوم</span>}
-                                                {monthlyUnpaid > 0 && <span className="text-[9px] bg-orange-500/20 text-orange-300 border border-orange-500/30 px-2 py-0.5 rounded-md font-bold">غياب بإذن: {monthlyUnpaid} يوم</span>}
-                                                {monthlyPenalty > 0 && <span className="text-[9px] bg-rose-500/20 text-rose-300 border border-rose-500/30 px-2 py-0.5 rounded-md font-bold">جزاء: {monthlyPenalty} يوم</span>}
-                                                {monthlySummer > 0 && <span className="text-[9px] bg-teal-500/20 text-teal-300 border border-teal-500/30 px-2 py-0.5 rounded-md font-bold">مصيف: {monthlySummer} يوم</span>}
-                                                {monthlyCustom > 0 && <span className="text-[9px] bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 px-2 py-0.5 rounded-md font-bold">مخصص: {monthlyCustom} يوم</span>}
-                                            </div>
-                                        )}
-                                    </div>
-
-                                    {/* قائمة الإجازات تظهر كاملة بدون شريط تمرير أو تقييد ليتوسع حجم المربع تلقائياً */}
-                                    <div className="space-y-1.5 mt-1">
-                                        {userMonthHistory.length === 0 ? (
-                                            <div className="text-center py-4 text-[11px] text-white/40 italic bg-white/5 rounded-xl border border-white/5">
-                                                لا توجد إجازات مسجلة لدورة هذا الشهر
-                                            </div>
-                                        ) : (
-                                            userMonthHistory.map(rec => (
-                                                <div key={rec.id} className="bg-white/5 hover:bg-white/10 rounded-xl p-2 flex items-center justify-between border border-white/5 transition text-xs">
-                                                    <div className="flex items-center gap-2">
-                                                        <span className={`w-2 h-2 rounded-full ${
-                                                            rec.type === 'annual' ? 'bg-green-400' :
-                                                            rec.type === 'casual' ? 'bg-yellow-400' :
-                                                            rec.type === 'official' ? 'bg-blue-400' :
-                                                            rec.type === 'sick' ? 'bg-red-400' :
-                                                            rec.type === 'exams' ? 'bg-purple-400' :
-                                                            rec.type === 'unpaid' ? 'bg-orange-400' :
-                                                            rec.type === 'penalty' ? 'bg-rose-500' :
-                                                            rec.type === 'summer' ? 'bg-teal-400' : 'bg-cyan-400'
-                                                        }`}></span>
-                                                        <div>
-                                                            <div className="font-bold text-[11px] text-white">
-                                                                {formatLeaveTitle(rec)}
-                                                            </div>
-                                                            <div className="text-[9px] text-gray-400 font-mono">{rec.date}</div>
-                                                        </div>
-                                                    </div>
-                                                    <div className="flex items-center gap-2">
-                                                        <span className="font-black text-xs text-white bg-white/10 px-2 py-0.5 rounded-lg">{rec.days} يوم</span>
-                                                        {user.role === 'admin' && (
-                                                            <div className="flex items-center gap-1">
-                                                                <button 
-                                                                    onClick={() => handleStartEditRecord(rec)}
-                                                                    className="text-blue-400 hover:text-blue-300 p-1 hover:bg-blue-500/10 rounded-lg transition"
-                                                                    title="تعديل الإجازة"
-                                                                >
-                                                                    <Edit size={12}/>
-                                                                </button>
-                                                                <button 
-                                                                    onClick={() => handleDeleteRecord(rec.id, rec)}
-                                                                    className="text-red-400 hover:text-red-300 p-1 hover:bg-red-500/10 rounded-lg transition"
-                                                                    title="حذف"
-                                                                >
-                                                                    <Trash2 size={12}/>
-                                                                </button>
-                                                            </div>
-                                                        )}
-                                                    </div>
-                                                </div>
-                                            ))
-                                        )}
-                                    </div>
-                                </div>
-
-                            </div>
-                        </div>
+                        <EmployeeLeaveCard
+                            key={u.key}
+                            u={u}
+                            balance={balance}
+                            userAllHistory={userAllHistory}
+                            pStartMs={periodWindow.pStartMs}
+                            pEndMs={periodWindow.pEndMs}
+                            curYear={periodWindow.curYear}
+                            periodMonthLabel={periodWindow.periodMonthLabel}
+                            isAdmin={user.role === 'admin'}
+                            viewArchived={viewArchived}
+                            onEditBalance={handleEditBalanceClick}
+                            onDeleteUser={handleDeleteEmployeeData}
+                            onArchiveUser={handleArchiveUser}
+                            onViewHistory={handleViewHistoryClick}
+                            onStartEditRecord={handleStartEditRecord}
+                            onDeleteRecord={handleDeleteRecord}
+                            formatLeaveTitle={formatLeaveTitle}
+                            isFullWidthDesktop={user.role === 'admin' && filterUser !== 'all'}
+                        />
                     );
                 })}
             </div>
+
+            {displayedUsers.length > visibleUsersCount && (
+                <div ref={usersLoadMoreRef} className="py-3 flex justify-center">
+                    <button
+                        type="button"
+                        onClick={() => setVisibleUsersCount(prev => prev + 30)}
+                        className="px-5 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-bold text-xs transition active:scale-95 cursor-pointer"
+                    >
+                        عرض المزيد ({displayedUsers.length - visibleUsersCount} موظف متبقي)
+                    </button>
+                </div>
+            )}
 
             {/* مودال التاريخ والسجل الكلي */}
             {showHistoryDetailsModal && historyUserView && (
@@ -3411,49 +3854,62 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                                         {filteredRecords.length === 0 ? (
                                             <div className="text-center py-16 opacity-40 italic text-xs sm:text-sm">لا توجد سجلات مسجلة مطابقة لهذا الاختيار</div>
                                         ) : (
-                                            filteredRecords.map(rec => (
-                                                <div key={rec.id} className="p-3 sm:p-3.5 rounded-2xl border bg-black/20 border-white/5 flex justify-between items-center group hover:border-white/20 transition">
-                                                    <div className="flex items-center gap-2.5 sm:gap-3">
-                                                        <div className={`p-2 rounded-xl bg-white/5 ${typeColors[rec.type] || 'text-white'}`}><CheckCircle2 size={18} /></div>
-                                                        <div>
-                                                            <div className="font-bold text-xs sm:text-sm text-white flex items-center gap-1.5 sm:gap-2 flex-wrap">
-                                                                <span>{formatLeaveTitle(rec)}</span>
-                                                                {rec.deductedFromAnnual ? (
-                                                                    <span className="text-[9px] bg-green-500/20 text-green-300 px-1.5 py-0.5 rounded font-bold">خصم سنوي</span>
-                                                                ) : null}
-                                                                {rec.deductedFromCasual ? (
-                                                                    <span className="text-[9px] bg-yellow-500/20 text-yellow-300 px-1.5 py-0.5 rounded font-bold">خصم عارضة</span>
-                                                                ) : null}
-                                                                {rec.deductedFromUnpaid || rec.type === 'unpaid' || formatLeaveTitle(rec).includes('إذن') || formatLeaveTitle(rec).includes('أذن') || formatLeaveTitle(rec).includes('اذن') ? (
-                                                                    <span className="text-[9px] bg-orange-500/20 text-orange-300 px-1.5 py-0.5 rounded font-bold">تخصم من الراتب</span>
-                                                                ) : null}
+                                            <>
+                                                {filteredRecords.slice(0, historyVisibleCount).map(rec => (
+                                                    <div key={rec.id} className="p-3 sm:p-3.5 rounded-2xl border bg-black/20 border-white/5 flex justify-between items-center group hover:border-white/20 transition">
+                                                        <div className="flex items-center gap-2.5 sm:gap-3">
+                                                            <div className={`p-2 rounded-xl bg-white/5 ${typeColors[rec.type] || 'text-white'}`}><CheckCircle2 size={18} /></div>
+                                                            <div>
+                                                                <div className="font-bold text-xs sm:text-sm text-white flex items-center gap-1.5 sm:gap-2 flex-wrap">
+                                                                    <span>{formatLeaveTitle(rec)}</span>
+                                                                    {rec.deductedFromAnnual ? (
+                                                                        <span className="text-[9px] bg-green-500/20 text-green-300 px-1.5 py-0.5 rounded font-bold">خصم سنوي</span>
+                                                                    ) : null}
+                                                                    {rec.deductedFromCasual ? (
+                                                                        <span className="text-[9px] bg-yellow-500/20 text-yellow-300 px-1.5 py-0.5 rounded font-bold">خصم عارضة</span>
+                                                                    ) : null}
+                                                                    {rec.deductedFromUnpaid || rec.type === 'unpaid' || formatLeaveTitle(rec).includes('إذن') || formatLeaveTitle(rec).includes('أذن') || formatLeaveTitle(rec).includes('اذن') ? (
+                                                                        <span className="text-[9px] bg-orange-500/20 text-orange-300 px-1.5 py-0.5 rounded font-bold">تخصم من الراتب</span>
+                                                                    ) : null}
+                                                                </div>
+                                                                <div className="text-[10px] opacity-50 text-white font-mono mt-0.5">{rec.date}</div>
                                                             </div>
-                                                            <div className="text-[10px] opacity-50 text-white font-mono mt-0.5">{rec.date}</div>
+                                                        </div>
+                                                        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+                                                            <div className="font-black text-xs sm:text-base text-white bg-white/10 px-2.5 py-1 rounded-xl">{rec.days} يوم</div>
+                                                            {user.role === 'admin' && (
+                                                                <div className="flex items-center gap-1">
+                                                                    <button 
+                                                                        onClick={() => handleStartEditRecord(rec)} 
+                                                                        className="p-1.5 sm:p-2 text-blue-400 hover:bg-blue-500/20 rounded-lg transition" 
+                                                                        title="تعديل السجل"
+                                                                    >
+                                                                        <Edit size={14}/>
+                                                                    </button>
+                                                                    <button 
+                                                                        onClick={() => handleDeleteRecord(rec.id, rec)} 
+                                                                        className="p-1.5 sm:p-2 text-red-400 hover:bg-red-500/20 rounded-lg transition" 
+                                                                        title="حذف السجل"
+                                                                    >
+                                                                        <Trash2 size={14}/>
+                                                                    </button>
+                                                                </div>
+                                                            )}
                                                         </div>
                                                     </div>
-                                                    <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-                                                        <div className="font-black text-xs sm:text-base text-white bg-white/10 px-2.5 py-1 rounded-xl">{rec.days} يوم</div>
-                                                        {user.role === 'admin' && (
-                                                            <div className="flex items-center gap-1">
-                                                                <button 
-                                                                    onClick={() => handleStartEditRecord(rec)} 
-                                                                    className="p-1.5 sm:p-2 text-blue-400 hover:bg-blue-500/20 rounded-lg transition" 
-                                                                    title="تعديل السجل"
-                                                                >
-                                                                    <Edit size={14}/>
-                                                                </button>
-                                                                <button 
-                                                                    onClick={() => handleDeleteRecord(rec.id, rec)} 
-                                                                    className="p-1.5 sm:p-2 text-red-400 hover:bg-red-500/20 rounded-lg transition" 
-                                                                    title="حذف السجل"
-                                                                >
-                                                                    <Trash2 size={14}/>
-                                                                </button>
-                                                            </div>
-                                                        )}
+                                                ))}
+                                                {filteredRecords.length > historyVisibleCount && (
+                                                    <div className="pt-2 pb-1 flex justify-center">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setHistoryVisibleCount(prev => prev + 30)}
+                                                            className="px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-bold text-xs transition active:scale-95 cursor-pointer"
+                                                        >
+                                                            عرض المزيد ({filteredRecords.length - historyVisibleCount} سجل متبقي)
+                                                        </button>
                                                     </div>
-                                                </div>
-                                            ))
+                                                )}
+                                            </>
                                         )}
                                     </div>
                                 </div>
@@ -3565,9 +4021,22 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
             {showAddLeaveModal && user.role === 'admin' && (
                 <div className="fixed top-0 left-0 w-full h-full z-[9999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md overflow-y-auto my-auto">
                     <div className="w-full max-w-md p-6 rounded-3xl border border-white/10 bg-gray-900 text-white shadow-2xl animate-in zoom-in-95 my-auto">
-                        <div className="flex justify-between items-center mb-6">
-                            <h3 className="text-xl font-bold text-white">تسجيل إجازة / غياب</h3>
-                            <button onClick={() => setShowAddLeaveModal(false)} className="text-white/50 hover:text-white"><X size={20}/></button>
+                        <div className="flex justify-between items-center gap-2 mb-6">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                                <h3 className="text-lg sm:text-xl font-bold text-white whitespace-nowrap">تسجيل إجازة / غياب</h3>
+                                {selectedUser && selectedUser !== 'official_holiday' && (
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowAddLeaveMonthLogModal(true)}
+                                        className="text-xs font-bold bg-blue-600/25 hover:bg-blue-600 text-blue-300 hover:text-white px-2.5 py-1.5 rounded-xl transition border border-blue-500/40 flex items-center gap-1 whitespace-nowrap shrink-0 cursor-pointer"
+                                        title="عرض إجازات هذا الموظف المسجلة في هذا الشهر"
+                                    >
+                                        <History size={13} />
+                                        <span>السجل</span>
+                                    </button>
+                                )}
+                            </div>
+                            <button onClick={() => { setShowAddLeaveMonthLogModal(false); setShowAddLeaveModal(false); }} className="text-white/50 hover:text-white shrink-0"><X size={20}/></button>
                         </div>
                         <div className="space-y-4">
                             <div>
@@ -3694,6 +4163,117 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                     </div>
                 </div>
             )}
+
+            {/* نافذة سجل إجازات الموظف للشهر المحدد (من 21 إلى 20) داخل مودال تسجيل الإجازة */}
+            {showAddLeaveMonthLogModal && selectedUser && user.role === 'admin' && (() => {
+                const targetEmpObj = activeUsersList.find(u => u.key === selectedUser);
+                const empName = targetEmpObj?.name || balances[selectedUser]?.employeeName || 'الموظف';
+                const refDate = (leaveDate && /^\d{4}-\d{2}-\d{2}$/.test(leaveDate))
+                    ? new Date(`${leaveDate}T12:00:00`)
+                    : new Date();
+                const cycleStart = refDate.getDate() >= 21
+                    ? new Date(refDate.getFullYear(), refDate.getMonth(), 21)
+                    : new Date(refDate.getFullYear(), refDate.getMonth() - 1, 21);
+                const cycleEnd = new Date(cycleStart.getFullYear(), cycleStart.getMonth() + 1, 20);
+                const toLocalYMD = (d: Date) =>
+                    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+                const cycleStartStr = toLocalYMD(cycleStart);
+                const cycleEndStr = toLocalYMD(cycleEnd);
+                const cycleLabel = `من ${formatToDDMMYYYY(cycleStartStr)} إلى ${formatToDDMMYYYY(cycleEndStr)}`;
+                const normalizeRecordYMD = (rawDate: any): string => {
+                    const s = String(rawDate || '').trim();
+                    const ymd = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+                    if (ymd) return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
+                    const dmy = s.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
+                    if (dmy) return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+                    return s.slice(0, 10);
+                };
+                const empMonthRecords = (historyByUserMap.get(selectedUser) || [])
+                    .filter(r => {
+                        const ymd = normalizeRecordYMD(r.date);
+                        return ymd >= cycleStartStr && ymd <= cycleEndStr;
+                    })
+                    .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+                const totalMonthDaysCount = empMonthRecords
+                    .filter(r => r.type !== 'official')
+                    .reduce((sum, r) => sum + (Number(r.days) || 0), 0);
+
+                return (
+                    <div className="fixed top-0 left-0 w-full h-full z-[10010] flex items-center justify-center p-4 bg-black/85 backdrop-blur-md overflow-y-auto my-auto">
+                        <div className="w-full max-w-lg p-5 sm:p-6 rounded-3xl border border-blue-500/30 bg-gray-900 text-white shadow-2xl animate-in zoom-in-95 flex flex-col max-h-[85vh] my-auto">
+                            <div className="flex justify-between items-center gap-2 mb-4 pb-3 border-b border-white/10">
+                                <div className="min-w-0">
+                                    <h3 className="text-base sm:text-lg font-black text-blue-300 flex items-center gap-2 truncate">
+                                        <History size={18} className="text-blue-400 shrink-0" />
+                                        <span className="truncate">سجل إجازات: {empName}</span>
+                                    </h3>
+                                    <div className="text-xs text-gray-400 font-bold mt-0.5 flex flex-wrap items-center gap-2">
+                                        <span>الدورة: {cycleLabel}</span>
+                                        <span className="bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2 py-0.5 rounded-md text-[10px] font-black">
+                                            إجمالي: {totalMonthDaysCount} يوم ({empMonthRecords.length} سجل)
+                                        </span>
+                                    </div>
+                                </div>
+                                <button
+                                    type="button"
+                                    onClick={() => setShowAddLeaveMonthLogModal(false)}
+                                    className="p-2 rounded-full hover:bg-white/10 text-white/60 hover:text-white transition shrink-0"
+                                >
+                                    <X size={20} />
+                                </button>
+                            </div>
+
+                            <div className="flex-1 overflow-y-auto space-y-2 pr-1 custom-scrollbar">
+                                {empMonthRecords.length === 0 ? (
+                                    <div className="text-center py-12 text-xs sm:text-sm text-white/40 italic bg-white/5 rounded-2xl border border-white/5">
+                                        لا توجد إجازات مسجلة لهذا الموظف في الفترة {cycleLabel}
+                                    </div>
+                                ) : (
+                                    empMonthRecords.map(rec => (
+                                        <div key={rec.id} className="p-3 rounded-2xl bg-white/5 hover:bg-white/10 border border-white/10 flex items-center justify-between gap-2 transition text-xs">
+                                            <div className="flex items-center gap-2.5 min-w-0">
+                                                <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                                                    rec.type === 'annual' ? 'bg-green-400' :
+                                                    rec.type === 'casual' ? 'bg-yellow-400' :
+                                                    rec.type === 'official' ? 'bg-blue-400' :
+                                                    rec.type === 'sick' ? 'bg-red-400' :
+                                                    rec.type === 'exams' ? 'bg-purple-400' :
+                                                    rec.type === 'unpaid' ? 'bg-orange-400' :
+                                                    rec.type === 'penalty' ? 'bg-rose-500' :
+                                                    rec.type === 'summer' ? 'bg-teal-400' : 'bg-cyan-400'
+                                                }`} />
+                                                <div className="min-w-0">
+                                                    <div className="font-bold text-white truncate">{formatLeaveTitle(rec)}</div>
+                                                    <div className="text-[10px] text-gray-400 font-mono mt-0.5">{rec.date}</div>
+                                                </div>
+                                            </div>
+                                            <div className="flex items-center gap-2 shrink-0">
+                                                <span className="font-black text-xs text-white bg-white/10 px-2.5 py-1 rounded-xl whitespace-nowrap">{rec.days} يوم</span>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => { setShowAddLeaveMonthLogModal(false); handleStartEditRecord(rec); }}
+                                                    className="p-1.5 text-blue-400 hover:bg-blue-500/20 rounded-lg transition"
+                                                    title="تعديل"
+                                                >
+                                                    <Edit size={13} />
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => handleDeleteRecord(rec.id, rec)}
+                                                    className="p-1.5 text-red-400 hover:bg-red-500/20 rounded-lg transition"
+                                                    title="حذف"
+                                                >
+                                                    <Trash2 size={13} />
+                                                </button>
+                                            </div>
+                                        </div>
+                                    ))
+                                )}
+                            </div>
+                        </div>
+                    </div>
+                );
+            })()}
         
             {showWeeklyModal && user.role === 'admin' && (
                 <div className="fixed top-0 left-0 w-full h-full z-[9999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md overflow-y-auto my-auto">
@@ -4025,8 +4605,14 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                                         </button>
                                         <button 
                                             onClick={async () => {
-                                                await set(ref(db, `routes/${selectedRouteUser}`), routeBranches);
-                                                alert("تم الحفظ بنجاح");
+                                                upsertCachedChild('routes', selectedRouteUser, routeBranches);
+                                                await enqueueOrExecuteWrite({
+                                                    type: 'set',
+                                                    path: `routes/${selectedRouteUser}`,
+                                                    payload: routeBranches,
+                                                    createdAt: Date.now()
+                                                });
+                                                appAlert("تم الحفظ بنجاح");
                                             }} 
                                             className="bg-green-600 text-white font-bold py-3 px-4 rounded-2xl transition hover:bg-green-500 flex items-center justify-center gap-2 flex-1 shadow-lg"
                                         >
@@ -5389,122 +5975,152 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                             </div>
                         )}
 
-                        {/* الشاشة عبارة عن قائمة منسدلة بالعام، وعند الضغط عليها تظهر قائمة عبارة عن بوكسات منفصلة كل شهر منفرد */}
-                        <div className="mt-3 flex-1 overflow-y-auto custom-scrollbar space-y-2.5 pr-0.5 pl-0.5">
-                            {coordYearsWithMonthBoxes.map(yearGroup => {
-                                const isYrOpen = expandedCoordYear === yearGroup.year;
-                                const isAllAdmin = user.role === 'admin' && (adminPreviewCoordEmp === 'all' || !adminPreviewCoordEmp);
-                                return (
-                                    <div key={yearGroup.year} className="bg-gray-800/70 border border-white/15 rounded-2xl overflow-hidden">
-                                        <button
-                                            type="button"
-                                            onClick={() => setExpandedCoordYear(isYrOpen ? null : yearGroup.year)}
-                                            className="w-full p-3.5 flex items-center justify-between hover:bg-white/5 transition cursor-pointer"
-                                        >
-                                            <div className="flex items-center gap-2">
-                                                <CalendarIcon size={18} className="text-amber-400 shrink-0" />
-                                                <span className="font-black text-sm sm:text-base text-white">عام {yearGroup.year}</span>
-                                            </div>
-                                            <div className="flex items-center gap-2">
-                                                <span className="text-xs text-amber-300 font-bold bg-amber-500/15 border border-amber-500/30 px-2.5 py-0.5 rounded-lg">
-                                                    {yearGroup.months.length} شهر
-                                                </span>
-                                                {isYrOpen ? <ChevronUp size={18} className="text-amber-400" /> : <ChevronDown size={18} className="text-white/70" />}
-                                            </div>
-                                        </button>
+                        {/* عرض الأعوام التي تحتوي على حافز مسجل فقط، وبداخلها الشهور المسجلة فقط كقوائم منسدلة منفردة مطابقة لسجل المبيعات */}
+                        <div className="mt-3 flex-1 overflow-y-auto custom-scrollbar space-y-3 pr-0.5 pl-0.5">
+                            {coordYearsWithMonthBoxes.length === 0 ? (
+                                <div className="text-center py-10 text-gray-400 font-bold text-sm bg-gray-800/40 rounded-2xl border border-white/10">
+                                    لا توجد حوافز مسجلة حتى الآن
+                                </div>
+                            ) : (
+                                coordYearsWithMonthBoxes.map(yearGroup => {
+                                    const isYrOpen = expandedCoordYear === yearGroup.year;
+                                    const isAllAdmin = user.role === 'admin' && (adminPreviewCoordEmp === 'all' || !adminPreviewCoordEmp);
+                                    return (
+                                        <div key={yearGroup.year} className="bg-gray-800/70 border border-white/15 rounded-2xl overflow-hidden shadow-md">
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setExpandedCoordYear(isYrOpen ? null : yearGroup.year);
+                                                    setExpandedCoordMonthKey(null);
+                                                }}
+                                                className="w-full p-3.5 flex items-center justify-between hover:bg-white/5 transition cursor-pointer"
+                                            >
+                                                <div className="flex items-center gap-2">
+                                                    <CalendarIcon size={18} className="text-amber-400 shrink-0" />
+                                                    <span className="font-black text-sm sm:text-base text-white">عام {yearGroup.year}</span>
+                                                </div>
+                                                <div className="flex items-center gap-2">
+                                                    <span className="text-xs text-amber-300 font-bold bg-amber-500/15 border border-amber-500/30 px-2.5 py-0.5 rounded-lg">
+                                                        {yearGroup.months.length} شهر
+                                                    </span>
+                                                    {isYrOpen ? <ChevronUp size={18} className="text-amber-400" /> : <ChevronDown size={18} className="text-white/70" />}
+                                                </div>
+                                            </button>
 
-                                        {isYrOpen && (
-                                            <div className="p-2.5 sm:p-3 border-t border-white/10 bg-gray-950/60 space-y-2.5">
-                                                {yearGroup.months.map(mBox => {
-                                                    const isMonthExpanded = expandedCoordMonthKey === mBox.monthKey;
-                                                    return (
-                                                        <div key={mBox.monthKey} className="bg-gray-900 border border-amber-500/25 rounded-2xl p-3 space-y-2">
-                                                            {/* السطر الأول: الشهر والتاريخ من 21 إلى 20 مع السنة في سطر واحد */}
-                                                            <div
-                                                                onClick={() => isAllAdmin && setExpandedCoordMonthKey(isMonthExpanded ? null : mBox.monthKey)}
-                                                                className={`flex items-center justify-between gap-2 w-full flex-nowrap ${isAllAdmin ? 'cursor-pointer' : ''}`}
-                                                            >
-                                                                <div className="flex items-center gap-1.5 min-w-0">
-                                                                    <CalendarIcon size={14} className="text-amber-400 shrink-0" />
-                                                                    <span className="font-black text-xs sm:text-sm text-white whitespace-nowrap">{mBox.monthNameWithYear}</span>
-                                                                </div>
-                                                                <span className="text-[10px] sm:text-xs font-bold text-amber-300 bg-gray-800 border border-amber-500/30 px-2 py-0.5 rounded-lg whitespace-nowrap shrink-0" dir="ltr">
-                                                                    {mBox.dateRangeStr}
-                                                                </span>
-                                                            </div>
-
-                                                            {/* السطر الثاني: الإجازات والحافز والوظيفة في سطر واحد */}
-                                                            {!isAllAdmin ? (
-                                                                <div className="pt-1.5 border-t border-white/10 flex items-center justify-between gap-1.5 w-full flex-nowrap text-[10.5px] sm:text-xs font-bold">
-                                                                    <span className="bg-gray-800 text-amber-300 px-2 py-1 rounded-lg whitespace-nowrap shrink-0">
-                                                                        الإجازات: {mBox.leaveDays} يوم
-                                                                    </span>
-                                                                    <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 px-2 py-1 rounded-lg font-black whitespace-nowrap truncate">
-                                                                        {mBox.hasSavedRecord && mBox.incentiveAmount !== null
-                                                                            ? `الحافز: ${mBox.incentiveAmount.toLocaleString()} ج.م`
-                                                                            : 'لم يسجل بعد'}
-                                                                    </span>
-                                                                    <span className="bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 px-2 py-1 rounded-lg font-black whitespace-nowrap shrink-0">
-                                                                        منسق
-                                                                    </span>
-                                                                </div>
-                                                            ) : (
-                                                                <div className="space-y-2">
+                                            {isYrOpen && (
+                                                <div className="p-2.5 sm:p-3 border-t border-white/10 bg-gray-950/60 space-y-2.5">
+                                                    {yearGroup.months.map(mBox => {
+                                                        const isMonthExpanded = expandedCoordMonthKey === mBox.monthKey;
+                                                        return (
+                                                            <div key={mBox.monthKey} className="bg-gray-800/80 border border-white/10 rounded-2xl overflow-hidden w-full">
+                                                                {/* رأس القائمة المنسدلة للشهر (مطابق لتصميم سجل المبيعات) مع زر تصدير PDF للشهر */}
+                                                                <div className="w-full p-2.5 sm:p-3.5 flex items-center justify-between gap-2 hover:bg-white/5 transition">
                                                                     <button
                                                                         type="button"
                                                                         onClick={() => setExpandedCoordMonthKey(isMonthExpanded ? null : mBox.monthKey)}
-                                                                        className="pt-1.5 border-t border-white/10 flex items-center justify-between gap-1.5 w-full flex-nowrap text-[10.5px] sm:text-xs font-bold cursor-pointer hover:opacity-90"
+                                                                        className="flex-1 flex items-center justify-between gap-2 min-w-0 cursor-pointer text-right"
                                                                     >
-                                                                        <span className="bg-gray-800 text-amber-300 px-2 py-1 rounded-lg whitespace-nowrap shrink-0">
-                                                                            المسجلين: {mBox.matchedRecords.length} / {coordIncentiveEmployeeNames.length}
-                                                                        </span>
-                                                                        <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 px-2 py-1 rounded-lg font-black whitespace-nowrap flex items-center gap-1">
-                                                                            <span>{isMonthExpanded ? 'إخفاء التفاصيل' : 'عرض التفاصيل'}</span>
-                                                                            {isMonthExpanded ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
-                                                                        </span>
-                                                                        <span className="bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 px-2 py-1 rounded-lg font-black whitespace-nowrap shrink-0">
-                                                                            منسق
-                                                                        </span>
+                                                                        <div className="flex items-center gap-2 min-w-0">
+                                                                            <CalendarIcon size={17} className="text-amber-400 shrink-0" />
+                                                                            <span className="font-black text-sm sm:text-base text-white truncate">{mBox.monthNameWithYear}</span>
+                                                                        </div>
+                                                                        <div className="flex items-center gap-1.5 shrink-0">
+                                                                            {!isAllAdmin ? (
+                                                                                <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 px-2 sm:px-2.5 py-1 rounded-xl font-black text-xs sm:text-sm">
+                                                                                    {mBox.incentiveAmount.toLocaleString()} ج.م
+                                                                                </span>
+                                                                            ) : (
+                                                                                <span className="bg-amber-500/20 text-amber-300 border border-amber-500/30 px-2 sm:px-2.5 py-1 rounded-xl font-black text-xs">
+                                                                                    {mBox.matchedRecords.length} مسجل
+                                                                                </span>
+                                                                            )}
+                                                                            {isMonthExpanded ? <ChevronUp size={17} className="text-white/60" /> : <ChevronDown size={17} className="text-white/60" />}
+                                                                        </div>
                                                                     </button>
 
-                                                                    {isMonthExpanded && (
-                                                                        <div className="space-y-1.5 pt-1">
-                                                                            {coordIncentiveEmployeeNames.map((empName, eIdx) => {
-                                                                                const normEmp = normalizeArabicLeaveText(empName);
-                                                                                const empRec = mBox.matchedRecords.find(r =>
-                                                                                    normalizeArabicLeaveText(r.matchedEmployeeName || r.entry?.employeeName || '') === normEmp
-                                                                                );
-                                                                                const empLeaves = empRec ? (Number(empRec.entry?.leaveDays) || 0) : 0;
-                                                                                const empInc = empRec ? (Number(empRec.entry?.finalIncentive) || 0) : null;
-                                                                                return (
-                                                                                    <div key={`${mBox.monthKey}_${empName}_${eIdx}`} className="bg-gray-950/70 border border-white/10 rounded-xl p-2 space-y-1">
-                                                                                        <div className="font-black text-xs text-white truncate">{empName}</div>
-                                                                                        <div className="flex items-center justify-between gap-1.5 w-full flex-nowrap text-[10px] sm:text-xs font-bold">
-                                                                                            <span className="bg-gray-800 text-amber-300 px-2 py-0.5 rounded-md whitespace-nowrap shrink-0">
-                                                                                                الإجازات: {empLeaves} يوم
-                                                                                            </span>
-                                                                                            <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 px-2 py-0.5 rounded-md font-black whitespace-nowrap truncate">
-                                                                                                {empInc !== null ? `الحافز: ${empInc.toLocaleString()} ج.م` : 'لم يسجل بعد'}
-                                                                                            </span>
-                                                                                            <span className="bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 px-2 py-0.5 rounded-md font-black whitespace-nowrap shrink-0">
-                                                                                                منسق
-                                                                                            </span>
-                                                                                        </div>
-                                                                                    </div>
-                                                                                );
-                                                                            })}
-                                                                        </div>
-                                                                    )}
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={(e) => {
+                                                                            e.stopPropagation();
+                                                                            void handleExportCoordIncentiveMonthPDF(mBox);
+                                                                        }}
+                                                                        disabled={exportingCoordMonthKey === mBox.monthKey}
+                                                                        className="shrink-0 flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-[11px] sm:text-xs font-black shadow border border-rose-400/30 transition cursor-pointer disabled:opacity-60"
+                                                                        title={`تصدير تقرير حافز ${mBox.monthNameWithYear} PDF`}
+                                                                    >
+                                                                        {exportingCoordMonthKey === mBox.monthKey ? (
+                                                                            <Loader2 size={13} className="animate-spin shrink-0" />
+                                                                        ) : (
+                                                                            <FileDown size={13} className="shrink-0" />
+                                                                        )}
+                                                                        <span>PDF</span>
+                                                                    </button>
                                                                 </div>
-                                                            )}
-                                                        </div>
-                                                    );
-                                                })}
-                                            </div>
-                                        )}
-                                    </div>
-                                );
-                            })}
+
+                                                                {/* محتوى الشهر عند الفتح فقط */}
+                                                                {isMonthExpanded && (
+                                                                    <div className="px-3 py-3 border-t border-white/10 bg-gray-950/80 space-y-2 text-[11px] sm:text-sm w-full">
+                                                                        {!isAllAdmin ? (
+                                                                            <>
+                                                                                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-gray-200 font-bold w-full">
+                                                                                    <span className="whitespace-normal" dir="ltr">
+                                                                                        {mBox.dateRangeStr}
+                                                                                    </span>
+                                                                                    <span className="text-amber-300 font-black whitespace-nowrap bg-amber-500/10 px-2 py-0.5 rounded-lg border border-amber-500/30">
+                                                                                        الإجازات المسجلة: {mBox.leaveDays} يوم
+                                                                                    </span>
+                                                                                </div>
+                                                                                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-gray-200 font-bold w-full pt-1 border-t border-white/5">
+                                                                                    <span className="text-cyan-300 whitespace-nowrap bg-cyan-500/10 px-2 py-0.5 rounded-lg border border-cyan-500/30">
+                                                                                        الوظيفة: منسق
+                                                                                    </span>
+                                                                                    <span className="text-emerald-400 font-black whitespace-nowrap bg-emerald-500/10 px-2 py-0.5 rounded-lg border border-emerald-500/30">
+                                                                                        الحافز: {mBox.incentiveAmount.toLocaleString()} ج.م
+                                                                                    </span>
+                                                                                </div>
+                                                                            </>
+                                                                        ) : (
+                                                                            <div className="space-y-2">
+                                                                                <div className="flex items-center justify-between text-[11px] text-amber-300 font-bold pb-1 border-b border-white/5">
+                                                                                    <span>الفترة المعتمدة:</span>
+                                                                                    <span dir="ltr">{mBox.dateRangeStr}</span>
+                                                                                </div>
+                                                                                <div className="space-y-1.5">
+                                                                                    {mBox.matchedRecords.map((rec, rIdx) => {
+                                                                                        const empName = rec.matchedEmployeeName || rec.entry?.employeeName || 'موظف';
+                                                                                        const empLeaves = Number(rec.entry?.leaveDays) || 0;
+                                                                                        const empInc = Number(rec.entry?.finalIncentive) || 0;
+                                                                                        return (
+                                                                                            <div key={`${mBox.monthKey}_${empName}_${rIdx}`} className="bg-gray-900/90 border border-white/10 rounded-xl p-2 space-y-1">
+                                                                                                <div className="font-black text-xs text-white truncate">{empName}</div>
+                                                                                                <div className="flex items-center justify-between gap-1.5 w-full flex-nowrap text-[10px] sm:text-xs font-bold">
+                                                                                                    <span className="bg-gray-800 text-amber-300 px-2 py-0.5 rounded-md whitespace-nowrap shrink-0">
+                                                                                                        الإجازات: {empLeaves} يوم
+                                                                                                    </span>
+                                                                                                    <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 px-2 py-0.5 rounded-md font-black whitespace-nowrap truncate">
+                                                                                                        الحافز: {empInc.toLocaleString()} ج.م
+                                                                                                    </span>
+                                                                                                    <span className="bg-cyan-500/20 text-cyan-300 border border-cyan-500/30 px-2 py-0.5 rounded-md font-black whitespace-nowrap shrink-0">
+                                                                                                        منسق
+                                                                                                    </span>
+                                                                                                </div>
+                                                                                            </div>
+                                                                                        );
+                                                                                    })}
+                                                                                </div>
+                                                                            </div>
+                                                                        )}
+                                                                    </div>
+                                                                )}
+                                                            </div>
+                                                        );
+                                                    })}
+                                                </div>
+                                            )}
+                                        </div>
+                                    );
+                                })
+                            )}
                         </div>
                     </div>
                 </div>
@@ -5739,4 +6355,4 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         </div>
     );
 };
-export default LeaveBalanceComponent;
+export default React.memo(LeaveBalanceComponent);

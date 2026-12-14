@@ -94,6 +94,26 @@ export interface User {
     isArchived?: boolean;
     bottomBarOrder?: string[];
     bottomBarHidden?: string[];
+    boundDeviceId?: string | null;
+    boundDeviceInfo?: string | null;
+    boundDeviceAt?: number | null;
+    boundHardwareSignature?: string | null;
+}
+
+export interface DeviceRequest {
+    id?: string;
+    userKey: string;
+    username: string;
+    employeeName: string;
+    newDeviceId: string;
+    newDeviceInfo: string;
+    newHardwareSignature?: string | null;
+    oldDeviceId?: string;
+    oldDeviceInfo?: string;
+    status: 'pending' | 'approved' | 'rejected';
+    createdAt: number;
+    reviewedAt?: number;
+    reviewedBy?: string;
 }
 
 export interface AppSettings {
@@ -186,20 +206,43 @@ export interface CustomerFeedback {
     createdByRole?: string;
 }
 
+export interface AttendanceBranchVisit {
+    branchName: string;
+    time: string;
+    timestamp: number;
+    type?: 'check_in' | 'extra_check_in' | 'check_out';
+    isOutOfRange?: boolean;
+}
+
+export interface AttendanceBreakEntry {
+    outTime?: string;
+    outTimestamp?: number;
+    returnTime?: string;
+    returnTimestamp?: number;
+}
+
 export interface AttendanceRecord {
     id?: string;
     userId?: string;
     username: string;
     employeeName: string;
     branchName?: string;
+    checkOutBranch?: string;
     date: string; // YYYY-MM-DD
     checkInTime?: string; // e.g. "10:05:22 AM" or "10:05:22 ص"
     checkInTimestamp?: number;
     checkOutTime?: string; // e.g. "06:15:10 PM" or "06:15:10 م"
     checkOutTimestamp?: number;
+    breakOutTime?: string;
+    breakOutTimestamp?: number;
+    breakReturnTime?: string;
+    breakReturnTimestamp?: number;
+    breaks?: AttendanceBreakEntry[];
+    branchVisits?: AttendanceBranchVisit[];
     status?: 'present' | 'departed' | 'absent' | string;
     note?: string;
     isLate?: boolean;
+    isOutOfRange?: boolean;
     delayPenalty?: string; // e.g. "خصم ربع يوم"
     penaltyAmount?: number; // e.g. 0.25
     autoAbsent?: boolean;
@@ -225,8 +268,34 @@ export interface EmployeeProfile {
     accountUsername: string;
     fullName: string;
     nationalId: string;
+    hireDate?: string;
     wallet: string;
     instapay: string;
     createdAt?: number;
     updatedAt?: number;
+}
+
+export interface UserActivityActionItem {
+    label: string;
+    timeStr: string;
+    timestamp: number;
+}
+
+export interface UserActivitySession {
+    id: string;
+    monthKey: string;
+    weekIndex: 1 | 2 | 3 | 4;
+    userKey: string;
+    username: string;
+    employeeName: string;
+    role: string;
+    dayName: string;
+    dateStr: string;
+    loginTimeStr: string;
+    loginAt: number;
+    lastActiveAt: number;
+    logoutAt?: number;
+    durationSeconds: number;
+    status: 'active' | 'ended';
+    actions?: UserActivityActionItem[];
 }

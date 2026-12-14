@@ -23,6 +23,7 @@ export const exportToCSV = (data: any[], filename: string) => {
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
 };
 
 export const exportToExcel = (sheets: {name: string, data: any[], isAoa?: boolean}[], filename: string) => {

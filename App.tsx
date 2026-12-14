@@ -1,13 +1,13 @@
-import { onCachedValue } from "./firebaseCache";
+import { onCachedValue, getSalesRecentCutoffMs, flushOfflineOutbox } from "./firebaseCache";
 
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { db } from './firebase';
-import { ref, onValue, set, update, onDisconnect, serverTimestamp, remove } from "firebase/database";
+import { ref, onValue, set, update, onDisconnect, serverTimestamp, remove, query, orderByChild, startAt, runTransaction } from "firebase/database";
 import { User, AppSettings, AppNotification } from './types';
 import Login from './components/Login';
 import Sidebar from './components/Sidebar';
 import DailySales from './components/DailySales';
-import SalesLog, { isMenaAhmed, normalizeArabicText } from './components/SalesLog';
+import SalesLog from './components/SalesLog';
 import InventoryRegistration from './components/InventoryRegistration';
 import InventoryLog from './components/InventoryLog';
 import CompetitorPrices from './components/CompetitorPrices';
@@ -15,12 +15,24 @@ import CompetitorReports from './components/CompetitorReports';
 import ProductsRegistry from './components/ProductsRegistry';
 import { CustomerFeedbackComponent } from './components/CustomerFeedback';
 import LeaveBalanceComponent from './components/LeaveBalance';
-import { Attendance } from './components/Attendance';
+import Attendance from './components/Attendance';
 import BranchNumbers from './components/BranchNumbers';
 import Employees from './components/Employees';
 import Settings from './components/Settings';
-import { Home, LogOut, Phone, Wifi, WifiOff, Menu, X, Palette, Bell, MailOpen, Check, Trash2, Clock, Copy, ExternalLink, Sparkles, MessageCircle, ChevronUp, Download, Smartphone, Monitor, Share2, PlusSquare, CheckCircle2, ShoppingCart, FileText, TrendingUp, BarChart2, CalendarOff, CalendarPlus, MessageSquareQuote, UserCheck, Scale } from 'lucide-react';
+import { isMenaAhmed, normalizeArabicText } from './utils/textUtils';
+import { Home, LogOut, Phone, Wifi, WifiOff, Menu, X, Palette, Bell, MailOpen, Check, Trash2, Clock, Copy, ExternalLink, Sparkles, MessageCircle, ChevronUp, Download, Smartphone, Monitor, Share2, PlusSquare, CheckCircle2, ShoppingCart, FileText, TrendingUp, BarChart2, CalendarOff, CalendarPlus, MessageSquareQuote, UserCheck, Scale, RefreshCw } from 'lucide-react';
 import { INITIAL_MARKETS } from './constants';
+import { GlobalDialogHost, appAlert } from './utils/dialog';
+import { useModalBodyLock } from './utils/modalLock';
+import {
+  getOrCreatePersistentDeviceId,
+  getDeviceReadableInfo,
+  registerTrustedAdminDevice,
+  isCurrentDeviceTrustedAdmin,
+  isTrustedAdminLocalSync,
+  computeHardwareSignature
+} from './utils/deviceBinding';
+import { startActivitySession, endActivitySession } from './utils/activityLogger';
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -44,16 +56,56 @@ const DEFAULT_SETTINGS: AppSettings = {
   }
 };
 
+class SectionErrorBoundary extends React.Component<
+  { sectionName: string; children: React.ReactNode },
+  { hasError: boolean }
+> {
+  declare props: { sectionName: string; children: React.ReactNode };
+  declare state: { hasError: boolean };
+  declare setState: (nextState: { hasError: boolean }) => void;
+
+  constructor(props: { sectionName: string; children: React.ReactNode }) {
+    super(props);
+    this.state = { hasError: false };
+  }
+  static getDerivedStateFromError() {
+    return { hasError: true };
+  }
+  componentDidCatch(error: unknown) {
+    console.error(`Error in section ${this.props.sectionName}:`, error);
+  }
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="flex flex-col items-center justify-center min-h-[45vh] gap-4 text-center p-6">
+          <p className="text-red-300 font-bold text-sm sm:text-base">
+            تعذر تحميل قسم ({this.props.sectionName})، يرجى المحاولة مرة أخرى.
+          </p>
+          <button
+            type="button"
+            onClick={() => this.setState({ hasError: false })}
+            className="px-5 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs sm:text-sm shadow transition cursor-pointer"
+          >
+            إعادة المحاولة
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 const App: React.FC = () => {
   const [user, setUser] = useState<User | null>(null);
   const [currentView, setCurrentView] = useState<string>('sales');
+  const [mountedViews, setMountedViews] = useState<string[]>(['sales']);
+  const [activeTabHighlight, setActiveTabHighlight] = useState<string>('sales');
   const [theme, setTheme] = useState<'dark'>('dark');
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [markets, setMarkets] = useState<string[]>([]);
   const [products, setProducts] = useState<{id: string, name: string, category: string, order?: number}[]>([]);
   const [isConnected, setIsConnected] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
-  const [isAnyModalOpen, setIsAnyModalOpen] = useState(false);
   const [welcomeToast, setWelcomeToast] = useState<string | null>(null);
   
   const [notifications, setNotifications] = useState<AppNotification[]>([]);
@@ -64,16 +116,21 @@ const App: React.FC = () => {
   const [openAddLeaveTrigger, setOpenAddLeaveTrigger] = useState<number>(0);
   const [openComparisonTrigger, setOpenComparisonTrigger] = useState<number>(0);
   const [userHasSalesOrTarget, setUserHasSalesOrTarget] = useState<boolean>(false);
+  const [pendingDeviceRequestsCount, setPendingDeviceRequestsCount] = useState<number>(0);
 
   const mainRef = useRef<HTMLElement>(null);
   const [showScrollTop, setShowScrollTop] = useState(false);
 
-  // حالات تثبيت التطبيق (PWA) والنافذة المنبثقة للتثبيت
+  // حالات تثبيت التطبيق (PWA) والتحديث الآمن والنافذة المنبثقة للتثبيت
   const [deferredPrompt, setDeferredPrompt] = useState<BeforeInstallPromptEvent | null>(
     () => (typeof window !== 'undefined' && (window as any).__deferredPrompt) || null
   );
   const [isPWAInstalled, setIsPWAInstalled] = useState(false);
   const [showInstallModal, setShowInstallModal] = useState(false);
+  const [swWaitingWorker, setSwWaitingWorker] = useState<ServiceWorker | null>(null);
+  const userTriggeredSwUpdateRef = useRef(false);
+
+  useModalBodyLock(showInstallModal || Boolean(selectedNotif));
 
   useEffect(() => {
     const isStandalone =
@@ -130,8 +187,110 @@ const App: React.FC = () => {
       setDeferredPrompt(null);
     } else {
       // إذا كان المتصفح لا يدعم التثبيت المباشر أو كان التطبيق مثبتاً بالفعل
-      alert('التطبيق مثبت بالفعل، أو أن متصفحك يطلب منك التثبيت من القائمة الثلاثية بالأعلى.');
+      appAlert('التطبيق مثبت بالفعل، أو أن متصفحك يطلب منك التثبيت من القائمة الثلاثية بالأعلى.');
     }
+  };
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
+
+    // In Vite development mode, unregister any stale production sw.js workers so dynamic module imports are never intercepted by outdated caches
+    if (!import.meta.env.PROD) {
+      navigator.serviceWorker.getRegistrations()
+        .then((regs) => {
+          regs.forEach((reg) => {
+            const scriptUrl = reg.active?.scriptURL || reg.waiting?.scriptURL || reg.installing?.scriptURL || '';
+            if (scriptUrl.endsWith('/sw.js')) {
+              reg.unregister().catch(() => {});
+            }
+          });
+        })
+        .catch(() => {});
+      return;
+    }
+
+    let isDisposed = false;
+    let swReg: ServiceWorkerRegistration | null = null;
+    let updateInterval: ReturnType<typeof setInterval> | null = null;
+    let trackedInstallingWorker: ServiceWorker | null = null;
+
+    const handleControllerChange = () => {
+      if (userTriggeredSwUpdateRef.current) {
+        userTriggeredSwUpdateRef.current = false;
+        window.location.reload();
+      }
+    };
+
+    const handleInstallingStateChange = () => {
+      if (
+        trackedInstallingWorker &&
+        trackedInstallingWorker.state === 'installed' &&
+        navigator.serviceWorker.controller
+      ) {
+        setSwWaitingWorker(trackedInstallingWorker);
+      }
+    };
+
+    const handleUpdateFound = () => {
+      if (!swReg || !swReg.installing) return;
+      if (trackedInstallingWorker) {
+        trackedInstallingWorker.removeEventListener('statechange', handleInstallingStateChange);
+      }
+      trackedInstallingWorker = swReg.installing;
+      trackedInstallingWorker.addEventListener('statechange', handleInstallingStateChange);
+    };
+
+    const triggerUpdateCheck = () => {
+      if (swReg && navigator.onLine) {
+        swReg.update().catch(() => {});
+      }
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        triggerUpdateCheck();
+      }
+    };
+
+    navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    window.addEventListener('online', triggerUpdateCheck);
+
+    navigator.serviceWorker
+      .register('/sw.js', { updateViaCache: 'none' })
+      .then((reg) => {
+        if (isDisposed) return;
+        swReg = reg;
+        if (reg.waiting) {
+          setSwWaitingWorker(reg.waiting);
+        }
+        reg.addEventListener('updatefound', handleUpdateFound);
+        updateInterval = setInterval(triggerUpdateCheck, 60000);
+      })
+      .catch(() => {});
+
+    return () => {
+      isDisposed = true;
+      navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      window.removeEventListener('online', triggerUpdateCheck);
+      if (swReg) {
+        swReg.removeEventListener('updatefound', handleUpdateFound);
+      }
+      if (trackedInstallingWorker) {
+        trackedInstallingWorker.removeEventListener('statechange', handleInstallingStateChange);
+      }
+      if (updateInterval) {
+        clearInterval(updateInterval);
+      }
+    };
+  }, []);
+
+  const handleApplySwUpdate = () => {
+    if (!swWaitingWorker) return;
+    userTriggeredSwUpdateRef.current = true;
+    swWaitingWorker.postMessage({ type: 'SKIP_WAITING' });
+    setSwWaitingWorker(null);
   };
 
   const getConfiguredDownloadUrl = (): string => {
@@ -159,7 +318,7 @@ const App: React.FC = () => {
       await handleInstallAppButtonClick();
       return;
     }
-    alert('يرجى إدخال رابط التطبيق في (الإعدادات > إعدادات التطبيق) أو اتباع تعليمات التثبيت بالأسفل.');
+    appAlert('يرجى إدخال رابط التطبيق في (الإعدادات > إعدادات التطبيق) أو اتباع تعليمات التثبيت بالأسفل.');
   };
 
   useEffect(() => {
@@ -204,7 +363,7 @@ const App: React.FC = () => {
       if (snapshot.exists()) setSettings({...DEFAULT_SETTINGS, ...snapshot.val()});
     });
 
-    const unsubProducts = onCachedValue(productsRef, 'products', (snapshot) => {
+    const unsubProducts = onCachedValue(productsRef, 'products', (snapshot, isCached) => {
       if (snapshot.exists()) {
         const data = snapshot.val();
         const prods = Object.keys(data).map(key => {
@@ -219,26 +378,25 @@ const App: React.FC = () => {
           };
         }).sort((a, b) => (a.order || 0) - (b.order || 0));
         setProducts(prods);
-      } else {
-        // Initialize from constants if empty
+      } else if (!isCached && user?.role === 'admin') {
+        // Initialize default products from constants ONLY on admin session via atomic transaction
         import('./constants').then(constants => {
-          const initialProducts: any[] = [];
+          const updates: any = {};
           const addCat = (items: string[], cat: string) => {
-            items.forEach(name => {
-              const id = "prod_" + Math.random().toString(36).substr(2, 9);
-              initialProducts.push({ id, name, category: cat });
+            items.forEach((name, idx) => {
+              const id = `prod_${cat.toLowerCase()}_${idx + 1}`;
+              updates[id] = { name, category: cat };
             });
           };
           addCat(constants.PRODUCTS_FACIAL, 'Facial');
           addCat(constants.PRODUCTS_KITCHEN, 'Kitchen');
           addCat(constants.PRODUCTS_TOILET, 'Toilet');
           addCat(constants.PRODUCTS_DOLPHIN, 'Dolphin');
-          
-          const updates: any = {};
-          initialProducts.forEach(p => {
-            updates[p.id] = { name: p.name, category: p.category };
-          });
-          update(ref(db, 'products'), updates);
+
+          runTransaction(productsRef, (current) => {
+            if (current) return;
+            return updates;
+          }).catch(() => {});
         });
       }
     });
@@ -274,39 +432,144 @@ const App: React.FC = () => {
         });
         setMarkets(Array.from(new Set(uniqueNames.filter(Boolean))));
       }
-    }, { onlyOnce: false });
+    });
 
-    const unsubConnected = onValue(connectedRef, (snap) => setIsConnected(!!snap.val()));
+    const unsubConnected = onValue(connectedRef, (snap) => {
+      const online = !!snap.val();
+      setIsConnected(online);
+      if (online) {
+        flushOfflineOutbox().catch(() => {});
+      }
+    });
     return () => { unsubSettings(); unsubProducts(); unsubMarkets(); unsubConnected(); };
   }, [user?.username, user?.role]);
 
   useEffect(() => {
-    if (!user || user.key === 'admin_root') return;
-    if (user.key) {
-      const userRef = ref(db, `users/${user.key}`);
-      const unsubscribe = onValue(userRef, (snapshot) => {
-        if (snapshot.exists()) {
-          const updatedData = { ...snapshot.val(), key: user.key };
-          setUser(prev => {
-            if (!prev) return updatedData;
-            const permsChanged = JSON.stringify(prev.permissions) !== JSON.stringify(updatedData.permissions);
-            const roleChanged = prev.role !== updatedData.role;
-            const nameChanged = prev.name !== updatedData.name;
-            const bottomOrderChanged = JSON.stringify(prev.bottomBarOrder) !== JSON.stringify(updatedData.bottomBarOrder);
-            const bottomHiddenChanged = JSON.stringify(prev.bottomBarHidden) !== JSON.stringify(updatedData.bottomBarHidden);
-            if (permsChanged || roleChanged || nameChanged || bottomOrderChanged || bottomHiddenChanged) {
-              try {
-                localStorage.setItem('soft_rose_user', JSON.stringify(updatedData));
-              } catch (e) {}
-              return updatedData;
-            }
-            return prev;
-          });
-        }
-      });
-      return () => unsubscribe();
+    if (user?.role === 'admin') {
+      void registerTrustedAdminDevice();
     }
+  }, [user?.role, user?.key]);
+
+  useEffect(() => {
+    if (!user || user.key === 'admin_root') return;
+    if (!user.key) return;
+
+    let disposed = false;
+    let unsubscribe: (() => void) | null = null;
+    let knownBoundDeviceId = user.boundDeviceId || null;
+
+    (async () => {
+      const currentDeviceId = user.role !== 'admin' ? await getOrCreatePersistentDeviceId() : null;
+      const currentDeviceInfo = user.role !== 'admin' ? getDeviceReadableInfo() : null;
+      const currentHardwareSignature = user.role !== 'admin' ? await computeHardwareSignature() : null;
+      const initialTrustedAdmin =
+        user.role !== 'admin' && currentDeviceId
+          ? await isCurrentDeviceTrustedAdmin(currentDeviceId)
+          : false;
+      if (disposed) return;
+
+      const userRef = ref(db, `users/${user.key}`);
+      unsubscribe = onValue(userRef, (snapshot) => {
+        if (!snapshot.exists()) {
+          if (user.role !== 'admin') {
+            localStorage.removeItem('soft_rose_user');
+            setUser(null);
+          }
+          return;
+        }
+
+        const updatedData: User = { ...snapshot.val(), key: user.key };
+        const isTrustedDevice = initialTrustedAdmin || isTrustedAdminLocalSync();
+
+        if (updatedData.role !== 'admin' && currentDeviceId && !isTrustedDevice) {
+          if (updatedData.boundDeviceId && updatedData.boundDeviceId !== currentDeviceId) {
+            localStorage.removeItem('soft_rose_user');
+            setUser(null);
+            appAlert('تم تسجيل الخروج لأن هذا الحساب تم ربطه بهاتف آخر.');
+            return;
+          }
+
+          if (!updatedData.boundDeviceId) {
+            if (knownBoundDeviceId) {
+              // Admin manually reset this employee's bound device -> end old session immediately
+              localStorage.removeItem('soft_rose_user');
+              setUser(null);
+              appAlert('تم إعادة ضبط الهاتف المرتبط بحسابك من قبل الإدارة. يرجى تسجيل الدخول مجدداً.');
+              return;
+            }
+            // Legacy pre-update open session: atomically claim current device + hardware signature
+            runTransaction(userRef, (current) => {
+              if (!current) return current;
+              if (current.boundDeviceId && current.boundDeviceId !== currentDeviceId) return;
+              return {
+                ...current,
+                boundDeviceId: currentDeviceId,
+                boundDeviceInfo: currentDeviceInfo,
+                boundDeviceAt: current.boundDeviceAt || Date.now(),
+                boundHardwareSignature: current.boundHardwareSignature || currentHardwareSignature
+              };
+            }).catch(() => {});
+          } else {
+            knownBoundDeviceId = updatedData.boundDeviceId;
+            if (!updatedData.boundHardwareSignature && currentHardwareSignature) {
+              // Backfill missing hardware signature on active bound session
+              runTransaction(userRef, (current) => {
+                if (!current || current.boundDeviceId !== currentDeviceId || current.boundHardwareSignature) return current;
+                return {
+                  ...current,
+                  boundHardwareSignature: currentHardwareSignature
+                };
+              }).catch(() => {});
+            }
+          }
+        }
+
+        setUser(prev => {
+          if (!prev) return updatedData;
+          const permsChanged = JSON.stringify(prev.permissions) !== JSON.stringify(updatedData.permissions);
+          const roleChanged = prev.role !== updatedData.role;
+          const nameChanged = prev.name !== updatedData.name;
+          const bottomOrderChanged = JSON.stringify(prev.bottomBarOrder) !== JSON.stringify(updatedData.bottomBarOrder);
+          const bottomHiddenChanged = JSON.stringify(prev.bottomBarHidden) !== JSON.stringify(updatedData.bottomBarHidden);
+          const deviceChanged =
+            prev.boundDeviceId !== updatedData.boundDeviceId ||
+            prev.boundDeviceInfo !== updatedData.boundDeviceInfo ||
+            prev.boundHardwareSignature !== updatedData.boundHardwareSignature;
+          if (permsChanged || roleChanged || nameChanged || bottomOrderChanged || bottomHiddenChanged || deviceChanged) {
+            try {
+              localStorage.setItem('soft_rose_user', JSON.stringify(updatedData));
+            } catch (e) {}
+            return updatedData;
+          }
+          return prev;
+        });
+      });
+    })();
+
+    return () => {
+      disposed = true;
+      if (unsubscribe) unsubscribe();
+    };
   }, [user?.key]);
+
+  // عداد طلبات إضافة هاتف جديد المعلقة للظهور في شارة القائمة الجانبية للأدمن فقط
+  useEffect(() => {
+    if (!user || user.role !== 'admin') {
+      setPendingDeviceRequestsCount(0);
+      return;
+    }
+    const reqsRef = ref(db, 'device_requests');
+    const unsub = onCachedValue(reqsRef, 'device_requests', (snapshot) => {
+      if (!snapshot.exists()) {
+        setPendingDeviceRequestsCount(0);
+        return;
+      }
+      const data = snapshot.val() || {};
+      const pendingCount = Object.values(data).filter((r: any) => r && r.status === 'pending').length;
+      setPendingDeviceRequestsCount(pendingCount);
+    });
+    return () => unsub();
+  }, [user?.role]);
 
   // التحقق مما إذا كان الحساب له مبيعات أو تارجت مسجل باسمه
   useEffect(() => {
@@ -345,7 +608,12 @@ const App: React.FC = () => {
       updateStatus();
     });
 
-    const unsubSales = onCachedValue(ref(db, 'sales'), 'sales', (snap) => {
+    const recentSalesQuery = query(
+      ref(db, 'sales'),
+      orderByChild('timestamp'),
+      startAt(getSalesRecentCutoffMs())
+    );
+    const unsubSales = onCachedValue(recentSalesQuery, 'sales_recent', (snap) => {
       hasSale = false;
       if (snap.exists()) {
         const val = snap.val();
@@ -378,9 +646,11 @@ const App: React.FC = () => {
     setWelcomeToast(`مرحباً ${user.name}`);
     const timer = setTimeout(() => setWelcomeToast(null), 3000);
 
+    void startActivitySession(user);
+
     const safeKey = user.username.replace(/[.#$/[\]]/g, "_");
     const userStatusRef = ref(db, `status/${safeKey}`);
-    set(userStatusRef, { online: true, lastSeen: serverTimestamp(), name: user.name, username: user.username });
+    set(userStatusRef, { online: true, connectedAt: serverTimestamp(), lastSeen: serverTimestamp(), name: user.name, username: user.username });
     onDisconnect(userStatusRef).set({ online: false, lastSeen: serverTimestamp(), name: user.name, username: user.username });
 
     const fetchNotifs = () => {
@@ -415,60 +685,22 @@ const App: React.FC = () => {
     return () => { clearTimeout(timer); unsubNotifs(); };
   }, [user?.username]);
 
-  useEffect(() => {
-    // مراقبة النوافذ المنبثقة للتأكد من أنها تفتح دائماً في أعلى الشاشة وإخفاء الشريط العلوي فور فتح أي شاشة منبثقة
-    let rafId: number | null = null;
-    const checkModals = () => {
-      rafId = null;
-      const modal = document.querySelector<HTMLElement>(
-        'div[class*="fixed"][class*="z-[999"], div[class*="fixed"][class*="z-[100"], div[class*="fixed"][class*="z-[120"], div[class*="fixed"][class*="z-[140"]'
-      );
-      const open = !!modal;
-      setIsAnyModalOpen(prev => (prev === open ? prev : open));
-      if (open) {
-        if (!document.body.classList.contains('modal-open')) {
-          document.body.classList.add('modal-open');
-        }
-        if (modal && modal.dataset.modalInit !== 'true') {
-          modal.scrollTop = 0;
-          modal.dataset.modalInit = 'true';
-        }
-      } else if (document.body.classList.contains('modal-open')) {
-        document.body.classList.remove('modal-open');
-      }
-    };
-
-    const observer = new MutationObserver((mutations) => {
-      let hasChildListChange = false;
-      for (let i = 0; i < mutations.length; i++) {
-        if (mutations[i].type === 'childList' && (mutations[i].addedNodes.length > 0 || mutations[i].removedNodes.length > 0)) {
-          hasChildListChange = true;
-          break;
-        }
-      }
-      if (!hasChildListChange) return;
-      if (rafId === null) {
-        rafId = window.requestAnimationFrame(checkModals);
-      }
-    });
-
-    observer.observe(document.body, { childList: true, subtree: true });
-    checkModals();
-
-    return () => {
-      if (rafId !== null) window.cancelAnimationFrame(rafId);
-      observer.disconnect();
-      document.body.classList.remove('modal-open');
-    };
-  }, []);
-
   const handleLogout = async () => {
+    await endActivitySession();
     if (user) {
         const safeKey = user.username.replace(/[.#$/[\]]/g, "_");
         await set(ref(db, `status/${safeKey}`), { online: false, lastSeen: serverTimestamp(), name: user.name, username: user.username });
     }
     localStorage.removeItem('soft_rose_user');
     setUser(null);
+    setCurrentView('sales');
+    setActiveTabHighlight('sales');
+    setMountedViews(['sales']);
+    setNotifications([]);
+    setUnreadCount(0);
+    setSelectedNotif(null);
+    setShowNotifDropdown(false);
+    setUserHasSalesOrTarget(false);
   };
 
   const markAsRead = (id: string) => {
@@ -496,13 +728,170 @@ const App: React.FC = () => {
     if (settings.whatsappNumber) {
       window.open(`https://wa.me/${settings.whatsappNumber}`, '_blank');
     } else {
-      alert("رقم الواتساب غير مسجل في الإعدادات");
+      appAlert("رقم الواتساب غير مسجل في الإعدادات");
     }
   };
 
-  if (!user) return <Login onLogin={setUser} theme={theme} />;
+  const navigateToView = useCallback((view: string, opts?: { addLeaveTrigger?: number; comparisonTrigger?: number; highlightId?: string | null }) => {
+    setActiveTabHighlight(view);
+    setIsSidebarOpen(false);
+    if (opts?.highlightId !== undefined) setHighlightSaleId(opts.highlightId);
+    if (opts?.addLeaveTrigger !== undefined) setOpenAddLeaveTrigger(opts.addLeaveTrigger);
+    if (opts?.comparisonTrigger !== undefined) setOpenComparisonTrigger(opts.comparisonTrigger);
+    setMountedViews(prev => [...prev.filter(v => v !== view), view].slice(-2));
+    setCurrentView(view);
+    if (mainRef.current) mainRef.current.scrollTop = 0;
+  }, []);
+
+  const handleCloseSidebar = useCallback(() => {
+    setIsSidebarOpen(false);
+  }, []);
+
+  const sidebarSetView = useCallback((view: string) => {
+    navigateToView(view);
+  }, [navigateToView]);
+
+  const visibleBottomNavItems = useMemo(() => {
+    if (!user) return [];
+    const isAdmin = user.role === 'admin';
+    const isCoordinatorAccount = !isAdmin && (
+      user.role === 'coordinator' ||
+      user.role === 'merchandiser' ||
+      (!userHasSalesOrTarget && user.permissions?.showDailySales === false)
+    );
+
+    const adminItems = [
+      {
+        id: 'admin_salesLog',
+        label: 'سجل المبيعات',
+        icon: FileText,
+        isActive: activeTabHighlight === 'salesLog' && !isSidebarOpen,
+        onClick: () => navigateToView('salesLog')
+      },
+      {
+        id: 'admin_competitorReports',
+        label: 'اسعار',
+        icon: BarChart2,
+        isActive: activeTabHighlight === 'competitorReports' && !openComparisonTrigger && !isSidebarOpen,
+        onClick: () => navigateToView('competitorReports', { comparisonTrigger: 0 })
+      },
+      {
+        id: 'admin_leaveBalance',
+        label: 'رصيد الاجازات',
+        icon: CalendarOff,
+        isActive: activeTabHighlight === 'leaveBalance' && !openAddLeaveTrigger && !isSidebarOpen,
+        onClick: () => navigateToView('leaveBalance', { addLeaveTrigger: 0 })
+      },
+      {
+        id: 'admin_addLeave',
+        label: 'تسجيل اجازه',
+        icon: CalendarPlus,
+        isActive: activeTabHighlight === 'leaveBalance' && Boolean(openAddLeaveTrigger) && !isSidebarOpen,
+        onClick: () => navigateToView('leaveBalance', { addLeaveTrigger: Date.now() })
+      },
+      {
+        id: 'admin_attendance',
+        label: 'تسجيل حضور',
+        icon: UserCheck,
+        isActive: activeTabHighlight === 'attendance' && !isSidebarOpen,
+        onClick: () => navigateToView('attendance')
+      },
+      {
+        id: 'admin_priceComparison',
+        label: 'مقارنه سعر',
+        icon: Scale,
+        isActive: activeTabHighlight === 'competitorReports' && Boolean(openComparisonTrigger) && !isSidebarOpen,
+        onClick: () => navigateToView('competitorReports', { comparisonTrigger: Date.now() })
+      }
+    ];
+
+    const employeeAllItems = [
+      {
+        id: 'sales',
+        label: 'المبيعات',
+        icon: ShoppingCart,
+        isActive: activeTabHighlight === 'sales' && !isSidebarOpen,
+        onClick: () => navigateToView('sales')
+      },
+      {
+        id: 'salesLog',
+        label: 'سجل بيع',
+        icon: FileText,
+        isActive: activeTabHighlight === 'salesLog' && !isSidebarOpen,
+        onClick: () => navigateToView('salesLog')
+      },
+      {
+        id: 'competitorPrices',
+        label: 'الاسعار',
+        icon: TrendingUp,
+        isActive: activeTabHighlight === 'competitorPrices' && !isSidebarOpen,
+        onClick: () => navigateToView('competitorPrices')
+      },
+      {
+        id: 'leaveBalance',
+        label: 'الاجازات',
+        icon: CalendarOff,
+        isActive: activeTabHighlight === 'leaveBalance' && !isSidebarOpen,
+        onClick: () => navigateToView('leaveBalance', { addLeaveTrigger: 0 })
+      },
+      {
+        id: 'customerFeedback',
+        label: 'الشكاوي',
+        icon: MessageSquareQuote,
+        isActive: activeTabHighlight === 'customerFeedback' && !isSidebarOpen,
+        onClick: () => navigateToView('customerFeedback')
+      },
+      {
+        id: 'attendance',
+        label: 'تسجيل حضور',
+        icon: UserCheck,
+        isActive: activeTabHighlight === 'attendance' && !isSidebarOpen,
+        onClick: () => navigateToView('attendance')
+      },
+      {
+        id: 'menu',
+        label: 'القائمه',
+        icon: Menu,
+        isActive: isSidebarOpen,
+        onClick: () => setIsSidebarOpen(prev => !prev)
+      }
+    ];
+
+    const basePool = isAdmin ? adminItems : employeeAllItems;
+    const savedOrder = isAdmin
+      ? (user.bottomBarOrder || settings.adminBottomBarOrder || [])
+      : (user.bottomBarOrder || []);
+    const defaultOrder = basePool.map(i => i.id);
+    const mergedOrder = [
+      ...savedOrder.filter(id => defaultOrder.includes(id)),
+      ...defaultOrder.filter(id => !savedOrder.includes(id))
+    ];
+
+    const orderedItems = mergedOrder
+      .map(id => basePool.find(i => i.id === id)!)
+      .filter(Boolean);
+
+    return orderedItems.filter(item => {
+      if (isAdmin) {
+        const hidden = user.bottomBarHidden || settings.adminBottomBarHidden || [];
+        return !hidden.includes(item.id);
+      }
+      if (user.bottomBarHidden) {
+        return !user.bottomBarHidden.includes(item.id);
+      }
+      if (isCoordinatorAccount) {
+        return item.id !== 'sales' && item.id !== 'salesLog';
+      } else {
+        return item.id !== 'competitorPrices';
+      }
+    });
+  }, [user, userHasSalesOrTarget, activeTabHighlight, isSidebarOpen, openComparisonTrigger, openAddLeaveTrigger, settings.adminBottomBarOrder, settings.adminBottomBarHidden, navigateToView]);
 
   return (
+    <>
+    {!user ? (
+      <Login onLogin={setUser} theme={theme} />
+    ) : (
     <div className="bg-slate-950 text-white min-h-screen flex flex-col overflow-hidden relative selection:bg-blue-500/30">
       {/* خلفيات إضاءة نيون هادئة متوهجة تبرز وتدعم تأثير الزجاج المصنفر الشفاف Glassmorphism */}
       <div className="hidden md:block fixed inset-0 pointer-events-none z-0 overflow-hidden">
@@ -519,15 +908,20 @@ const App: React.FC = () => {
       )}
 
       {settings.tickerEnabled && (
-        <div className={`${isSidebarOpen || isAnyModalOpen ? 'hidden' : 'block'} app-top-ticker backdrop-blur-xl bg-slate-900/65 text-yellow-300 py-1.5 overflow-hidden whitespace-nowrap border-b border-blue-500/40 shadow-[0_0_20px_rgba(59,130,246,0.35)] z-50 transition-all duration-300`}>
+        <div className={`${isSidebarOpen ? 'hidden' : 'block'} app-top-ticker backdrop-blur-xl bg-slate-900/65 text-yellow-300 py-1.5 overflow-hidden whitespace-nowrap border-b border-blue-500/40 shadow-[0_0_20px_rgba(59,130,246,0.35)] z-50 transition-all duration-300`}>
            <div className="animate-marquee inline-block px-4 font-bold">{settings.tickerText}</div>
         </div>
       )}
 
-      <header className={`${isAnyModalOpen ? 'hidden' : isSidebarOpen ? 'hidden md:flex' : 'flex'} app-main-header sticky top-0 z-40 px-2 py-2.5 sm:p-3 md:p-4 justify-between items-center backdrop-blur-xl bg-slate-900/65 border-b border-blue-500/40 shadow-[0_0_20px_rgba(59,130,246,0.35)] text-white transition-all duration-300 shrink-0 gap-1 sm:gap-2`}>
+      <header className={`${isSidebarOpen ? 'hidden md:flex' : 'flex'} app-main-header sticky top-0 z-40 px-2 py-2.5 sm:p-3 md:p-4 justify-between items-center backdrop-blur-xl bg-slate-900/65 border-b border-blue-500/40 shadow-[0_0_20px_rgba(59,130,246,0.35)] text-white transition-all duration-300 shrink-0 gap-1 sm:gap-2`}>
         <div className="flex items-center gap-1.5 sm:gap-2 md:gap-4 shrink-0">
-            <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="md:hidden p-1.5 sm:p-2 rounded-xl hover:bg-blue-500/20 text-white transition-all duration-300 border border-transparent hover:border-blue-500/40 shrink-0">
+            <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="relative md:hidden p-1.5 sm:p-2 rounded-xl hover:bg-blue-500/20 text-white transition-all duration-300 border border-transparent hover:border-blue-500/40 shrink-0">
                 {isSidebarOpen ? <X size={22} className="sm:w-6 sm:h-6" /> : <Menu size={22} className="sm:w-6 sm:h-6" />}
+                {!isSidebarOpen && user.role === 'admin' && pendingDeviceRequestsCount > 0 && (
+                    <span className="absolute -top-0.5 -right-0.5 bg-red-600 text-white text-[9px] font-black min-w-[16px] h-4 px-1 flex items-center justify-center rounded-full shadow-[0_0_8px_rgba(239,68,68,0.9)]">
+                        {pendingDeviceRequestsCount}
+                    </span>
+                )}
             </button>
             <h1 className="text-[15px] sm:text-lg md:text-2xl font-black sm:font-bold whitespace-nowrap text-white drop-shadow-[0_0_12px_rgba(59,130,246,0.4)] shrink-0">
                 <span className="sm:hidden">
@@ -585,12 +979,11 @@ const App: React.FC = () => {
                                           markAsRead(n.id!); 
                                           setShowNotifDropdown(false); 
                                           if (n.saleId || n.actionType === 'comment') {
-                                              if (n.saleId) {
-                                                  setHighlightSaleId(n.saleId);
-                                              }
-                                              setCurrentView('salesLog');
+                                              navigateToView('salesLog', { highlightId: n.saleId || undefined });
                                           } else if (n.actionType === 'prices' && user.role === 'admin') {
-                                              setCurrentView('competitorReports'); 
+                                              navigateToView('competitorReports');
+                                          } else if (n.actionType === 'device_request' && user.role === 'admin') {
+                                              navigateToView('settings');
                                           } else {
                                               setSelectedNotif(n);
                                           }
@@ -755,8 +1148,7 @@ const App: React.FC = () => {
             {selectedNotif.saleId && (
               <button
                 onClick={() => {
-                  setHighlightSaleId(selectedNotif.saleId!);
-                  setCurrentView('salesLog');
+                  navigateToView('salesLog', { highlightId: selectedNotif.saleId! });
                   setSelectedNotif(null);
                 }}
                 className="w-full mb-3 bg-blue-600/90 hover:bg-blue-500 text-white py-3 rounded-xl font-bold flex items-center justify-center gap-2 transition-all duration-300 shadow-[0_0_15px_rgba(59,130,246,0.4)] hover:shadow-[0_0_25px_rgba(59,130,246,0.6)] border border-blue-400/40 text-xs"
@@ -768,7 +1160,7 @@ const App: React.FC = () => {
               <button 
                 onClick={() => {
                   navigator.clipboard.writeText(selectedNotif.message);
-                  alert("تم النسخ بنجاح");
+                  appAlert("تم النسخ بنجاح");
                 }}
                 className="flex-1 bg-white/10 hover:bg-white/20 py-3 rounded-xl font-bold flex items-center justify-center gap-2 transition-all duration-300 border border-white/10 hover:border-blue-400/30"
               >
@@ -794,12 +1186,13 @@ const App: React.FC = () => {
         )}
         <div className={`fixed md:relative top-0 bottom-0 right-0 z-[90] h-full transition-transform duration-300 md:transform-none ${isSidebarOpen ? 'translate-x-0' : 'translate-x-full md:translate-x-0'}`}>
             <Sidebar 
-                currentView={currentView} 
-                setView={(view) => { setCurrentView(view); setIsSidebarOpen(false); }} 
+                currentView={activeTabHighlight} 
+                setView={sidebarSetView} 
                 user={user} 
                 theme={theme} 
                 settings={settings} 
-                onClose={() => setIsSidebarOpen(false)}
+                onClose={handleCloseSidebar}
+                pendingDeviceRequestsCount={pendingDeviceRequestsCount}
                 containerClass="backdrop-blur-xl bg-slate-900/65 border-l border-blue-500/40 shadow-[0_0_20px_rgba(59,130,246,0.35)] h-full transition-all duration-300" 
             />
         </div>
@@ -809,20 +1202,98 @@ const App: React.FC = () => {
             onClick={() => { if (isSidebarOpen) setIsSidebarOpen(false); }}
             className="flex-1 p-2 pb-20 md:p-4 md:pb-4 overflow-y-auto w-full z-10"
         >
-            <div className="p-4 md:p-6 min-h-full rounded-2xl md:rounded-3xl bg-slate-900/85 border border-blue-500/40 shadow-[0_0_20px_rgba(59,130,246,0.35)] transition-all duration-300">
-                {currentView === 'sales' && <DailySales user={user} markets={markets} theme={theme} products={products} />}
-                {currentView === 'salesLog' && <SalesLog user={user} markets={markets} theme={theme} products={products} highlightSaleId={highlightSaleId || undefined} />}
-                {currentView === 'inventoryReg' && <InventoryRegistration user={user} markets={markets} theme={theme} products={products} />}
-                {currentView === 'inventoryLog' && <InventoryLog user={user} markets={markets} theme={theme} />}
-                {currentView === 'competitorPrices' && <CompetitorPrices user={user} markets={markets} theme={theme} products={products} />}
-                {currentView === 'competitorReports' && <CompetitorReports user={user} markets={markets} theme={theme} products={products} openComparisonTrigger={openComparisonTrigger} />}
-                {currentView === 'productsRegistry' && <ProductsRegistry user={user} theme={theme} products={products} />}
-                {currentView === 'customerFeedback' && <CustomerFeedbackComponent user={user} theme={theme} markets={markets} />}
-                {currentView === 'leaveBalance' && <LeaveBalanceComponent user={user} theme={theme} openAddLeaveTrigger={openAddLeaveTrigger} />}
-                {currentView === 'attendance' && <Attendance user={user} theme={theme} markets={markets} />}
-                {currentView === 'branchNumbers' && <BranchNumbers user={user} theme={theme} markets={markets} />}
-                {currentView === 'employees' && <Employees user={user} theme={theme} />}
-                {currentView === 'settings' && <Settings user={user} settings={settings} markets={markets} theme={theme} setTheme={setTheme as any} />}
+            <div className="p-4 md:p-6 min-h-full rounded-2xl md:rounded-3xl bg-slate-900/85 border border-blue-500/40 shadow-[0_0_20px_rgba(59,130,246,0.35)]">
+                {mountedViews.includes('sales') && (
+                    <div className={currentView === 'sales' ? 'block' : 'hidden'} aria-hidden={currentView !== 'sales'}>
+                        <SectionErrorBoundary sectionName="المبيعات اليومية">
+                            <DailySales user={user} markets={markets} theme={theme} products={products} />
+                        </SectionErrorBoundary>
+                    </div>
+                )}
+                {mountedViews.includes('salesLog') && (
+                    <div className={currentView === 'salesLog' ? 'block' : 'hidden'} aria-hidden={currentView !== 'salesLog'}>
+                        <SectionErrorBoundary sectionName="سجل المبيعات">
+                            <SalesLog user={user} markets={markets} theme={theme} products={products} highlightSaleId={highlightSaleId || undefined} />
+                        </SectionErrorBoundary>
+                    </div>
+                )}
+                {mountedViews.includes('inventoryReg') && (
+                    <div className={currentView === 'inventoryReg' ? 'block' : 'hidden'} aria-hidden={currentView !== 'inventoryReg'}>
+                        <SectionErrorBoundary sectionName="تسجيل المخزون">
+                            <InventoryRegistration user={user} markets={markets} theme={theme} products={products} />
+                        </SectionErrorBoundary>
+                    </div>
+                )}
+                {mountedViews.includes('inventoryLog') && (
+                    <div className={currentView === 'inventoryLog' ? 'block' : 'hidden'} aria-hidden={currentView !== 'inventoryLog'}>
+                        <SectionErrorBoundary sectionName="سجل المخزون">
+                            <InventoryLog user={user} markets={markets} theme={theme} />
+                        </SectionErrorBoundary>
+                    </div>
+                )}
+                {mountedViews.includes('competitorPrices') && (
+                    <div className={currentView === 'competitorPrices' ? 'block' : 'hidden'} aria-hidden={currentView !== 'competitorPrices'}>
+                        <SectionErrorBoundary sectionName="أسعار المنافسين">
+                            <CompetitorPrices user={user} markets={markets} theme={theme} products={products} />
+                        </SectionErrorBoundary>
+                    </div>
+                )}
+                {mountedViews.includes('competitorReports') && (
+                    <div className={currentView === 'competitorReports' ? 'block' : 'hidden'} aria-hidden={currentView !== 'competitorReports'}>
+                        <SectionErrorBoundary sectionName="تقارير المنافسين">
+                            <CompetitorReports user={user} markets={markets} theme={theme} products={products} openComparisonTrigger={openComparisonTrigger} />
+                        </SectionErrorBoundary>
+                    </div>
+                )}
+                {mountedViews.includes('productsRegistry') && (
+                    <div className={currentView === 'productsRegistry' ? 'block' : 'hidden'} aria-hidden={currentView !== 'productsRegistry'}>
+                        <SectionErrorBoundary sectionName="تسجيل الأصناف">
+                            <ProductsRegistry user={user} theme={theme} products={products} />
+                        </SectionErrorBoundary>
+                    </div>
+                )}
+                {mountedViews.includes('customerFeedback') && (
+                    <div className={currentView === 'customerFeedback' ? 'block' : 'hidden'} aria-hidden={currentView !== 'customerFeedback'}>
+                        <SectionErrorBoundary sectionName="آراء وشكاوى العملاء">
+                            <CustomerFeedbackComponent user={user} theme={theme} markets={markets} />
+                        </SectionErrorBoundary>
+                    </div>
+                )}
+                {mountedViews.includes('leaveBalance') && (
+                    <div className={currentView === 'leaveBalance' ? 'block' : 'hidden'} aria-hidden={currentView !== 'leaveBalance'}>
+                        <SectionErrorBoundary sectionName="رصيد الإجازات">
+                            <LeaveBalanceComponent user={user} theme={theme} openAddLeaveTrigger={openAddLeaveTrigger} />
+                        </SectionErrorBoundary>
+                    </div>
+                )}
+                {mountedViews.includes('attendance') && (
+                    <div className={currentView === 'attendance' ? 'block' : 'hidden'} aria-hidden={currentView !== 'attendance'}>
+                        <SectionErrorBoundary sectionName="تسجيل الحضور">
+                            <Attendance user={user} theme={theme} markets={markets} isActive={currentView === 'attendance'} />
+                        </SectionErrorBoundary>
+                    </div>
+                )}
+                {mountedViews.includes('branchNumbers') && (
+                    <div className={currentView === 'branchNumbers' ? 'block' : 'hidden'} aria-hidden={currentView !== 'branchNumbers'}>
+                        <SectionErrorBoundary sectionName="أرقام الفروع">
+                            <BranchNumbers user={user} theme={theme} markets={markets} />
+                        </SectionErrorBoundary>
+                    </div>
+                )}
+                {mountedViews.includes('employees') && (
+                    <div className={currentView === 'employees' ? 'block' : 'hidden'} aria-hidden={currentView !== 'employees'}>
+                        <SectionErrorBoundary sectionName="الموظفين">
+                            <Employees user={user} theme={theme} />
+                        </SectionErrorBoundary>
+                    </div>
+                )}
+                {mountedViews.includes('settings') && (
+                    <div className={currentView === 'settings' ? 'block' : 'hidden'} aria-hidden={currentView !== 'settings'}>
+                        <SectionErrorBoundary sectionName="الإعدادات">
+                            <Settings user={user} settings={settings} markets={markets} theme={theme} setTheme={setTheme as any} />
+                        </SectionErrorBoundary>
+                    </div>
+                )}
             </div>
         </main>
       </div>
@@ -840,173 +1311,20 @@ const App: React.FC = () => {
       )}
 
       {/* شريط التنقل السفلي في نسخة الهاتف فقط */}
-      {(() => {
-        const isAdmin = user.role === 'admin';
-        const isCoordinatorAccount = !isAdmin && (
-          user.role === 'coordinator' ||
-          user.role === 'merchandiser' ||
-          (!userHasSalesOrTarget && user.permissions?.showDailySales === false)
-        );
-
-        const adminItems = [
-          {
-            id: 'admin_salesLog',
-            label: 'سجل المبيعات',
-            icon: FileText,
-            isActive: currentView === 'salesLog' && !isSidebarOpen,
-            onClick: () => { setCurrentView('salesLog'); setIsSidebarOpen(false); }
-          },
-          {
-            id: 'admin_competitorReports',
-            label: 'اسعار',
-            icon: BarChart2,
-            isActive: currentView === 'competitorReports' && !openComparisonTrigger && !isSidebarOpen,
-            onClick: () => {
-              setOpenComparisonTrigger(0);
-              setCurrentView('competitorReports');
-              setIsSidebarOpen(false);
-            }
-          },
-          {
-            id: 'admin_leaveBalance',
-            label: 'رصيد الاجازات',
-            icon: CalendarOff,
-            isActive: currentView === 'leaveBalance' && !openAddLeaveTrigger && !isSidebarOpen,
-            onClick: () => {
-              setOpenAddLeaveTrigger(0);
-              setCurrentView('leaveBalance');
-              setIsSidebarOpen(false);
-            }
-          },
-          {
-            id: 'admin_addLeave',
-            label: 'تسجيل اجازه',
-            icon: CalendarPlus,
-            isActive: currentView === 'leaveBalance' && Boolean(openAddLeaveTrigger) && !isSidebarOpen,
-            onClick: () => {
-              setCurrentView('leaveBalance');
-              setOpenAddLeaveTrigger(Date.now());
-              setIsSidebarOpen(false);
-            }
-          },
-          {
-            id: 'admin_attendance',
-            label: 'تسجيل حضور',
-            icon: UserCheck,
-            isActive: currentView === 'attendance' && !isSidebarOpen,
-            onClick: () => { setCurrentView('attendance'); setIsSidebarOpen(false); }
-          },
-          {
-            id: 'admin_priceComparison',
-            label: 'مقارنه سعر',
-            icon: Scale,
-            isActive: currentView === 'competitorReports' && Boolean(openComparisonTrigger) && !isSidebarOpen,
-            onClick: () => {
-              setCurrentView('competitorReports');
-              setOpenComparisonTrigger(Date.now());
-              setIsSidebarOpen(false);
-            }
-          }
-        ];
-
-        const employeeAllItems = [
-          {
-            id: 'sales',
-            label: 'المبيعات',
-            icon: ShoppingCart,
-            isActive: currentView === 'sales' && !isSidebarOpen,
-            onClick: () => { setCurrentView('sales'); setIsSidebarOpen(false); }
-          },
-          {
-            id: 'salesLog',
-            label: 'سجل بيع',
-            icon: FileText,
-            isActive: currentView === 'salesLog' && !isSidebarOpen,
-            onClick: () => { setCurrentView('salesLog'); setIsSidebarOpen(false); }
-          },
-          {
-            id: 'competitorPrices',
-            label: 'الاسعار',
-            icon: TrendingUp,
-            isActive: currentView === 'competitorPrices' && !isSidebarOpen,
-            onClick: () => { setCurrentView('competitorPrices'); setIsSidebarOpen(false); }
-          },
-          {
-            id: 'leaveBalance',
-            label: 'الاجازات',
-            icon: CalendarOff,
-            isActive: currentView === 'leaveBalance' && !isSidebarOpen,
-            onClick: () => { setOpenAddLeaveTrigger(0); setCurrentView('leaveBalance'); setIsSidebarOpen(false); }
-          },
-          {
-            id: 'customerFeedback',
-            label: 'الشكاوي',
-            icon: MessageSquareQuote,
-            isActive: currentView === 'customerFeedback' && !isSidebarOpen,
-            onClick: () => { setCurrentView('customerFeedback'); setIsSidebarOpen(false); }
-          },
-          {
-            id: 'attendance',
-            label: 'تسجيل حضور',
-            icon: UserCheck,
-            isActive: currentView === 'attendance' && !isSidebarOpen,
-            onClick: () => { setCurrentView('attendance'); setIsSidebarOpen(false); }
-          },
-          {
-            id: 'menu',
-            label: 'القائمه',
-            icon: Menu,
-            isActive: isSidebarOpen,
-            onClick: () => setIsSidebarOpen(prev => !prev)
-          }
-        ];
-
-        const basePool = isAdmin ? adminItems : employeeAllItems;
-        const savedOrder = isAdmin
-          ? (user.bottomBarOrder || settings.adminBottomBarOrder || [])
-          : (user.bottomBarOrder || []);
-        const defaultOrder = basePool.map(i => i.id);
-        const mergedOrder = [
-          ...savedOrder.filter(id => defaultOrder.includes(id)),
-          ...defaultOrder.filter(id => !savedOrder.includes(id))
-        ];
-
-        const orderedItems = mergedOrder
-          .map(id => basePool.find(i => i.id === id)!)
-          .filter(Boolean);
-
-        const visibleItems = orderedItems.filter(item => {
-          if (isAdmin) {
-            const hidden = user.bottomBarHidden || settings.adminBottomBarHidden || [];
-            return !hidden.includes(item.id);
-          }
-          if (user.bottomBarHidden) {
-            return !user.bottomBarHidden.includes(item.id);
-          }
-          // الافتراضي لحسابات المبيعات مقابل حسابات المنسق
-          if (isCoordinatorAccount) {
-            return item.id !== 'sales' && item.id !== 'salesLog';
-          } else {
-            return item.id !== 'competitorPrices';
-          }
-        });
-
-        if (visibleItems.length === 0) return null;
-
-        return (
+      {visibleBottomNavItems.length > 0 && (
           <nav
             dir="rtl"
             className="md:hidden fixed bottom-0 left-0 right-0 z-[75] backdrop-blur-xl bg-slate-950/95 border-t border-blue-500/40 shadow-[0_-4px_20px_rgba(59,130,246,0.3)] px-0.5 py-1 overflow-x-hidden"
           >
             <div className="flex items-stretch justify-between gap-0.5 w-full overflow-x-hidden">
-              {visibleItems.map(item => {
+              {visibleBottomNavItems.map(item => {
                 const IconComp = item.icon;
                 return (
                   <button
                     key={item.id}
                     type="button"
                     onClick={item.onClick}
-                    className={`flex-1 min-w-fit flex flex-col items-center justify-center gap-0.5 py-1 px-0.5 rounded-xl transition-all duration-200 cursor-pointer ${
+                    className={`flex-1 min-w-fit flex flex-col items-center justify-center gap-0.5 py-1 px-0.5 rounded-xl transition-colors duration-150 cursor-pointer ${
                       item.isActive
                         ? 'bg-blue-600/85 text-white shadow-[0_0_12px_rgba(59,130,246,0.5)] border border-blue-400/50'
                         : 'text-gray-300 hover:text-white hover:bg-white/5 border border-transparent'
@@ -1021,13 +1339,49 @@ const App: React.FC = () => {
               })}
             </div>
           </nav>
-        );
-      })()}
+      )}
 
       <footer className="hidden md:block py-2.5 px-4 text-center text-[10px] font-bold text-white/60 backdrop-blur-xl bg-slate-900/65 border-t border-blue-500/40 shadow-[0_0_20px_rgba(59,130,246,0.35)] transition-all duration-300 z-10">
           مع تحيات المطور Amir Lamay
       </footer>
     </div>
+    )}
+
+    {swWaitingWorker && (
+      <div
+        dir="rtl"
+        className="fixed bottom-16 md:bottom-5 left-1/2 -translate-x-1/2 z-[10040] w-[92vw] max-w-md backdrop-blur-xl bg-slate-900/95 border border-blue-500/50 rounded-2xl p-3.5 shadow-[0_8px_30px_rgba(37,99,235,0.4)] flex items-center justify-between gap-3 text-white"
+      >
+        <div className="flex items-center gap-2.5 min-w-0">
+          <div className="p-2 rounded-xl bg-blue-500/20 border border-blue-400/30 text-blue-300 shrink-0">
+            <RefreshCw size={18} />
+          </div>
+          <div className="min-w-0">
+            <div className="text-xs sm:text-sm font-black text-white">يوجد تحديث جديد للتطبيق</div>
+            <div className="text-[11px] text-blue-200/80 font-semibold truncate">اضغط تحديث لتطبيق التحسينات فوراً</div>
+          </div>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={handleApplySwUpdate}
+            className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-black text-xs transition cursor-pointer shadow active:scale-95 whitespace-nowrap"
+          >
+            تحديث الآن
+          </button>
+          <button
+            type="button"
+            onClick={() => setSwWaitingWorker(null)}
+            className="px-2.5 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-gray-300 font-bold text-xs transition cursor-pointer whitespace-nowrap"
+          >
+            لاحقاً
+          </button>
+        </div>
+      </div>
+    )}
+
+    <GlobalDialogHost />
+    </>
   );
 };
 

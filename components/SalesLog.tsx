@@ -1,44 +1,21 @@
-import { onCachedValue, upsertCachedChild, removeCachedChild, optimisticMergeChild, broadcastSalesSyncPulse } from "../firebaseCache";
+import { onCachedValue, upsertCachedChild, removeCachedChild, optimisticMergeChild, enqueueOrExecuteWrite, getSalesRecentCutoffMs } from "../firebaseCache";
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { db } from '../firebase';
-import { ref, onValue, remove, update, set, push } from "firebase/database";
+import { ref, onValue, remove, update, set, push, query, orderByChild, startAt } from "firebase/database";
 import { User, SaleRecord, ProductItem, UserTarget, TargetHistory, LeaveRecord } from '../types';
 import { 
     Trash2, Edit, FileSpreadsheet, Save, X, Calendar, User as UserIcon, TrendingUp, Star, Trophy, Download, Filter, Target, History, Copy, Search, Package, ShoppingBag, Calculator, ChevronDown, ChevronUp, Printer, ThumbsUp, ThumbsDown, MessageSquare, Send, Heart, Activity, Clock, Image as ImageIcon, Sparkles, Smartphone, Loader2, MapPin
 } from 'lucide-react';
 import { PRODUCTS_FACIAL, PRODUCTS_KITCHEN, PRODUCTS_TOILET, PRODUCTS_DOLPHIN, INITIAL_MARKETS } from '../constants';
 import { exportToCSV, exportToExcel } from '../utils';
-import { Share2, FileDown } from 'lucide-react';
-import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts';
-import html2canvas from 'html2canvas';
-import { jsPDF } from 'jspdf';
+import { Share2, FileDown, FileText } from 'lucide-react';
+import { loadJsPDF, loadHtml2Canvas } from '../utils/pdfExport';
+import { useModalBodyLock } from '../utils/modalLock';
+import { appAlert, appConfirm } from '../utils/dialog';
 
-export const normalizeArabicText = (s: string) => {
-    return (s || '')
-        .trim()
-        .toLowerCase()
-        .replace(/[أإآ]/g, 'ا')
-        .replace(/ة/g, 'ه')
-        .replace(/ى/g, 'ي')
-        .replace(/[\u064B-\u065F]/g, '');
-};
-
-export const isMenaAhmed = (nameOrUser?: string | null): boolean => {
-    if (!nameOrUser || typeof nameOrUser !== 'string') return false;
-    const clean = nameOrUser.trim().toLowerCase();
-    const norm = normalizeArabicText(clean);
-    
-    if (clean === 'mena ahmed' || clean === 'mena' || clean === 'mena_ahmed' || clean === 'mena.ahmed') return true;
-    if (clean.includes('mena') && (clean.includes('ahmed') || clean.includes('ahmad'))) return true;
-    if (clean.startsWith('mena')) return true;
-
-    if (norm.includes('مينا') || norm.includes('مينة')) return true;
-    if ((norm.includes('منه') || norm.includes('منة')) && norm.includes('احمد')) return true;
-    if (norm === 'منه' || norm === 'منة') return true;
-
-    return false;
-};
+import { normalizeArabicText, isMenaAhmed } from '../utils/textUtils';
+export { normalizeArabicText, isMenaAhmed };
 
 interface Props {
     user: User;
@@ -52,6 +29,7 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
     const [sales, setSales] = useState<SaleRecord[]>([]);
     const [allCompanySales, setAllCompanySales] = useState<SaleRecord[]>([]);
     const [usersList, setUsersList] = useState<User[]>([]);
+    const [loadOlderSales, setLoadOlderSales] = useState<boolean>(false);
 
     const [commentText, setCommentText] = useState<{[key: string]: string}>({});
     const [commentSender, setCommentSender] = useState<{[key: string]: string}>({});
@@ -84,8 +62,14 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
             }
         }
         
-        optimisticMergeChild('sales', saleId, { likes, dislikes });
-        await update(ref(db, `sales/${saleId}`), { likes, dislikes });
+        optimisticMergeChild('sales_recent', saleId, { likes, dislikes });
+        await enqueueOrExecuteWrite({
+            type: 'transaction_sale_reaction',
+            path: `sales/${saleId}`,
+            userKey,
+            reaction: type,
+            createdAt: Date.now()
+        });
     };
 
     const adminCommenters = useMemo(() => {
@@ -150,50 +134,70 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
         };
         
         const comments = [...(Array.isArray(sale.comments) ? sale.comments : (sale.comments ? Object.values(sale.comments) : [])), newComment];
-        optimisticMergeChild('sales', saleId, { comments });
+        optimisticMergeChild('sales_recent', saleId, { comments });
         setCommentText(prev => ({ ...prev, [saleId]: '' }));
         setShowCommentInput(prev => ({ ...prev, [saleId]: false }));
-        await update(ref(db, `sales/${saleId}`), { comments });
+        await enqueueOrExecuteWrite({
+            type: 'transaction_sale_comment_add',
+            path: `sales/${saleId}`,
+            comment: newComment,
+            createdAt: Date.now()
+        });
 
         // Send notification to employee
         const employeeUser = usersList.find(u => u.name === sale.employeeName);
         const notifTarget = sale.username || (employeeUser ? employeeUser.username : null);
         if (notifTarget && notifTarget !== user.username) {
-            push(ref(db, `notifications/${notifTarget}`), {
-                message: `أضاف ${sender} تعليقاً على مبيعاتك في ${sale.market}`,
-                sender: sender,
-                timestamp: Date.now(),
-                isRead: false,
-                saleId: saleId,
-                actionType: 'comment',
-                comment: newComment,
-                dateString: new Date().toLocaleDateString('ar-EG'),
-                timeString: new Date().toLocaleTimeString('ar-EG')
-            });
+            const notifRef = push(ref(db, `notifications/${notifTarget}`));
+            if (notifRef.key) {
+                enqueueOrExecuteWrite({
+                    type: 'set',
+                    path: `notifications/${notifTarget}/${notifRef.key}`,
+                    payload: {
+                        message: `أضاف ${sender} تعليقاً على مبيعاتك في ${sale.market}`,
+                        sender: sender,
+                        timestamp: Date.now(),
+                        isRead: false,
+                        saleId: saleId,
+                        actionType: 'comment',
+                        comment: newComment,
+                        dateString: new Date().toLocaleDateString('ar-EG'),
+                        timeString: new Date().toLocaleTimeString('ar-EG')
+                    },
+                    createdAt: Date.now()
+                }).catch(() => {});
+            }
         }
     };
 
     const handleDeleteComment = async (saleId: string, commentId: string) => {
-        if (!confirm("هل أنت متأكد من حذف هذا التعليق؟")) return;
+        if (!(await appConfirm("هل أنت متأكد من حذف هذا التعليق؟"))) return;
         const sale = sales.find(s => s.id === saleId);
         if (!sale) return;
 
         const currentComments = Array.isArray(sale.comments) ? sale.comments : (sale.comments ? Object.values(sale.comments) : []);
         const comments = currentComments.filter((c, idx) => (c.id ? c.id !== commentId : `${idx}` !== commentId));
 
-        optimisticMergeChild('sales', saleId, { comments });
-        await update(ref(db, `sales/${saleId}`), { comments });
+        optimisticMergeChild('sales_recent', saleId, { comments });
+        await enqueueOrExecuteWrite({
+            type: 'transaction_sale_comment_delete',
+            path: `sales/${saleId}`,
+            commentId,
+            commentIdxKey: commentId,
+            createdAt: Date.now()
+        });
     };
 
     const handleSaveEditedComment = async (saleId: string, commentId: string) => {
         const newText = (editingCommentText[commentId] || '').trim();
         if (!newText) {
-            alert("لا يمكن حفظ تعليق فارغ");
+            appAlert("لا يمكن حفظ تعليق فارغ");
             return;
         }
         const sale = sales.find(s => s.id === saleId);
         if (!sale) return;
 
+        const editedAt = Date.now();
         const currentComments = Array.isArray(sale.comments) ? sale.comments : (sale.comments ? Object.values(sale.comments) : []);
         const comments = currentComments.map((c, idx) => {
             const cKey = c.id || `${idx}`;
@@ -201,15 +205,22 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
                 return {
                     ...c,
                     text: newText,
-                    editedAt: Date.now()
+                    editedAt
                 };
             }
             return c;
         });
 
-        optimisticMergeChild('sales', saleId, { comments });
+        optimisticMergeChild('sales_recent', saleId, { comments });
         setEditingCommentId(prev => ({ ...prev, [saleId]: null }));
-        await update(ref(db, `sales/${saleId}`), { comments });
+        await enqueueOrExecuteWrite({
+            type: 'transaction_sale_comment_edit',
+            path: `sales/${saleId}`,
+            commentId,
+            text: newText,
+            editedAt,
+            createdAt: editedAt
+        });
     };
 
     const handleLikeComment = async (saleId: string, commentId: string) => {
@@ -220,23 +231,36 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
             c.id === commentId ? { ...c, isLiked: !c.isLiked } : c
         );
         
-        optimisticMergeChild('sales', saleId, { comments });
-        await update(ref(db, `sales/${saleId}`), { comments });
+        optimisticMergeChild('sales_recent', saleId, { comments });
+        await enqueueOrExecuteWrite({
+            type: 'transaction_sale_comment_like',
+            path: `sales/${saleId}`,
+            commentId,
+            createdAt: Date.now()
+        });
         
         const comment = sale.comments?.find(c => c.id === commentId);
         if (comment) {
-            push(ref(db, `notifications/admin_alerts`), {
-                message: `أعجب ${user.name} بتعليق ${comment.senderName}`,
-                sender: user.name,
-                timestamp: Date.now(),
-                isRead: false
-            });
+            const alertRef = push(ref(db, `notifications/admin_alerts`));
+            if (alertRef.key) {
+                enqueueOrExecuteWrite({
+                    type: 'set',
+                    path: `notifications/admin_alerts/${alertRef.key}`,
+                    payload: {
+                        message: `أعجب ${user.name} بتعليق ${comment.senderName}`,
+                        sender: user.name,
+                        timestamp: Date.now(),
+                        isRead: false
+                    },
+                    createdAt: Date.now()
+                }).catch(() => {});
+            }
         }
     };
 
-    const [filteredSales, setFilteredSales] = useState<SaleRecord[]>([]);
     const [selectedSalesIds, setSelectedSalesIds] = useState<string[]>([]);
-    const [visibleCount, setVisibleCount] = useState(15);
+    const [visibleCount, setVisibleCount] = useState(30);
+    const salesLoadMoreRef = React.useRef<HTMLDivElement>(null);
     const [selectedTargetEmployeeToShare, setSelectedTargetEmployeeToShare] = useState<string>('');
     const [filterDate, setFilterDate] = useState('');
     const [filterEndDate, setFilterEndDate] = useState('');
@@ -318,6 +342,8 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
     const targetPdfPrintContainerRef = React.useRef<HTMLDivElement>(null);
     const targetImageExportContainerRef = React.useRef<HTMLDivElement>(null);
     const [isExportingTargetImage, setIsExportingTargetImage] = useState(false);
+    const productSalesPdfPrintRef = React.useRef<HTMLDivElement>(null);
+    const [isExportingProductSalesPDF, setIsExportingProductSalesPDF] = useState(false);
 
     // حالات الحافز وسجل الحافز
     const [showIncentiveModal, setShowIncentiveModal] = useState(false);
@@ -364,6 +390,14 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
     const [allRoutes, setAllRoutes] = useState<Record<string, string[]>>({});
     const [showUserRouteModal, setShowUserRouteModal] = useState<boolean>(false);
     const [adminPreviewRouteEmpKey, setAdminPreviewRouteEmpKey] = useState<string>('');
+    const justSavedTimersRef = React.useRef<ReturnType<typeof setTimeout>[]>([]);
+
+    useEffect(() => {
+        return () => {
+            justSavedTimersRef.current.forEach(t => clearTimeout(t));
+            justSavedTimersRef.current = [];
+        };
+    }, []);
 
     useEffect(() => {
         const incentivesRef = ref(db, 'incentives');
@@ -443,29 +477,6 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
         document.addEventListener('mousedown', handleClickOutside);
         return () => document.removeEventListener('mousedown', handleClickOutside);
     }, []);
-
-    useEffect(() => {
-        if (!highlightSaleId) return;
-
-        // Auto open comments for this sale
-        setShowCommentInput(prev => ({ ...prev, [highlightSaleId]: true }));
-
-        // Ensure visibleCount covers this sale
-        const saleIndex = filteredSales.findIndex(s => s.id === highlightSaleId);
-        if (saleIndex >= 0 && saleIndex >= visibleCount) {
-            setVisibleCount(saleIndex + 10);
-        }
-
-        // Scroll to the sale card
-        const timer = setTimeout(() => {
-            const el = document.getElementById(`sale-${highlightSaleId}`);
-            if (el) {
-                el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            }
-        }, 400);
-
-        return () => clearTimeout(timer);
-    }, [highlightSaleId, filteredSales, visibleCount]);
 
     const explicitEmployees = useMemo(() => ["Malak", "Omnia", "Asmaa", "Toqa", "Mena Ahmed"], []);
 
@@ -588,7 +599,12 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
     }, [markets, sales]);
 
     useEffect(() => {
-        const unsubSales = onCachedValue(ref(db, 'sales'), 'sales', (snapshot, isCached) => {
+        const salesSource = loadOlderSales
+            ? ref(db, 'sales')
+            : query(ref(db, 'sales'), orderByChild('timestamp'), startAt(getSalesRecentCutoffMs()));
+        const salesCacheKey = loadOlderSales ? 'sales' : 'sales_recent';
+
+        const unsubSales = onCachedValue(salesSource, salesCacheKey, (snapshot, isCached) => {
             const data = snapshot.val();
             if (data) {
                 const empMarketMap = new Map<string, string>();
@@ -611,7 +627,7 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
                     const item = data[key];
                     const hasValidMarket = item.market && typeof item.market === 'string' && item.market.trim() !== '' && item.market !== 'undefined' && item.market !== 'null';
                     const market = hasValidMarket ? item.market.trim() : resolveMarketForSale(item, empMarketMap);
-                    if (!hasValidMarket && !isCached && missingFixCount < 5) {
+                    if (user.role === 'admin' && !hasValidMarket && !isCached && missingFixCount < 5) {
                         missingFixCount++;
                         update(ref(db, `sales/${key}`), { market }).catch(() => {});
                     }
@@ -653,6 +669,12 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
             }
         });
 
+        return () => {
+            unsubSales();
+        };
+    }, [user, loadOlderSales]);
+
+    useEffect(() => {
         const unsubTargets = onCachedValue(ref(db, 'targets'), 'targets', snap => {
             if (snap.exists()) {
                 setTargetsList(Object.values(snap.val()));
@@ -675,7 +697,6 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
         });
 
         return () => {
-            unsubSales();
             unsubTargets();
             unsubHistory();
         };
@@ -767,7 +788,7 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
         return result;
     };
 
-    useEffect(() => {
+    const filteredSales = useMemo(() => {
         let result = sales;
 
         if (filterDate || filterEndDate) {
@@ -815,8 +836,51 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
             result = result.filter(s => s.market === filterMarket);
         }
 
-        setFilteredSales(result);
+        return result;
     }, [sales, filterDate, filterEndDate, filterEmployee, filterMarket]);
+
+    useEffect(() => {
+        if (!highlightSaleId) return;
+
+        // Auto open comments for this sale
+        setShowCommentInput(prev => ({ ...prev, [highlightSaleId]: true }));
+
+        // Ensure visibleCount covers this sale
+        const saleIndex = filteredSales.findIndex(s => s.id === highlightSaleId);
+        if (saleIndex >= 0 && saleIndex >= visibleCount) {
+            setVisibleCount(saleIndex + 10);
+        }
+
+        // Scroll to the sale card
+        const timer = setTimeout(() => {
+            const el = document.getElementById(`sale-${highlightSaleId}`);
+            if (el) {
+                el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+        }, 400);
+
+        return () => clearTimeout(timer);
+    }, [highlightSaleId, filteredSales, visibleCount]);
+
+    const hasMoreSales = filteredSales.length > visibleCount;
+    useEffect(() => {
+        if (!hasMoreSales) return;
+        const el = salesLoadMoreRef.current;
+        if (!el || typeof IntersectionObserver === 'undefined') return;
+        const obs = new IntersectionObserver(entries => {
+            if (entries[0]?.isIntersecting) {
+                setVisibleCount(prev => prev + 30);
+            }
+        }, { rootMargin: '250px' });
+        obs.observe(el);
+        return () => obs.disconnect();
+    }, [hasMoreSales]);
+
+    useEffect(() => {
+        if (!highlightSaleId) {
+            setVisibleCount(30);
+        }
+    }, [filterDate, filterEndDate, filterEmployee, filterMarket, highlightSaleId]);
 
     // دالة للتحقق من وقوع البيعة في الشهر المحدد مع احتساب يوم 31 أوتوماتيكياً في جميع الأشهر التي تكون 31 يوماً (يناير، مارس، مايو، يوليو، أغسطس، أكتوبر، ديسمبر)
     const getMonthLastDay = (year: number, monthIdx: number): number => {
@@ -1011,6 +1075,7 @@ const normalizeName = (name: string) => {
         let element = document.getElementById('selected-sales-print-area');
         if (!element) return;
         try {
+            const html2canvas = await loadHtml2Canvas();
             const scale = isHighQuality ? (8000 / 1000) : 2;
             const canvas = await html2canvas(element, {
                 backgroundColor: '#111827',
@@ -1030,7 +1095,7 @@ const normalizeName = (name: string) => {
             }, 'image/png', isHighQuality ? 1.0 : 0.8);
         } catch (err) {
             console.error("Failed to capture image", err);
-            alert("حدث خطأ أثناء استخراج الصورة");
+            appAlert("حدث خطأ أثناء استخراج الصورة");
         }
     };
     
@@ -1038,6 +1103,7 @@ const normalizeName = (name: string) => {
         let element = document.getElementById('selected-target-print-area');
         if (!element) return;
         try {
+            const html2canvas = await loadHtml2Canvas();
             const canvas = await html2canvas(element, {
                 backgroundColor: '#111827',
                 scale: 8000 / 1000,
@@ -1067,12 +1133,12 @@ const normalizeName = (name: string) => {
             }, 'image/png', 1.0);
         } catch (err) {
             console.error("Failed to capture target image", err);
-            alert("حدث خطأ أثناء استخراج الصورة");
+            appAlert("حدث خطأ أثناء استخراج الصورة");
         }
     };
 
     const handleUpdateActiveTarget = async () => {
-        if (!targetEmployeeKey) return alert('اختر الموظف أولاً');
+        if (!targetEmployeeKey) return appAlert('اختر الموظف أولاً');
         const employee = usersList.find(u => u.key === targetEmployeeKey);
         const now = new Date();
         const currentMonth = `${now.getFullYear()}-${now.getMonth() + 1}`;
@@ -1101,11 +1167,11 @@ const normalizeName = (name: string) => {
             }
         }
 
-        alert('تم تعديل التارجت للشهر الحالي بنجاح وسيظهر التعديل فوراً للموظف');
+        appAlert('تم تعديل التارجت للشهر الحالي بنجاح وسيظهر التعديل فوراً للموظف');
     };
 
     const handleSaveTarget = async () => {
-        if (!targetEmployeeKey || !targetMarket || finalTarget <= 0) return alert("يرجى إكمال البيانات");
+        if (!targetEmployeeKey || !targetMarket || finalTarget <= 0) return appAlert("يرجى إكمال البيانات");
         const employee = usersList.find(u => u.key === targetEmployeeKey);
         if (!employee) return;
 
@@ -1147,7 +1213,7 @@ const normalizeName = (name: string) => {
             });
         }
 
-        alert("تم اعتماد وإضافة التارجت للشهر الحالي بنجاح وتحديثه فوراً للموظف");
+        appAlert("تم اعتماد وإضافة التارجت للشهر الحالي بنجاح وتحديثه فوراً للموظف");
     };
 
     const handleEditCurrentTarget = async (userId: string, currentVal: number) => {
@@ -1218,18 +1284,18 @@ const normalizeName = (name: string) => {
                 });
             }
 
-            alert("تم تعديل التارجت للشهر الحالي بنجاح فقط دون المساس بالأشهر السابقة");
+            appAlert("تم تعديل التارجت للشهر الحالي بنجاح فقط دون المساس بالأشهر السابقة");
         }
     };
 
     const handleDeleteCurrentTarget = async (userId: string) => {
-        if (confirm("هل أنت متأكد من حذف هذا التارجت؟")) {
+        if (await appConfirm("هل أنت متأكد من حذف هذا التارجت؟")) {
             if (userId) {
                 removeCachedChild('targets', userId);
                 setTargetsList(prev => prev.filter(t => t.userId !== userId));
                 await remove(ref(db, `targets/${userId}`));
             }
-            alert("تم الحذف بنجاح");
+            appAlert("تم الحذف بنجاح");
         }
     };
 
@@ -1243,12 +1309,12 @@ const normalizeName = (name: string) => {
                     userId: userId || 'unknown', employeeName: employeeName || 'unknown', month: monthKey, targetAmount: Number(newVal), achievedAmount: achieved
                 });
             }
-            alert("تم التعديل بنجاح");
+            appAlert("تم التعديل بنجاح");
         }
     };
 
     const handleDeletePastTarget = async (userId: string, employeeName: string, monthKey: string, historical: any) => {
-        if (confirm("هل أنت متأكد من حذف التارجت لهذا الشهر؟")) {
+        if (await appConfirm("هل أنت متأكد من حذف التارجت لهذا الشهر؟")) {
             if (historical && historical.id) {
                 await update(ref(db, `target_history/${userId}/${historical.id}`), { isDeleted: true });
             } else {
@@ -1256,7 +1322,7 @@ const normalizeName = (name: string) => {
                     userId: userId || 'unknown', employeeName: employeeName || 'unknown', month: monthKey, targetAmount: 0, achievedAmount: 0, isDeleted: true
                 });
             }
-            alert("تم الحذف بنجاح");
+            appAlert("تم الحذف بنجاح");
         }
     };
 
@@ -1268,7 +1334,7 @@ const normalizeName = (name: string) => {
         const filtered = getFilteredArchive();
         const text = filtered.map(h => `${h.employeeName} | الشهر: ${h.month} | التارجت: ${h.targetAmount} | المحقق: ${h.achievedAmount}`).join('\n');
         navigator.clipboard.writeText(text);
-        alert("تم نسخ البيانات المصفاة بنجاح");
+        appAlert("تم نسخ البيانات المصفاة بنجاح");
     };
 
     const getFilteredArchive = () => {
@@ -1922,12 +1988,13 @@ const normalizeName = (name: string) => {
 
     const handleDownloadTargetPDF = async () => {
         if (!targetItemsForExport || targetItemsForExport.length === 0) {
-            alert("لا توجد بيانات تارجت لتحميلها");
+            appAlert("لا توجد بيانات تارجت لتحميلها");
             return;
         }
 
         setIsExportingTargetPDF(true);
         try {
+            const [jsPDF, html2canvas] = await Promise.all([loadJsPDF(), loadHtml2Canvas()]);
             const container = targetPdfPrintContainerRef.current;
             if (container) {
                 container.style.display = 'block';
@@ -1960,7 +2027,7 @@ const normalizeName = (name: string) => {
                             height: pageEl.offsetHeight
                         });
 
-                        const imgData = canvas.toDataURL('image/jpeg', 0.98);
+                        const imgData = canvas.toDataURL('image/jpeg', 0.90);
                         const pageCanvasHeightInPdf = (canvas.height * pdfWidth) / canvas.width;
 
                         if (i > 0) pdf.addPage('a4', 'l');
@@ -1985,7 +2052,7 @@ const normalizeName = (name: string) => {
                     logging: false,
                     windowWidth: 1200
                 });
-                const imgData = canvas.toDataURL('image/jpeg', 0.98);
+                const imgData = canvas.toDataURL('image/jpeg', 0.90);
                 const pdf = new jsPDF({
                     orientation: 'landscape',
                     unit: 'mm',
@@ -2020,7 +2087,7 @@ const normalizeName = (name: string) => {
             }
         } catch (err) {
             console.error("PDF export error", err);
-            alert("حدث خطأ أثناء تحميل ملف التارجت PDF");
+            appAlert("حدث خطأ أثناء تحميل ملف التارجت PDF");
         } finally {
             if (targetPdfPrintContainerRef.current) {
                 targetPdfPrintContainerRef.current.style.display = 'none';
@@ -2031,18 +2098,19 @@ const normalizeName = (name: string) => {
 
     const handleDownloadImage = async (isLowQuality = false) => {
         if (!targetItemsForExport || targetItemsForExport.length === 0) {
-            alert("لا توجد بيانات تارجت لتحميلها كصورة");
+            appAlert("لا توجد بيانات تارجت لتحميلها كصورة");
             return;
         }
 
         const element = targetImageExportContainerRef.current || document.getElementById('target-image-full-render');
         if (!element) {
-            alert("تعذر العثور على منطقة تصدير الصورة");
+            appAlert("تعذر العثور على منطقة تصدير الصورة");
             return;
         }
 
         setIsExportingTargetImage(true);
         try {
+            const html2canvas = await loadHtml2Canvas();
             await new Promise(r => setTimeout(r, 120));
 
             const canvas = await html2canvas(element, {
@@ -2085,7 +2153,7 @@ const normalizeName = (name: string) => {
             }, 'image/png', 1.0);
         } catch (err) {
             console.error("Failed to capture target image", err);
-            alert("حدث خطأ أثناء تحميل صورة التارجت");
+            appAlert("حدث خطأ أثناء تحميل صورة التارجت");
         } finally {
             setIsExportingTargetImage(false);
         }
@@ -2095,6 +2163,7 @@ const normalizeName = (name: string) => {
         const element = document.getElementById('past-targets-print-area-' + mKey) || document.getElementById('current-targets-print-area');
         if (!element) return;
         try {
+            const html2canvas = await loadHtml2Canvas();
             const canvas = await html2canvas(element, {
                 backgroundColor: '#111827',
                 scale: 8000 / element.offsetWidth,
@@ -2123,7 +2192,7 @@ const normalizeName = (name: string) => {
             }, 'image/png', 1.0);
         } catch (err) {
             console.error("Failed to capture image", err);
-            alert("حدث خطأ أثناء تحميل الصورة");
+            appAlert("حدث خطأ أثناء تحميل الصورة");
         }
     };
 
@@ -2133,7 +2202,7 @@ const normalizeName = (name: string) => {
             : filteredSales;
 
         if (salesToExport.length === 0) {
-            alert("لا توجد مبيعات للتصدير");
+            appAlert("لا توجد مبيعات للتصدير");
             return;
         }
 
@@ -2186,8 +2255,363 @@ const normalizeName = (name: string) => {
         handleExportFilteredExcel();
     };
 
+    const formatIncentiveDateDMY = (dateStr: string) => {
+        if (!dateStr) return '';
+        const parts = dateStr.split(/[-/]/);
+        if (parts.length === 3) {
+            if (parts[0].length === 4) {
+                return `${parts[2].padStart(2, '0')}/${parts[1].padStart(2, '0')}/${parts[0]}`;
+            }
+            return `${parts[0].padStart(2, '0')}/${parts[1].padStart(2, '0')}/${parts[2]}`;
+        }
+        return dateStr;
+    };
+
+    // تقرير إجمالي المبيعات PDF للفترة المحددة (من يوم إلى يوم)
+    const [isExportingSalesSummaryPDF, setIsExportingSalesSummaryPDF] = useState(false);
+    const salesSummaryPdfPrintRef = React.useRef<HTMLDivElement>(null);
+
+    const salesSummaryReportData = useMemo(() => {
+        if (!filterDate || !filterEndDate) return null;
+        const startIso = filterDate <= filterEndDate ? filterDate : filterEndDate;
+        const endIso = filterDate <= filterEndDate ? filterEndDate : filterDate;
+
+        const baseSales = selectedSalesIds.length > 0
+            ? filteredSales.filter(s => selectedSalesIds.includes(s.id))
+            : filteredSales;
+
+        const sortedSales = baseSales.slice().sort((a, b) => {
+            const dA = getSaleISODate(a) || '';
+            const dB = getSaleISODate(b) || '';
+            if (dA !== dB) return dA.localeCompare(dB);
+            return (Number(a.timestamp) || 0) - (Number(b.timestamp) || 0);
+        });
+
+        const uniqueDaysSet = new Set<string>();
+        let grandTotal = 0;
+
+        const rows = sortedSales.map((s) => {
+            const iso = getSaleISODate(s);
+            if (iso) uniqueDaysSet.add(iso);
+            const totalNum = Number(s.total) || 0;
+            grandTotal += totalNum;
+
+            let dayStr = '';
+            if (iso && /^\d{4}-\d{2}-\d{2}$/.test(iso)) {
+                const parsed = new Date(`${iso}T12:00:00`);
+                if (!isNaN(parsed.getTime())) {
+                    dayStr = parsed.toLocaleDateString('ar-EG', { weekday: 'long' });
+                }
+            }
+            if (!dayStr && s.timestamp) {
+                dayStr = new Date(Number(s.timestamp)).toLocaleDateString('ar-EG', { weekday: 'long' });
+            }
+
+            const dateDisplay = iso ? formatIncentiveDateDMY(iso) : (s.date || '');
+            return {
+                id: s.id,
+                employeeName: s.employeeName || s.username || 'غير محدد',
+                dateDisplay,
+                dayName: dayStr || '-',
+                total: totalNum
+            };
+        });
+
+        const recordedDaysCount = uniqueDaysSet.size;
+        const rowsWithIndex = rows.map((r, idx) => ({ ...r, rowNum: idx + 1 }));
+        const splitThreshold = 30;
+        const splitAt = rowsWithIndex.length <= splitThreshold
+            ? rowsWithIndex.length
+            : (rowsWithIndex.length <= 60 ? 30 : Math.ceil(rowsWithIndex.length / 2));
+        const rightRows = rowsWithIndex.slice(0, splitAt);
+        const leftRows = rowsWithIndex.slice(splitAt);
+        const isSplitTwoColumns = leftRows.length > 0;
+
+        // حساب التارجت والمحقق والحافز والإجازات للورقة (أسفل اليسار)
+        const endMonthKey = endIso.slice(0, 7);
+        const startMonthKey = startIso.slice(0, 7);
+        const nowObj = new Date();
+        const currentMonthKey = `${nowObj.getFullYear()}-${String(nowObj.getMonth() + 1).padStart(2, '0')}`;
+        const isCurrentMonthPeriod = endMonthKey === currentMonthKey || startMonthKey === currentMonthKey;
+
+        const matchingSavedBatch = savedIncentiveBatches.find(b =>
+            b.id === `${startIso}_${endIso}` ||
+            (b.endDate && b.endDate.slice(0, 7) === endMonthKey)
+        );
+
+        const resolveEmpTarget = (empName: string, empUser?: User): number => {
+            const normName = normalizeArabicText(empName || '');
+            const normUser = normalizeArabicText(empUser?.username || '');
+            const empKey = empUser?.key || (empUser as any)?.id || '';
+
+            const tObj = targetsList.find(t => {
+                const tName = normalizeArabicText(t.employeeName || '');
+                return (empKey && t.userId === empKey) || (normName && tName === normName) || (normUser && tName === normUser);
+            });
+            const hObj = archiveData.find(a => {
+                const aName = normalizeArabicText(a.employeeName || '');
+                const matchEmp = (empKey && a.userId === empKey) || (normName && aName === normName) || (normUser && aName === normUser);
+                return matchEmp && (a.month === endMonthKey || a.month === startMonthKey);
+            });
+            const ovObj = (empKey && (perEmployeeSavedOverrides[`${endMonthKey}_${empKey}`] || matchingSavedBatch?.entries?.[empKey])) || null;
+
+            if (isCurrentMonthPeriod) {
+                if (tObj && Number(tObj.finalTarget || tObj.targetAmount || 0) > 0) {
+                    return Number(tObj.finalTarget || tObj.targetAmount || 0);
+                }
+                if (hObj && Number(hObj.targetAmount || 0) > 0) return Number(hObj.targetAmount || 0);
+                if (ovObj && Number(ovObj.targetAmount || 0) > 0) return Number(ovObj.targetAmount || 0);
+            } else {
+                if (hObj && Number(hObj.targetAmount || 0) > 0) return Number(hObj.targetAmount || 0);
+                if (ovObj && Number(ovObj.targetAmount || 0) > 0) return Number(ovObj.targetAmount || 0);
+                if (tObj && Number(tObj.finalTarget || tObj.targetAmount || 0) > 0) {
+                    return Number(tObj.finalTarget || tObj.targetAmount || 0);
+                }
+            }
+            return 0;
+        };
+
+        const resolveLeaveStats = (empName: string, empUser?: User) => {
+            const normName = normalizeArabicText(empName || '');
+            const normUser = normalizeArabicText(empUser?.username || '');
+            const empKey = empUser?.key || (empUser as any)?.id || '';
+            let days = 0;
+            const typeCounts: Record<string, number> = {};
+
+            leaveHistory.forEach(l => {
+                if (l.type === 'official') return;
+                const matchId = empKey && l.userId && (l.userId === empKey || l.userId === (empUser as any)?.id);
+                const matchName = l.employeeName && (
+                    (normName && normalizeArabicText(l.employeeName) === normName) ||
+                    (normUser && normalizeArabicText(l.employeeName) === normUser)
+                );
+                const matchMena = isMenaAhmed(empName) && isMenaAhmed(l.employeeName);
+                if (!matchId && !matchName && !matchMena) return;
+
+                let lDateStr = '';
+                if (l.date && typeof l.date === 'string') {
+                    const clean = l.date.replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d).toString()).trim();
+                    if (/^\d{4}-\d{2}-\d{2}$/.test(clean)) {
+                        lDateStr = clean;
+                    } else {
+                        const parts = clean.split(/[-/]/);
+                        if (parts.length === 3) {
+                            if (parts[0].length === 4) lDateStr = `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`;
+                            else if (parts[2].length === 4) lDateStr = `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+                        }
+                    }
+                } else if (l.timestamp) {
+                    const d = new Date(Number(l.timestamp));
+                    if (!isNaN(d.getTime())) {
+                        lDateStr = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+                    }
+                }
+
+                if (lDateStr && lDateStr >= startIso && lDateStr <= endIso) {
+                    const dVal = Number(l.days) || 1;
+                    days += dVal;
+                    const label =
+                        l.type === 'annual' ? 'سنوي' :
+                        l.type === 'casual' ? 'عارضة' :
+                        l.type === 'sick' ? 'مرضي' :
+                        l.type === 'summer' ? 'مصيف' :
+                        l.type === 'exams' ? 'امتحانات' :
+                        l.type === 'unpaid' ? 'غياب بإذن' :
+                        l.type === 'penalty' ? 'جزاء' :
+                        (l.customLabel || 'إجازة');
+                    typeCounts[label] = (typeCounts[label] || 0) + dVal;
+                }
+            });
+
+            return { days, typeCounts };
+        };
+
+        let targetAmount = 0;
+        const achievedAmount = grandTotal;
+        let incentiveAmount = 0;
+        let totalLeaveDays = 0;
+        const combinedLeaveTypes: Record<string, number> = {};
+
+        if (filterEmployee) {
+            const normFilter = normalizeArabicText(filterEmployee);
+            const empUser = usersList.find(u =>
+                (isMenaAhmed(filterEmployee) && (isMenaAhmed(u.name) || isMenaAhmed(u.username))) ||
+                (u.name && normalizeArabicText(u.name) === normFilter) ||
+                (u.username && normalizeArabicText(u.username) === normFilter)
+            );
+            targetAmount = resolveEmpTarget(filterEmployee, empUser);
+            const empPct = targetAmount > 0 ? Math.round(((achievedAmount / targetAmount) * 100) * 10) / 10 : (achievedAmount > 0 ? 100 : 0);
+
+            const leaveStats = resolveLeaveStats(filterEmployee, empUser);
+            totalLeaveDays = leaveStats.days;
+            Object.entries(leaveStats.typeCounts).forEach(([k, v]) => {
+                combinedLeaveTypes[k] = (combinedLeaveTypes[k] || 0) + v;
+            });
+
+            const empKey = empUser?.key || (empUser as any)?.id || '';
+            const savedEntry = !filterMarket && empKey
+                ? (perEmployeeSavedOverrides[`${endMonthKey}_${empKey}`] || matchingSavedBatch?.entries?.[empKey])
+                : null;
+
+            if (savedEntry && savedEntry.finalIncentive !== undefined) {
+                incentiveAmount = Number(savedEntry.finalIncentive) || 0;
+            } else {
+                const baseIncentive = 2000;
+                const leaveDeduction = totalLeaveDays * 50;
+                if (targetAmount > 0) {
+                    incentiveAmount = Math.max(0, Math.round(baseIncentive * (empPct / 100)) - leaveDeduction);
+                } else {
+                    incentiveAmount = Math.max(0, baseIncentive - leaveDeduction);
+                }
+            }
+        } else {
+            // كل الموظفين: تجميع حسب الموظفين الظاهرين في التقرير (أو أصحاب التارجت إذا كانت كل الماركتات)
+            const empBucketMap = new Map<string, { name: string; user?: User; achieved: number }>();
+
+            sortedSales.forEach(s => {
+                const rawName = (s.employeeName || s.username || 'غير محدد').trim();
+                const norm = isMenaAhmed(rawName) ? 'mena_ahmed_canonical' : normalizeArabicText(rawName);
+                const empUser = usersList.find(u =>
+                    (isMenaAhmed(rawName) && (isMenaAhmed(u.name) || isMenaAhmed(u.username))) ||
+                    (u.name && normalizeArabicText(u.name) === normalizeArabicText(rawName)) ||
+                    (u.username && normalizeArabicText(u.username) === normalizeArabicText(rawName))
+                );
+                const existing = empBucketMap.get(norm);
+                if (existing) {
+                    existing.achieved += Number(s.total) || 0;
+                } else {
+                    empBucketMap.set(norm, { name: empUser?.name || rawName, user: empUser, achieved: Number(s.total) || 0 });
+                }
+            });
+
+            empBucketMap.forEach((entry) => {
+                const empTarget = resolveEmpTarget(entry.name, entry.user);
+                targetAmount += empTarget;
+                const empPct = empTarget > 0 ? Math.round(((entry.achieved / empTarget) * 100) * 10) / 10 : (entry.achieved > 0 ? 100 : 0);
+
+                const leaveStats = resolveLeaveStats(entry.name, entry.user);
+                totalLeaveDays += leaveStats.days;
+                Object.entries(leaveStats.typeCounts).forEach(([k, v]) => {
+                    combinedLeaveTypes[k] = (combinedLeaveTypes[k] || 0) + v;
+                });
+
+                const empKey = entry.user?.key || (entry.user as any)?.id || '';
+                const savedEntry = !filterMarket && empKey
+                    ? (perEmployeeSavedOverrides[`${endMonthKey}_${empKey}`] || matchingSavedBatch?.entries?.[empKey])
+                    : null;
+
+                if (savedEntry && savedEntry.finalIncentive !== undefined) {
+                    incentiveAmount += Number(savedEntry.finalIncentive) || 0;
+                } else {
+                    const baseIncentive = 2000;
+                    const leaveDeduction = leaveStats.days * 50;
+                    if (empTarget > 0) {
+                        incentiveAmount += Math.max(0, Math.round(baseIncentive * (empPct / 100)) - leaveDeduction);
+                    } else {
+                        incentiveAmount += Math.max(0, baseIncentive - leaveDeduction);
+                    }
+                }
+            });
+        }
+
+        const achievedPercent = targetAmount > 0
+            ? Math.round(((achievedAmount / targetAmount) * 100) * 10) / 10
+            : (achievedAmount > 0 ? 100 : 0);
+
+        const leaveBreakdownText = Object.entries(combinedLeaveTypes)
+            .map(([lbl, cnt]) => `${cnt} ${lbl}`)
+            .join('، ');
+
+        return {
+            startIso,
+            endIso,
+            periodLabel: `من ${formatIncentiveDateDMY(startIso)} إلى ${formatIncentiveDateDMY(endIso)}`,
+            rows: rowsWithIndex,
+            rightRows,
+            leftRows,
+            isSplitTwoColumns,
+            grandTotal,
+            recordedDaysCount,
+            targetAmount,
+            achievedAmount,
+            achievedPercent,
+            incentiveAmount,
+            totalLeaveDays,
+            leaveBreakdownText
+        };
+    }, [
+        filterDate, filterEndDate, filterEmployee, filterMarket,
+        selectedSalesIds, filteredSales, usersList, targetsList,
+        archiveData, leaveHistory, savedIncentiveBatches, perEmployeeSavedOverrides
+    ]);
+
+    const handleExportSalesSummaryPDF = async () => {
+        if (!filterDate || !filterEndDate) {
+            appAlert('يرجى تحديد الفترة (من يوم وإلى يوم) أولاً');
+            return;
+        }
+        if (!salesSummaryReportData || salesSummaryReportData.rows.length === 0) {
+            appAlert('لا توجد مبيعات في هذه الفترة للتصدير');
+            return;
+        }
+
+        setIsExportingSalesSummaryPDF(true);
+        try {
+            const [jsPDF, html2canvas] = await Promise.all([loadJsPDF(), loadHtml2Canvas()]);
+            await new Promise(r => setTimeout(r, 150));
+            const container = salesSummaryPdfPrintRef.current;
+            if (!container) return;
+
+            container.style.display = 'block';
+            container.style.position = 'fixed';
+            container.style.top = '0px';
+            container.style.left = '0px';
+            container.style.zIndex = '99999';
+            container.style.width = '1050px';
+
+            await new Promise(r => setTimeout(r, 200));
+
+            const pageEl = container.querySelector('.sales-summary-pdf-page') as HTMLElement | null;
+            const pdf = new jsPDF('p', 'mm', 'a4');
+            const pdfWidth = pdf.internal.pageSize.getWidth();
+            const pdfPageHeight = pdf.internal.pageSize.getHeight();
+
+            if (pageEl) {
+                const canvas = await html2canvas(pageEl, {
+                    scale: 2,
+                    useCORS: true,
+                    backgroundColor: '#ffffff',
+                    logging: false,
+                    width: pageEl.offsetWidth || 1050,
+                    height: pageEl.offsetHeight
+                });
+
+                const imgData = canvas.toDataURL('image/jpeg', 0.90);
+                // Always fit cleanly onto ONE single vertical A4 sheet without splitting into 2 pages
+                const ratio = Math.min(pdfWidth / canvas.width, pdfPageHeight / canvas.height);
+                const drawW = canvas.width * ratio;
+                const drawH = canvas.height * ratio;
+                const offsetX = Math.max(0, (pdfWidth - drawW) / 2);
+                pdf.addImage(imgData, 'JPEG', offsetX, 0, drawW, drawH);
+            }
+
+            const empPart = filterEmployee ? `_${filterEmployee.replace(/\s+/g, '_')}` : '_كل_الموظفين';
+            const marketPart = filterMarket ? `_${filterMarket.replace(/\s+/g, '_')}` : '';
+            const fileName = `تقرير_اجمالي_مبيعات${empPart}${marketPart}_من_${salesSummaryReportData.startIso}_إلى_${salesSummaryReportData.endIso}.pdf`;
+            pdf.save(fileName);
+        } catch (err) {
+            console.error('Sales summary PDF export error:', err);
+            appAlert('حدث خطأ أثناء تصدير ملف PDF');
+        } finally {
+            if (salesSummaryPdfPrintRef.current) {
+                salesSummaryPdfPrintRef.current.style.display = 'none';
+            }
+            setIsExportingSalesSummaryPDF(false);
+        }
+    };
+
     const handleExportPeriod = () => {
-        if (!exportStart || !exportEnd) return alert("اختر الفترة الزمنية");
+        if (!exportStart || !exportEnd) return appAlert("اختر الفترة الزمنية");
         
         const start = exportStart <= exportEnd ? exportStart : exportEnd;
         const end = exportStart <= exportEnd ? exportEnd : exportStart;
@@ -2200,7 +2624,7 @@ const normalizeName = (name: string) => {
             return matchesDate && matchesMarket && matchesEmployee;
         });
         
-        if (periodSales.length === 0) return alert("لا توجد مبيعات في هذه الفترة");
+        if (periodSales.length === 0) return appAlert("لا توجد مبيعات في هذه الفترة");
 
         let grandTotalValue = 0;
         const exportData = periodSales.map((s, idx) => {
@@ -2260,6 +2684,56 @@ const normalizeName = (name: string) => {
         exportToCSV(dataRows, `Product_Sales_Report_${reportStart || 'all'}_to_${reportEnd || 'all'}`);
     };
 
+    const handleExportProductSalesPDF = async () => {
+        const entries = Object.entries(reportResults?.itemsGrouped || {});
+        if (entries.length === 0) {
+            appAlert('لا توجد بيانات مبيعات أصناف للتصدير');
+            return;
+        }
+        setIsExportingProductSalesPDF(true);
+        try {
+            const [jsPDF, html2canvas] = await Promise.all([loadJsPDF(), loadHtml2Canvas()]);
+            await new Promise(r => setTimeout(r, 140));
+            const container = productSalesPdfPrintRef.current;
+            if (!container) return;
+            container.style.display = 'block';
+            await new Promise(r => setTimeout(r, 200));
+
+            const pdf = new jsPDF('p', 'mm', 'a4');
+            const pdfWidth = pdf.internal.pageSize.getWidth();
+            const pdfPageHeight = pdf.internal.pageSize.getHeight();
+            const pageElements = Array.from(container.querySelectorAll('.product-sales-pdf-page')) as HTMLElement[];
+
+            for (let pIdx = 0; pIdx < pageElements.length; pIdx++) {
+                const pageEl = pageElements[pIdx];
+                const canvas = await html2canvas(pageEl, {
+                    scale: 2,
+                    useCORS: true,
+                    backgroundColor: '#ffffff',
+                    logging: false,
+                    width: pageEl.offsetWidth,
+                    height: pageEl.offsetHeight
+                });
+                if (pIdx > 0) pdf.addPage();
+                const imgData = canvas.toDataURL('image/jpeg', 0.90);
+                const ratio = Math.min(pdfWidth / canvas.width, pdfPageHeight / canvas.height);
+                const drawW = canvas.width * ratio;
+                const drawH = canvas.height * ratio;
+                const offsetX = Math.max(0, (pdfWidth - drawW) / 2);
+                pdf.addImage(imgData, 'JPEG', offsetX, 0, drawW, drawH);
+            }
+
+            container.style.display = 'none';
+            pdf.save(`تقرير_مبيعات_الأصناف_${reportStart || 'الكل'}_الى_${reportEnd || 'الآن'}.pdf`);
+        } catch (err) {
+            console.error('Error generating product sales PDF:', err);
+            appAlert('حدث خطأ أثناء تصدير ملف PDF');
+        } finally {
+            if (productSalesPdfPrintRef.current) productSalesPdfPrintRef.current.style.display = 'none';
+            setIsExportingProductSalesPDF(false);
+        }
+    };
+
     const handleUpdateSale = async () => {
         if (!editingSale || !editingSale.id) return;
         const saleId = editingSale.id;
@@ -2273,19 +2747,18 @@ const normalizeName = (name: string) => {
         setEditingSale(null);
 
         const { id: _ignoreId, ...salePayload } = updatedSaleObj as any;
-        upsertCachedChild('sales', saleId, salePayload);
-        broadcastSalesSyncPulse({
-            action: 'upsert',
-            saleId,
-            sale: salePayload,
-            timestamp: Date.now()
-        });
+        upsertCachedChild('sales_recent', saleId, salePayload);
 
-        update(ref(db, `sales/${saleId}`), {
-            items: updatedItems,
-            total: newTotal
+        enqueueOrExecuteWrite({
+            type: 'update',
+            path: `sales/${saleId}`,
+            payload: {
+                items: updatedItems,
+                total: newTotal
+            },
+            createdAt: Date.now()
         }).catch(err => console.error("Error updating sale:", err));
-        alert("تم تحديث البيعة بنجاح");
+        appAlert("تم تحديث البيعة بنجاح");
     };
 
     const updateEditingItem = (index: number, field: keyof ProductItem, value: any) => {
@@ -2621,6 +3094,7 @@ const normalizeName = (name: string) => {
 
         setIsExportingFaqdPDF(true);
         try {
+            const [jsPDF, html2canvas] = await Promise.all([loadJsPDF(), loadHtml2Canvas()]);
             const container = faqdPrintContainerRef.current;
             if (!container) return;
 
@@ -2650,7 +3124,7 @@ const normalizeName = (name: string) => {
                         height: pageEl.offsetHeight
                     });
 
-                    const imgData = canvas.toDataURL('image/jpeg', 0.98);
+                    const imgData = canvas.toDataURL('image/jpeg', 0.90);
                     const pageCanvasHeightInPdf = (canvas.height * pdfWidth) / canvas.width;
 
                     if (i > 0) pdf.addPage();
@@ -2663,7 +3137,7 @@ const normalizeName = (name: string) => {
             pdf.save(fileName);
         } catch (err) {
             console.error("PDF export error", err);
-            alert("حدث خطأ أثناء تصدير ملف PDF");
+            appAlert("حدث خطأ أثناء تصدير ملف PDF");
         } finally {
             if (faqdPrintContainerRef.current) {
                 faqdPrintContainerRef.current.style.display = 'none';
@@ -3005,7 +3479,7 @@ const normalizeName = (name: string) => {
                 "التقييم العام النهائي (من 100%)": `${emp.finalScore}%`,
                 "التقدير": emp.ratingGrade
             }));
-            exportToExcel([{ sheetName: "تقرير أداء الموظفين", data: rows }], `تقرير_الاداء_الشامل_${selectedPerfYear}_حتى_${monthLabel}`);
+            exportToExcel([{ name: "تقرير أداء الموظفين", data: rows }], `تقرير_الاداء_الشامل_${selectedPerfYear}_حتى_${monthLabel}`);
         } else {
             const single = performanceReportData.single;
             if (!single) return;
@@ -3030,7 +3504,7 @@ const normalizeName = (name: string) => {
                 "نسبة التحقيق %": `${single.finalScore}%`,
                 "الحالة": `${single.ratingGrade} (انضباط: ${single.disciplineScore}/30)`
             });
-            exportToExcel([{ sheetName: `أداء_${single.empName}`, data: rows }], `تقرير_اداء_${single.empName.replace(/\s+/g, '_')}_${selectedPerfYear}_حتى_${monthLabel}`);
+            exportToExcel([{ name: `أداء_${single.empName}`, data: rows }], `تقرير_اداء_${single.empName.replace(/\s+/g, '_')}_${selectedPerfYear}_حتى_${monthLabel}`);
         }
     };
 
@@ -3485,6 +3959,7 @@ const normalizeName = (name: string) => {
             // مهلة قصيرة لإعادة ضبط أبعاد الشاشة
             await new Promise(r => setTimeout(r, 120));
 
+            const html2canvas = await loadHtml2Canvas();
             // scale: 3 لأعلى جودة ممكنة، أو 1.5 لجودة مناسبة للهاتف
             const chosenScale = quality === 'ultra' ? 3 : 1.5;
 
@@ -3532,7 +4007,7 @@ const normalizeName = (name: string) => {
             }, 'image/png', quality === 'ultra' ? 1.0 : 0.85);
         } catch (err) {
             console.error("Error exporting performance image:", err);
-            alert("حدث خطأ أثناء استخراج الصورة، يرجى المحاولة مرة أخرى");
+            appAlert("حدث خطأ أثناء استخراج الصورة، يرجى المحاولة مرة أخرى");
         } finally {
             setIsExportingPerfImage(false);
             setPerfImageQualityLoading(null);
@@ -3540,18 +4015,7 @@ const normalizeName = (name: string) => {
     };
 
 
-    // منطق حساب الحافز للموظفين الـ 16 النشطين (قابل للزيادة при تسجيل حساب جديد وللنقصان عند أرشفة أو حذف حساب)
-    const formatIncentiveDateDMY = (dateStr: string) => {
-        if (!dateStr) return '';
-        const parts = dateStr.split(/[-/]/);
-        if (parts.length === 3) {
-            if (parts[0].length === 4) {
-                return `${parts[2].padStart(2, '0')}/${parts[1].padStart(2, '0')}/${parts[0]}`;
-            }
-            return `${parts[0].padStart(2, '0')}/${parts[1].padStart(2, '0')}/${parts[2]}`;
-        }
-        return dateStr;
-    };
+    // منطق حساب الحافز للموظفين الـ 16 النشطين (قابل للزيادة عند تسجيل حساب جديد وللنقصان عند أرشفة أو حذف حساب)
 
     const activeIncentiveEmployees = useMemo(() => {
         const filtered = usersList.filter(u => {
@@ -3825,7 +4289,7 @@ const normalizeName = (name: string) => {
     // حفظ الحافز والتارجت لموظف واحد بشكل منفصل عند الضغط على زر حفظ داخل خانة الموظف
     const handleSaveSingleEmployeeIncentive = async (row: any) => {
         if (!incentiveStartDate || !incentiveEndDate) {
-            alert('يرجى تحديد الفترة من وإلى');
+            appAlert('يرجى تحديد الفترة من وإلى');
             return;
         }
         const start = incentiveStartDate <= incentiveEndDate ? incentiveStartDate : incentiveEndDate;
@@ -3929,9 +4393,11 @@ const normalizeName = (name: string) => {
         setExpandedIncentiveLogMonth(batchId);
         setIncentivePdfBatchId(batchId);
         setJustSavedEmployeeIds(prev => ({ ...prev, [row.userId]: true }));
-        setTimeout(() => {
+        const singleSaveTimer = setTimeout(() => {
             setJustSavedEmployeeIds(prev => ({ ...prev, [row.userId]: false }));
+            justSavedTimersRef.current = justSavedTimersRef.current.filter(t => t !== singleSaveTimer);
         }, 2500);
+        justSavedTimersRef.current.push(singleSaveTimer);
 
         try {
             if (existingBatch) {
@@ -3962,7 +4428,7 @@ const normalizeName = (name: string) => {
 
     const handleSaveIncentives = async () => {
         if (!incentiveStartDate || !incentiveEndDate) {
-            alert('يرجى تحديد الفترة من وإلى');
+            appAlert('يرجى تحديد الفترة من وإلى');
             return;
         }
         const start = incentiveStartDate <= incentiveEndDate ? incentiveStartDate : incentiveEndDate;
@@ -4029,16 +4495,18 @@ const normalizeName = (name: string) => {
         const savedIdsMap: Record<string, boolean> = {};
         rowsToSave.forEach(r => { savedIdsMap[r.userId] = true; });
         setJustSavedEmployeeIds(prev => ({ ...prev, ...savedIdsMap }));
-        setTimeout(() => {
+        const batchSaveTimer = setTimeout(() => {
             setJustSavedEmployeeIds({});
+            justSavedTimersRef.current = justSavedTimersRef.current.filter(t => t !== batchSaveTimer);
         }, 2500);
+        justSavedTimersRef.current.push(batchSaveTimer);
 
         try {
             await set(ref(db, `incentives/${batchId}`), batchPayload);
-            alert('تم حفظ الحافز بنجاح');
+            appAlert('تم حفظ الحافز بنجاح');
         } catch (err: any) {
             console.error('Error saving incentives:', err);
-            alert('حدث خطأ أثناء حفظ الحافز');
+            appAlert('حدث خطأ أثناء حفظ الحافز');
         }
     };
 
@@ -4046,17 +4514,18 @@ const normalizeName = (name: string) => {
         const targetBatchId = batchIdToExport || incentivePdfBatchId || (savedIncentiveBatches[0]?.id ?? '');
         const batch = savedIncentiveBatches.find(b => b.id === targetBatchId);
         if (!batch) {
-            alert('يرجى اختيار الشهر أولاً لتصدير PDF');
+            appAlert('يرجى اختيار الشهر أولاً لتصدير PDF');
             return;
         }
         if (incentivePdfExportMode === 'specific' && selectedIncentivePdfUsers.length === 0) {
-            alert('يرجى تحديد حساب واحد على الأقل للتصدير');
+            appAlert('يرجى تحديد حساب واحد على الأقل للتصدير');
             return;
         }
 
         setIncentivePdfBatchId(targetBatchId);
         setIsExportingIncentivePDF(true);
         try {
+            const [jsPDF, html2canvas] = await Promise.all([loadJsPDF(), loadHtml2Canvas()]);
             await new Promise(r => setTimeout(r, 150));
             const container = incentivePdfPrintRef.current;
             if (!container) return;
@@ -4083,7 +4552,7 @@ const normalizeName = (name: string) => {
             container.style.display = 'none';
             container.style.position = '';
 
-            const imgData = canvas.toDataURL('image/jpeg', 0.98);
+            const imgData = canvas.toDataURL('image/jpeg', 0.90);
             const pdf = new jsPDF('p', 'mm', 'a4');
             const pdfWidth = pdf.internal.pageSize.getWidth();
             const pdfPageHeight = pdf.internal.pageSize.getHeight();
@@ -4094,7 +4563,7 @@ const normalizeName = (name: string) => {
             pdf.save(fileName);
         } catch (err) {
             console.error('Incentive PDF export error:', err);
-            alert('حدث خطأ أثناء تصدير ملف PDF');
+            appAlert('حدث خطأ أثناء تصدير ملف PDF');
         } finally {
             if (incentivePdfPrintRef.current) {
                 incentivePdfPrintRef.current.style.display = 'none';
@@ -4183,12 +4652,13 @@ const normalizeName = (name: string) => {
             : visibleIncentiveModalRows;
 
         if (rowsToExport.length === 0) {
-            alert('يرجى تحديد حساب واحد على الأقل لتصدير PDF');
+            appAlert('يرجى تحديد حساب واحد على الأقل لتصدير PDF');
             return;
         }
 
         setIsExportingIncentivePDF(true);
         try {
+            const [jsPDF, html2canvas] = await Promise.all([loadJsPDF(), loadHtml2Canvas()]);
             await new Promise(r => setTimeout(r, 120));
             const container = currentIncentiveModalPdfRef.current;
             if (!container) return;
@@ -4215,7 +4685,7 @@ const normalizeName = (name: string) => {
             container.style.display = 'none';
             container.style.position = '';
 
-            const imgData = canvas.toDataURL('image/jpeg', 0.98);
+            const imgData = canvas.toDataURL('image/jpeg', 0.90);
             const pdf = new jsPDF('p', 'mm', 'a4');
             const pdfWidth = pdf.internal.pageSize.getWidth();
             const pdfPageHeight = pdf.internal.pageSize.getHeight();
@@ -4226,7 +4696,7 @@ const normalizeName = (name: string) => {
             pdf.save(fileName);
         } catch (err) {
             console.error('Current Incentive PDF export error:', err);
-            alert('حدث خطأ أثناء تصدير ملف PDF');
+            appAlert('حدث خطأ أثناء تصدير ملف PDF');
         } finally {
             if (currentIncentiveModalPdfRef.current) {
                 currentIncentiveModalPdfRef.current.style.display = 'none';
@@ -4242,7 +4712,7 @@ const normalizeName = (name: string) => {
         savedIncentiveBatches.forEach(batch => {
             const entriesArr = Object.values(batch.entries || {}) as any[];
             entriesArr.forEach(e => {
-                if (e && e.hasSales && e.employeeName) {
+                if (e && (e.hasSales || Number(e.targetAmount) > 0) && e.employeeName) {
                     names.add(e.employeeName);
                 }
             });
@@ -4250,8 +4720,9 @@ const normalizeName = (name: string) => {
         return Array.from(names);
     }, [savedIncentiveBatches]);
 
-    // جلب حافز المستخدم المسجل دخوله فقط (لكل شخص على حدة بمعنى حافز أسماء يظهر لأسماء ولا يظهر لجميع الحسابات)
+    // جلب حافز المستخدم المسجل دخوله فقط (لكل شخص على حدة، وللمدير يتيح اختيار الكل أو موظف معين)
     const currentUserIncentiveMonths = useMemo(() => {
+        const isAllSelected = user.role === 'admin' && adminPreviewSalesEmp === 'all';
         const targetNameForView = user.role === 'admin'
             ? (adminPreviewSalesEmp || salesIncentiveEmployeeNames[0] || '')
             : (user.name || '');
@@ -4267,11 +4738,31 @@ const normalizeName = (name: string) => {
             endDate: string;
             year: number;
             entry: any;
+            matchedEntries: any[];
         }> = [];
 
         savedIncentiveBatches.forEach(batch => {
             const entriesObj = batch.entries || {};
             const entriesArr = Object.values(entriesObj) as any[];
+
+            if (isAllSelected) {
+                const targetEntries = entriesArr.filter((e: any) => e && (e.hasSales || Number(e.targetAmount) > 0));
+                if (targetEntries.length > 0) {
+                    const totalIncentive = targetEntries.reduce((sum, e) => sum + (Number(e.finalIncentive) || 0), 0);
+                    list.push({
+                        batchId: batch.id,
+                        shortMonthName: batch.shortMonthName || batch.monthLabel || '',
+                        cycleLabel: batch.cycleLabel || `${formatIncentiveDateDMY(batch.startDate)} حتى ${formatIncentiveDateDMY(batch.endDate)}`,
+                        startDate: batch.startDate,
+                        endDate: batch.endDate,
+                        year: batch.year || new Date().getFullYear(),
+                        entry: { ...targetEntries[0], finalIncentive: totalIncentive },
+                        matchedEntries: targetEntries
+                    });
+                }
+                return;
+            }
+
             const myEntry = entriesArr.find((e: any) => {
                 if (myKey && e.userId === myKey) return true;
                 const eName = normalizeArabicText(e.employeeName || '');
@@ -4289,7 +4780,8 @@ const normalizeName = (name: string) => {
                     startDate: batch.startDate,
                     endDate: batch.endDate,
                     year: batch.year || new Date().getFullYear(),
-                    entry: myEntry
+                    entry: myEntry,
+                    matchedEntries: [myEntry]
                 });
             }
         });
@@ -4360,9 +4852,11 @@ const normalizeName = (name: string) => {
         showUserRouteModal
     );
 
+    useModalBodyLock(isAnySalesModalOpen);
+
     return (
         <>
-        <div className={isAnySalesModalOpen ? 'hidden' : 'space-y-6'}>
+        <div className="space-y-6">
             <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3 relative z-40">
                 <div className="flex flex-wrap items-center justify-between sm:justify-start gap-2">
                     <h2 className="text-xl sm:text-2xl font-bold flex items-center gap-2 text-white shrink-0"><FileSpreadsheet /> سجل المبيعات</h2>
@@ -4552,7 +5046,16 @@ const normalizeName = (name: string) => {
                                 type="date" 
                                 className="p-2 sm:p-2.5 rounded-xl bg-gray-700 text-white border border-white/20 text-xs font-bold outline-none focus:border-blue-500 w-full min-w-0" 
                                 value={filterDate} 
-                                onChange={e => setFilterDate(e.target.value)} 
+                                onChange={e => {
+                                    const val = e.target.value;
+                                    setFilterDate(val);
+                                    if (val && !loadOlderSales) {
+                                        const chosenMs = new Date(`${val}T00:00:00`).getTime();
+                                        if (!isNaN(chosenMs) && chosenMs < getSalesRecentCutoffMs()) {
+                                            setLoadOlderSales(true);
+                                        }
+                                    }
+                                }} 
                                 title="تحديد تاريخ البداية (من يوم)"
                             />
                         </div>
@@ -4595,7 +5098,7 @@ const normalizeName = (name: string) => {
                                 <span>الماركت / الفرع:</span>
                             </label>
                             <select 
-                                className="p-2 sm:p-2.5 rounded-xl bg-gray-700 text-white border border-white/20 text-xs font-bold outline-none focus:border-blue-500 w-full" 
+                                className="p-2 sm:p-2.5 rounded-xl bg-gray-700 text-white border border-white/20 text-xs font-bold outline-none focus:border-blue-500 w-full"
                                 value={filterMarket} 
                                 onChange={e => setFilterMarket(e.target.value)}
                             >
@@ -4668,6 +5171,21 @@ const normalizeName = (name: string) => {
                             <FileSpreadsheet size={15} className="shrink-0" /> 
                             <span>إكسيل</span>
                         </button>
+                        {filterDate && filterEndDate && (
+                            <button
+                                onClick={handleExportSalesSummaryPDF}
+                                disabled={isExportingSalesSummaryPDF}
+                                className="bg-red-600 hover:bg-red-500 disabled:opacity-60 text-white px-3 sm:px-4 py-2 rounded-xl font-bold flex items-center gap-1.5 transition text-xs shadow-xl active:scale-95 cursor-pointer whitespace-nowrap"
+                                title="تصدير تقرير إجمالي المبيعات PDF للفترة المحددة"
+                            >
+                                {isExportingSalesSummaryPDF ? (
+                                    <Loader2 size={15} className="shrink-0 animate-spin" />
+                                ) : (
+                                    <FileDown size={15} className="shrink-0" />
+                                )}
+                                <span>{isExportingSalesSummaryPDF ? 'جاري التصدير...' : 'PDF'}</span>
+                            </button>
+                        )}
                         {selectedSalesIds.length > 0 && (
                             <>
                                 <button onClick={() => handleShareSales(true)} className="bg-blue-600 hover:bg-blue-500 text-white px-3 sm:px-4 py-2 rounded-xl font-bold flex items-center gap-1.5 transition text-xs shadow-xl active:scale-95 cursor-pointer"><FileDown size={14}/> تصدير PDF</button>
@@ -4799,14 +5317,17 @@ const normalizeName = (name: string) => {
                                     <button onClick={() => setEditingSale(sale)} className="bg-indigo-600/20 text-indigo-400 p-2.5 rounded-xl border border-indigo-500/30 hover:bg-indigo-600 hover:text-white transition shadow-lg flex items-center gap-2 text-xs font-bold">
                                         <Edit size={16}/> تعديل
                                     </button>
-                                    <button onClick={() => {
-                                        if (confirm("هل أنت متأكد من حذف هذه العملية؟")) {
+                                    <button onClick={async () => {
+                                        if (await appConfirm("هل أنت متأكد من حذف هذه العملية؟")) {
                                             const sid = sale.id!;
                                             setSales(prev => prev.filter(s => s.id !== sid));
                                             setAllCompanySales(prev => prev.filter(s => s.id !== sid));
-                                            removeCachedChild('sales', sid);
-                                            broadcastSalesSyncPulse({ action: 'delete', saleId: sid, timestamp: Date.now() });
-                                            remove(ref(db, `sales/${sid}`)).catch(() => {});
+                                            removeCachedChild('sales_recent', sid);
+                                            enqueueOrExecuteWrite({
+                                                type: 'remove',
+                                                path: `sales/${sid}`,
+                                                createdAt: Date.now()
+                                            }).catch(() => {});
                                         }
                                     }} className="bg-red-600/20 text-red-500 p-2.5 rounded-xl border border-red-500/30 hover:bg-red-600 hover:text-white transition shadow-lg flex items-center gap-2 text-xs font-bold">
                                         <Trash2 size={16}/> حذف
@@ -4938,6 +5459,17 @@ const normalizeName = (name: string) => {
                     </div>
                     );
                 })}
+                {hasMoreSales && (
+                    <div ref={salesLoadMoreRef} className="py-3 flex justify-center">
+                        <button
+                            type="button"
+                            onClick={() => setVisibleCount(prev => prev + 30)}
+                            className="px-6 py-2.5 rounded-2xl bg-blue-600/25 hover:bg-blue-600/40 text-blue-300 border border-blue-500/30 font-bold text-xs sm:text-sm transition cursor-pointer shadow-lg"
+                        >
+                            عرض المزيد ({filteredSales.length - visibleCount} عملية متبقية)
+                        </button>
+                    </div>
+                )}
             </div>
         </div>
 
@@ -5331,13 +5863,24 @@ const normalizeName = (name: string) => {
                              </table>
                         </div>
 
-                        {reportItem === 'all' && Object.keys(reportResults?.itemsGrouped || {}).length > 0 && (
-                            <button 
-                                onClick={handleExportProductSales}
-                                className="w-full bg-green-600 text-white font-bold py-4 rounded-2xl shadow-xl transition active:scale-95 flex items-center justify-center gap-2 mt-4"
-                            >
-                                <FileSpreadsheet size={20}/> تصدير ملف إكسيل
-                            </button>
+                        {Object.keys(reportResults?.itemsGrouped || {}).length > 0 && (
+                            <div className="grid grid-cols-2 gap-2.5 mt-4">
+                                <button 
+                                    onClick={handleExportProductSales}
+                                    className="w-full min-h-[44px] bg-green-600 hover:bg-green-700 text-white font-bold py-3 px-2 rounded-2xl shadow-xl transition active:scale-95 flex items-center justify-center gap-1.5 text-xs sm:text-sm cursor-pointer"
+                                >
+                                    <FileSpreadsheet size={18} className="shrink-0"/> تصدير ملف إكسيل
+                                </button>
+                                <button 
+                                    type="button"
+                                    onClick={handleExportProductSalesPDF}
+                                    disabled={isExportingProductSalesPDF}
+                                    className="w-full min-h-[44px] bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold py-3 px-2 rounded-2xl shadow-xl transition active:scale-95 flex items-center justify-center gap-1.5 text-xs sm:text-sm cursor-pointer"
+                                >
+                                    {isExportingProductSalesPDF ? <Loader2 size={18} className="animate-spin shrink-0"/> : <FileText size={18} className="shrink-0"/>}
+                                    <span>{isExportingProductSalesPDF ? 'جاري التصدير...' : 'تصدير PDF'}</span>
+                                </button>
+                            </div>
                         )}
                     </div>
                 </div>
@@ -5921,7 +6464,7 @@ const normalizeName = (name: string) => {
                                 {/* Results Table - في صف واحد دون مسطرة تحريك يمين أو يسار */}
                                 <div className="flex-1 overflow-y-auto overflow-x-hidden custom-scrollbar border border-white/10 rounded-2xl bg-black/30 p-1 w-full min-w-0">
                                     <table className="w-full table-fixed text-[11px] sm:text-xs text-center border-collapse">
-                                        <thead className="bg-white/10 text-white sticky top-0 backdrop-blur-md">
+                                        <thead className="bg-slate-900/95 text-white sticky top-0">
                                             <tr>
                                                 <th className="py-2.5 px-1 sm:px-2 text-right font-bold text-white w-[32%] sm:w-[32%]">اسم الموظف</th>
                                                 <th className="py-2.5 px-0.5 sm:px-1 text-center font-bold text-white w-[18%] sm:w-[18%]">اليوم</th>
@@ -7386,7 +7929,7 @@ const normalizeName = (name: string) => {
                             <div className="flex items-center gap-2 min-w-0">
                                 <Sparkles className="text-amber-400 shrink-0" size={20} />
                                 <h3 className="font-black text-base sm:text-xl text-white truncate">
-                                    الحافز الشهري - {user.role === 'admin' ? (adminPreviewSalesEmp || salesIncentiveEmployeeNames[0] || user.name) : user.name}
+                                    الحافز الشهري - {user.role === 'admin' ? (adminPreviewSalesEmp === 'all' ? 'الكل (الأشر)' : (adminPreviewSalesEmp || salesIncentiveEmployeeNames[0] || user.name)) : user.name}
                                 </h3>
                             </div>
                             <button
@@ -7398,13 +7941,14 @@ const normalizeName = (name: string) => {
                             </button>
                         </div>
 
-                        {user.role === 'admin' && salesIncentiveEmployeeNames.length > 1 && (
+                        {user.role === 'admin' && salesIncentiveEmployeeNames.length > 0 && (
                             <div className="mt-2.5">
                                 <select
                                     value={adminPreviewSalesEmp || salesIncentiveEmployeeNames[0] || ''}
                                     onChange={e => setAdminPreviewSalesEmp(e.target.value)}
-                                    className="w-full p-2 rounded-xl bg-gray-800 text-white border border-white/15 text-xs font-bold outline-none"
+                                    className="w-full min-h-[44px] p-2 rounded-xl bg-gray-800 text-white border border-white/15 text-xs sm:text-sm font-bold outline-none cursor-pointer"
                                 >
+                                    <option value="all">الكل ({salesIncentiveEmployeeNames.length} موظف تارجت)</option>
                                     {salesIncentiveEmployeeNames.map(name => (
                                         <option key={name} value={name}>{name}</option>
                                     ))}
@@ -7415,6 +7959,7 @@ const normalizeName = (name: string) => {
                         <div className="flex-1 overflow-y-auto custom-scrollbar space-y-2.5 mt-3 pr-0.5 pl-0.5">
                             {currentUserIncentiveMonths.map(item => {
                                 const isExpanded = expandedUserIncentiveMonth === item.batchId;
+                                const isAllMode = user.role === 'admin' && adminPreviewSalesEmp === 'all';
                                 return (
                                     <div key={item.batchId} className="bg-gray-800/80 border border-white/10 rounded-2xl overflow-hidden w-full">
                                         {/* السطر الرئيسي: الشهر وأمامه الحافز */}
@@ -7426,6 +7971,11 @@ const normalizeName = (name: string) => {
                                             <div className="flex items-center gap-2 min-w-0">
                                                 <Calendar size={17} className="text-amber-400 shrink-0" />
                                                 <span className="font-black text-sm sm:text-base text-white">{item.shortMonthName}</span>
+                                                {isAllMode && (
+                                                    <span className="text-[11px] font-bold text-amber-300/80">
+                                                        ({item.matchedEntries.length} أشر)
+                                                    </span>
+                                                )}
                                             </div>
                                             <div className="flex items-center gap-2 shrink-0">
                                                 <span className="bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 px-2.5 sm:px-3 py-1 rounded-xl font-black text-xs sm:text-sm">
@@ -7435,27 +7985,57 @@ const normalizeName = (name: string) => {
                                             </div>
                                         </button>
 
-                                        {/* عند الضغط على الشهر: يظهر البوكس كاملاً من 1 في الشهر حتى انتهاء الشهر (28 أو 30 أو 31) */}
+                                        {/* عند الضغط على الشهر */}
                                         {isExpanded && (
-                                            <div className="px-3 py-3 border-t border-white/10 bg-gray-950/80 space-y-2 text-[11px] sm:text-sm w-full">
-                                                {/* السطر الأول: الفترة من 1 إلى نهاية الشهر + الإجازات المسجلة */}
-                                                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-gray-200 font-bold w-full">
-                                                    <span className="whitespace-normal">
-                                                        الفترة: {getSalesEmployeeFullMonthPeriodLabel(item.startDate, item.endDate)}
-                                                    </span>
-                                                    <span className="text-amber-300 font-black whitespace-nowrap bg-amber-500/10 px-2 py-0.5 rounded-lg border border-amber-500/30">
-                                                        الإجازات المسجلة: {item.entry.leaveDays} يوم
-                                                    </span>
-                                                </div>
-                                                {/* السطر الثاني: التارجت المحقق + الحافز */}
-                                                <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-gray-200 font-bold w-full pt-1 border-t border-white/5">
-                                                    <span className="text-blue-300 whitespace-normal">
-                                                        التارجت المحقق: {(Number(item.entry.achievedAmount) || 0).toLocaleString()} ج.م ({item.entry.achievedPercent || 0}%)
-                                                    </span>
-                                                    <span className="text-emerald-400 font-black whitespace-nowrap bg-emerald-500/10 px-2 py-0.5 rounded-lg border border-emerald-500/30">
-                                                        الحافز: {(Number(item.entry.finalIncentive) || 0).toLocaleString()} ج.م
-                                                    </span>
-                                                </div>
+                                            <div className="px-3 py-3 border-t border-white/10 bg-gray-950/80 space-y-2.5 text-[11px] sm:text-sm w-full">
+                                                {isAllMode ? (
+                                                    <>
+                                                        <div className="text-gray-300 font-bold pb-1 border-b border-white/10">
+                                                            الفترة: {getSalesEmployeeFullMonthPeriodLabel(item.startDate, item.endDate)}
+                                                        </div>
+                                                        <div className="space-y-2 max-h-[320px] overflow-y-auto custom-scrollbar">
+                                                            {item.matchedEntries.map((empEntry: any, eIdx: number) => (
+                                                                <div key={empEntry.userId || eIdx} className="bg-gray-900/90 border border-white/10 rounded-xl p-2.5 space-y-1.5">
+                                                                    <div className="flex items-center justify-between gap-2">
+                                                                        <span className="font-black text-white text-xs sm:text-sm">{empEntry.employeeName}</span>
+                                                                        <span className="text-amber-300 font-black text-[11px] bg-amber-500/10 px-2 py-0.5 rounded-lg border border-amber-500/30">
+                                                                            الإجازات: {empEntry.leaveDays || 0} يوم
+                                                                        </span>
+                                                                    </div>
+                                                                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] sm:text-xs font-bold pt-1 border-t border-white/5">
+                                                                        <span className="text-blue-300">
+                                                                            التارجت: {(Number(empEntry.targetAmount) || 0).toLocaleString()} | المحقق: {(Number(empEntry.achievedAmount) || 0).toLocaleString()} ({empEntry.achievedPercent || 0}%)
+                                                                        </span>
+                                                                        <span className="text-emerald-400 font-black">
+                                                                            الحافز: {(Number(empEntry.finalIncentive) || 0).toLocaleString()} ج.م
+                                                                        </span>
+                                                                    </div>
+                                                                </div>
+                                                            ))}
+                                                        </div>
+                                                    </>
+                                                ) : (
+                                                    <>
+                                                        {/* السطر الأول: الفترة من 1 إلى نهاية الشهر + الإجازات المسجلة */}
+                                                        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-gray-200 font-bold w-full">
+                                                            <span className="whitespace-normal">
+                                                                الفترة: {getSalesEmployeeFullMonthPeriodLabel(item.startDate, item.endDate)}
+                                                            </span>
+                                                            <span className="text-amber-300 font-black whitespace-nowrap bg-amber-500/10 px-2 py-0.5 rounded-lg border border-amber-500/30">
+                                                                الإجازات المسجلة: {item.entry.leaveDays} يوم
+                                                            </span>
+                                                        </div>
+                                                        {/* السطر الثاني: التارجت المحقق + الحافز */}
+                                                        <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-gray-200 font-bold w-full pt-1 border-t border-white/5">
+                                                            <span className="text-blue-300 whitespace-normal">
+                                                                التارجت المحقق: {(Number(item.entry.achievedAmount) || 0).toLocaleString()} ج.م ({item.entry.achievedPercent || 0}%)
+                                                            </span>
+                                                            <span className="text-emerald-400 font-black whitespace-nowrap bg-emerald-500/10 px-2 py-0.5 rounded-lg border border-emerald-500/30">
+                                                                الحافز: {(Number(item.entry.finalIncentive) || 0).toLocaleString()} ج.م
+                                                            </span>
+                                                        </div>
+                                                    </>
+                                                )}
                                             </div>
                                         )}
                                     </div>
@@ -7578,9 +8158,514 @@ const normalizeName = (name: string) => {
                 })()}
             </div>
             )}
+
+            {/* حاوية طباعة وتصدير PDF لتقرير إجمالي المبيعات (من يوم إلى يوم) */}
+            {isExportingSalesSummaryPDF && salesSummaryReportData && (
+                <div style={{ position: 'absolute', left: '-9999px', top: '-9999px' }}>
+                    <div
+                        ref={salesSummaryPdfPrintRef}
+                        style={{
+                            display: 'none',
+                            width: '1050px',
+                            backgroundColor: '#ffffff',
+                            color: '#0f172a',
+                            direction: 'rtl',
+                            fontFamily: 'Cairo, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif'
+                        }}
+                    >
+                        {(() => {
+                            const printNow = new Date();
+                            const printDayName = printNow.toLocaleDateString('ar-EG', { weekday: 'long' });
+                            const printDateStr = printNow.toLocaleDateString('ar-EG', { year: 'numeric', month: '2-digit', day: '2-digit' });
+                            const printTimeStr = printNow.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
+                            const isDense = salesSummaryReportData.rows.length > 20;
+                            const isTwoCols = salesSummaryReportData.isSplitTwoColumns;
+                            const cellPad = isDense ? '4px 8px' : '7px 10px';
+                            const headPad = isDense ? '6px 8px' : '9px 10px';
+                            const tableFontSize = isTwoCols ? '12px' : isDense ? '13px' : '14px';
+                            const cellInnerStyle: React.CSSProperties = {
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                width: '100%',
+                                minHeight: isDense ? '22px' : '28px',
+                                paddingTop: isDense ? '2px' : '3px',
+                                paddingBottom: isDense ? '2px' : '3px',
+                                lineHeight: '1.25',
+                                textAlign: 'center',
+                                boxSizing: 'border-box'
+                            };
+                            const headInnerStyle: React.CSSProperties = {
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                width: '100%',
+                                minHeight: isDense ? '24px' : '28px',
+                                paddingTop: '2px',
+                                paddingBottom: '2px',
+                                lineHeight: '1.25',
+                                textAlign: 'center',
+                                boxSizing: 'border-box'
+                            };
+
+                            const renderTableBlock = (blockRows: typeof salesSummaryReportData.rightRows, blockKey: string) => (
+                                <table
+                                    key={blockKey}
+                                    style={{
+                                        width: '100%',
+                                        borderCollapse: 'collapse',
+                                        tableLayout: 'fixed',
+                                        fontSize: tableFontSize,
+                                        color: '#0f172a'
+                                    }}
+                                >
+                                    <thead>
+                                        <tr style={{ backgroundColor: '#1e293b', color: '#ffffff' }}>
+                                            <th style={{
+                                                width: '12%',
+                                                border: '1.5px solid #1e293b',
+                                                padding: headPad,
+                                                textAlign: 'center',
+                                                verticalAlign: 'middle',
+                                                fontWeight: 800
+                                            }}>
+                                                <div style={headInnerStyle}>الرقم</div>
+                                            </th>
+                                            <th style={{
+                                                width: '30%',
+                                                border: '1.5px solid #1e293b',
+                                                padding: headPad,
+                                                textAlign: 'center',
+                                                verticalAlign: 'middle',
+                                                fontWeight: 800
+                                            }}>
+                                                <div style={headInnerStyle}>التاريخ</div>
+                                            </th>
+                                            <th style={{
+                                                width: '24%',
+                                                border: '1.5px solid #1e293b',
+                                                padding: headPad,
+                                                textAlign: 'center',
+                                                verticalAlign: 'middle',
+                                                fontWeight: 800
+                                            }}>
+                                                <div style={headInnerStyle}>اليوم</div>
+                                            </th>
+                                            <th style={{
+                                                width: '34%',
+                                                border: '1.5px solid #1e293b',
+                                                padding: headPad,
+                                                textAlign: 'center',
+                                                verticalAlign: 'middle',
+                                                fontWeight: 800
+                                            }}>
+                                                <div style={headInnerStyle}>إجمالي المبيعات</div>
+                                            </th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        {blockRows.map((row, idx) => (
+                                            <tr
+                                                key={row.id || `${blockKey}-${idx}`}
+                                                style={{ backgroundColor: idx % 2 === 0 ? '#ffffff' : '#f8fafc' }}
+                                            >
+                                                <td style={{
+                                                    border: '1.5px solid #1e293b',
+                                                    padding: cellPad,
+                                                    textAlign: 'center',
+                                                    verticalAlign: 'middle',
+                                                    fontWeight: 800
+                                                }}>
+                                                    <div style={cellInnerStyle}>{row.rowNum}</div>
+                                                </td>
+                                                <td style={{
+                                                    border: '1.5px solid #1e293b',
+                                                    padding: cellPad,
+                                                    textAlign: 'center',
+                                                    verticalAlign: 'middle',
+                                                    fontWeight: 700,
+                                                    direction: 'ltr'
+                                                }}>
+                                                    <div style={cellInnerStyle}>{row.dateDisplay}</div>
+                                                </td>
+                                                <td style={{
+                                                    border: '1.5px solid #1e293b',
+                                                    padding: cellPad,
+                                                    textAlign: 'center',
+                                                    verticalAlign: 'middle',
+                                                    fontWeight: 700
+                                                }}>
+                                                    <div style={cellInnerStyle}>{row.dayName}</div>
+                                                </td>
+                                                <td style={{
+                                                    border: '1.5px solid #1e293b',
+                                                    padding: cellPad,
+                                                    textAlign: 'center',
+                                                    verticalAlign: 'middle',
+                                                    fontWeight: 800
+                                                }}>
+                                                    <div style={cellInnerStyle}>{row.total.toLocaleString()} ج.م</div>
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            );
+
+                            return (
+                                <div
+                                    className="sales-summary-pdf-page"
+                                    style={{
+                                        width: '1050px',
+                                        minHeight: '1480px',
+                                        padding: '28px 34px',
+                                        boxSizing: 'border-box',
+                                        backgroundColor: '#ffffff',
+                                        display: 'flex',
+                                        flexDirection: 'column'
+                                    }}
+                                >
+                                    {/* Header: اسم الشركة واسم الموظف فقط في الأعلى وتقرير إجمالي المبيعات والفترة، وعلى اليسار تاريخ الطباعة */}
+                                    <div style={{
+                                        borderBottom: '3px solid #1e3a8a',
+                                        paddingBottom: '12px',
+                                        marginBottom: '14px',
+                                        display: 'flex',
+                                        justifyContent: 'space-between',
+                                        alignItems: 'center',
+                                        gap: '16px'
+                                    }}>
+                                        <div style={{ textAlign: 'right' }}>
+                                            <div style={{ fontSize: '23px', fontWeight: 900, color: '#1e3a8a', lineHeight: '1.3' }}>
+                                                شركة سوفت روز للتجارة الحديثة
+                                            </div>
+                                            <div style={{ fontSize: '16px', fontWeight: 800, color: '#0f172a', marginTop: '3px' }}>
+                                                تقرير إجمالي مبيعات من فترة {formatIncentiveDateDMY(salesSummaryReportData.startIso)} إلى {formatIncentiveDateDMY(salesSummaryReportData.endIso)}
+                                            </div>
+                                            <div style={{ fontSize: '15px', fontWeight: 900, color: '#1e40af', marginTop: '4px' }}>
+                                                الموظف: {filterEmployee || 'كل الموظفين'} {filterMarket ? ` | الماركت: ${filterMarket}` : ''}
+                                            </div>
+                                        </div>
+                                        <div style={{
+                                            textAlign: 'left',
+                                            fontSize: '12px',
+                                            fontWeight: 700,
+                                            color: '#334155',
+                                            backgroundColor: '#f8fafc',
+                                            border: '1px solid #cbd5e1',
+                                            borderRadius: '10px',
+                                            padding: '8px 14px',
+                                            lineHeight: '1.7',
+                                            flexShrink: 0
+                                        }}>
+                                            <div>تاريخ الطباعة: {printDayName} {printDateStr}</div>
+                                            <div>الساعة: {printTimeStr}</div>
+                                        </div>
+                                    </div>
+
+                                    {/* الجدول: الرقم - التاريخ - اليوم - إجمالي المبيعات (30 صف بحد أقصى، وإذا زاد يُقسم الشيت بالطول لعمودين متجاورين) */}
+                                    {isTwoCols ? (
+                                        <div style={{
+                                            display: 'grid',
+                                            gridTemplateColumns: '1fr 1fr',
+                                            gap: '14px',
+                                            alignItems: 'start'
+                                        }}>
+                                            {renderTableBlock(salesSummaryReportData.rightRows, 'right-col')}
+                                            {renderTableBlock(salesSummaryReportData.leftRows, 'left-col')}
+                                        </div>
+                                    ) : (
+                                        renderTableBlock(salesSummaryReportData.rightRows, 'single-col')
+                                    )}
+
+                                    {/* شريط الإجمالي العام وعدد الأيام في آخر الجدول */}
+                                    <table style={{
+                                        width: '100%',
+                                        borderCollapse: 'collapse',
+                                        marginTop: '10px',
+                                        fontSize: '14px',
+                                        color: '#0f172a'
+                                    }}>
+                                        <tbody>
+                                            <tr style={{ backgroundColor: '#e2e8f0' }}>
+                                                <td style={{
+                                                    width: '30%',
+                                                    border: '1.5px solid #1e293b',
+                                                    padding: '8px 10px',
+                                                    textAlign: 'center',
+                                                    verticalAlign: 'middle',
+                                                    fontWeight: 900,
+                                                    fontSize: '15px'
+                                                }}>
+                                                    <div style={cellInnerStyle}>الإجمالي العام</div>
+                                                </td>
+                                                <td style={{
+                                                    width: '40%',
+                                                    border: '1.5px solid #1e293b',
+                                                    padding: '8px 10px',
+                                                    textAlign: 'center',
+                                                    verticalAlign: 'middle',
+                                                    fontWeight: 900,
+                                                    fontSize: '14px'
+                                                }}>
+                                                    <div style={cellInnerStyle}>عدد الأيام المسجل بها مبيعات: {salesSummaryReportData.recordedDaysCount} يوم</div>
+                                                </td>
+                                                <td style={{
+                                                    width: '30%',
+                                                    border: '1.5px solid #1e293b',
+                                                    padding: '8px 10px',
+                                                    textAlign: 'center',
+                                                    verticalAlign: 'middle',
+                                                    fontWeight: 900,
+                                                    fontSize: '15px',
+                                                    color: '#047857'
+                                                }}>
+                                                    <div style={cellInnerStyle}>{salesSummaryReportData.grandTotal.toLocaleString()} ج.م</div>
+                                                </td>
+                                            </tr>
+                                        </tbody>
+                                    </table>
+
+                                    {/* أسفل الجدول مباشرة على اليمين: التارجت والمحقق بالنسبة وأرقام، وأسفله الحافز والإجازات لو تم تسجيلها */}
+                                    <div style={{
+                                        marginTop: '14px',
+                                        display: 'flex',
+                                        justifyContent: 'flex-start',
+                                        alignItems: 'flex-start'
+                                    }}>
+                                        <div style={{
+                                            minWidth: '370px',
+                                            backgroundColor: '#f8fafc',
+                                            border: '2px solid #1e293b',
+                                            borderRadius: '10px',
+                                            padding: '10px 16px',
+                                            textAlign: 'right',
+                                            lineHeight: '1.7',
+                                            fontSize: '13.5px',
+                                            fontWeight: 800,
+                                            color: '#0f172a'
+                                        }}>
+                                            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '18px', borderBottom: '1px solid #cbd5e1', paddingBottom: '5px', marginBottom: '5px' }}>
+                                                <span>التارجت: <strong style={{ color: '#1e3a8a' }}>{salesSummaryReportData.targetAmount.toLocaleString()} ج.م</strong></span>
+                                                <span>المحقق: <strong style={{ color: '#047857' }}>{salesSummaryReportData.achievedAmount.toLocaleString()} ج.م ({salesSummaryReportData.achievedPercent}%)</strong></span>
+                                            </div>
+                                            <div style={{ display: 'flex', justifyContent: 'space-between', gap: '18px' }}>
+                                                <span>الحافز: <strong style={{ color: '#047857' }}>{salesSummaryReportData.incentiveAmount.toLocaleString()} ج.م</strong></span>
+                                            </div>
+                                            {salesSummaryReportData.totalLeaveDays > 0 && (
+                                                <div style={{ marginTop: '5px', paddingTop: '5px', borderTop: '1px solid #cbd5e1', color: '#b45309' }}>
+                                                    الإجازات المسجلة: <strong>{salesSummaryReportData.totalLeaveDays} يوم</strong>
+                                                    {salesSummaryReportData.leaveBreakdownText ? ` (${salesSummaryReportData.leaveBreakdownText})` : ''}
+                                                </div>
+                                            )}
+                                        </div>
+                                    </div>
+                                </div>
+                            );
+                        })()}
+                    </div>
+                </div>
+            )}
+
+            {/* حاوية طباعة PDF لبيانات مبيعات الأصناف */}
+            {showProductSalesDataModal && (
+                <div style={{ position: 'absolute', left: '-9999px', top: '-9999px' }}>
+                    <div ref={productSalesPdfPrintRef} style={{ display: 'none' }}>
+                        {(() => {
+                            const entries = Object.entries(reportResults?.itemsGrouped || {}) as [string, { price: number; qty: number; total: number }][];
+                            const now = new Date();
+                            const exportDate = now.toLocaleDateString('ar-EG', { weekday: 'long', year: 'numeric', month: '2-digit', day: '2-digit' });
+                            const exportTime = now.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
+                            const firstPageRows = 22;
+                            const nextPageRows = 28;
+                            const chunks: Array<typeof entries> = [];
+                            if (entries.length <= firstPageRows) {
+                                chunks.push(entries);
+                            } else {
+                                chunks.push(entries.slice(0, firstPageRows));
+                                for (let i = firstPageRows; i < entries.length; i += nextPageRows) {
+                                    chunks.push(entries.slice(i, i + nextPageRows));
+                                }
+                            }
+                            const pageWidthPx = 960;
+                            const fullPagePxHeight = Math.round(960 * (297 / 210));
+                            let counter = 0;
+
+                            return chunks.map((chunk, pIdx) => (
+                                <div
+                                    key={`ps-pdf-${pIdx}`}
+                                    className="product-sales-pdf-page"
+                                    style={{
+                                        width: `${pageWidthPx}px`,
+                                        minHeight: `${fullPagePxHeight}px`,
+                                        backgroundColor: '#ffffff',
+                                        color: '#0f172a',
+                                        padding: '32px 38px',
+                                        direction: 'rtl',
+                                        fontFamily: 'Cairo, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+                                        boxSizing: 'border-box',
+                                        display: 'flex',
+                                        flexDirection: 'column',
+                                        justifyContent: 'space-between',
+                                        marginBottom: '20px'
+                                    }}
+                                >
+                                    <div>
+                                        {pIdx === 0 ? (
+                                            <div style={{
+                                                borderBottom: '3px solid #1e3a8a',
+                                                paddingBottom: '12px',
+                                                marginBottom: '16px',
+                                                display: 'flex',
+                                                justifyContent: 'space-between',
+                                                alignItems: 'center',
+                                                gap: '16px'
+                                            }}>
+                                                <div style={{ textAlign: 'right' }}>
+                                                    <div style={{ fontSize: '22px', fontWeight: 900, color: '#1e3a8a' }}>
+                                                        شركة سوفت روز للتجارة الحديثة
+                                                    </div>
+                                                    <div style={{ fontSize: '16px', fontWeight: 800, color: '#0f172a', marginTop: '4px' }}>
+                                                        تقرير مبيعات الأصناف التفصيلي
+                                                    </div>
+                                                    <div style={{ fontSize: '13.5px', fontWeight: 800, color: '#1d4ed8', marginTop: '4px' }}>
+                                                        الفترة: من {reportStart || 'البداية'} إلى {reportEnd || 'الآن'} | الفرع: {reportMarket === 'all' ? 'كل الماركتات' : reportMarket} | الموظف: {reportEmployee === 'all' ? 'كل الموظفين' : reportEmployee}
+                                                    </div>
+                                                </div>
+                                                <div style={{
+                                                    textAlign: 'left',
+                                                    fontSize: '12px',
+                                                    fontWeight: 700,
+                                                    color: '#334155',
+                                                    backgroundColor: '#f8fafc',
+                                                    border: '1.5px solid #cbd5e1',
+                                                    borderRadius: '10px',
+                                                    padding: '8px 14px',
+                                                    lineHeight: '1.7',
+                                                    flexShrink: 0
+                                                }}>
+                                                    <div>تاريخ الطباعة: {exportDate}</div>
+                                                    <div>الساعة: {exportTime}</div>
+                                                </div>
+                                            </div>
+                                        ) : (
+                                            <div style={{
+                                                borderBottom: '2px solid #1e3a8a',
+                                                paddingBottom: '8px',
+                                                marginBottom: '14px',
+                                                display: 'flex',
+                                                justifyContent: 'space-between',
+                                                alignItems: 'center'
+                                            }}>
+                                                <div style={{ fontSize: '15px', fontWeight: 900, color: '#1e3a8a' }}>
+                                                    تابع: تقرير مبيعات الأصناف
+                                                </div>
+                                                <div style={{ fontSize: '12px', fontWeight: 700, color: '#475569' }}>
+                                                    من {reportStart || 'البداية'} إلى {reportEnd || 'الآن'}
+                                                </div>
+                                            </div>
+                                        )}
+
+                                        {pIdx === 0 && (
+                                            <div style={{ display: 'flex', gap: '14px', marginBottom: '16px' }}>
+                                                <div style={{
+                                                    flex: 1,
+                                                    backgroundColor: '#eff6ff',
+                                                    border: '1.5px solid #93c5fd',
+                                                    borderRadius: '10px',
+                                                    padding: '10px 14px',
+                                                    textAlign: 'center'
+                                                }}>
+                                                    <div style={{ fontSize: '12px', fontWeight: 800, color: '#1e40af' }}>إجمالي الكمية المباعة</div>
+                                                    <div style={{ fontSize: '19px', fontWeight: 900, color: '#0f172a', marginTop: '2px' }}>
+                                                        {(Number(reportResults?.totalQty) || 0).toLocaleString()} قطعة
+                                                    </div>
+                                                </div>
+                                                <div style={{
+                                                    flex: 1,
+                                                    backgroundColor: '#ecfdf5',
+                                                    border: '1.5px solid #6ee7b7',
+                                                    borderRadius: '10px',
+                                                    padding: '10px 14px',
+                                                    textAlign: 'center'
+                                                }}>
+                                                    <div style={{ fontSize: '12px', fontWeight: 800, color: '#047857' }}>القيمة الإجمالية للمبيعات</div>
+                                                    <div style={{ fontSize: '19px', fontWeight: 900, color: '#0f172a', marginTop: '2px' }}>
+                                                        {(Number(reportResults?.totalValue) || 0).toLocaleString()} ج.م
+                                                    </div>
+                                                </div>
+                                            </div>
+                                        )}
+
+                                        <table style={{
+                                            width: '100%',
+                                            borderCollapse: 'collapse',
+                                            tableLayout: 'fixed',
+                                            fontSize: '13.5px',
+                                            color: '#0f172a'
+                                        }}>
+                                            <thead>
+                                                <tr style={{ backgroundColor: '#1e293b', color: '#ffffff' }}>
+                                                    <th style={{ width: '9%', border: '1.5px solid #1e293b', padding: '9px 6px', textAlign: 'center', fontWeight: 800 }}>م</th>
+                                                    <th style={{ width: '43%', border: '1.5px solid #1e293b', padding: '9px 8px', textAlign: 'center', fontWeight: 800 }}>اسم الصنف</th>
+                                                    <th style={{ width: '16%', border: '1.5px solid #1e293b', padding: '9px 6px', textAlign: 'center', fontWeight: 800 }}>سعر القطعة</th>
+                                                    <th style={{ width: '16%', border: '1.5px solid #1e293b', padding: '9px 6px', textAlign: 'center', fontWeight: 800 }}>الكمية</th>
+                                                    <th style={{ width: '16%', border: '1.5px solid #1e293b', padding: '9px 6px', textAlign: 'center', fontWeight: 800 }}>الإجمالي</th>
+                                                </tr>
+                                            </thead>
+                                            <tbody>
+                                                {chunk.map(([name, stats], idx) => {
+                                                    counter += 1;
+                                                    return (
+                                                        <tr key={`${pIdx}-${idx}`} style={{ backgroundColor: idx % 2 === 0 ? '#ffffff' : '#f8fafc' }}>
+                                                            <td style={{ border: '1.5px solid #1e293b', padding: '7px 6px', textAlign: 'center', fontWeight: 800 }}>{counter}</td>
+                                                            <td style={{ border: '1.5px solid #1e293b', padding: '7px 8px', textAlign: 'center', fontWeight: 700, wordBreak: 'break-word' }}>{name}</td>
+                                                            <td style={{ border: '1.5px solid #1e293b', padding: '7px 6px', textAlign: 'center', fontWeight: 700 }}>{(Number(stats?.price) || 0).toLocaleString()}</td>
+                                                            <td style={{ border: '1.5px solid #1e293b', padding: '7px 6px', textAlign: 'center', fontWeight: 900 }}>{(Number(stats?.qty) || 0).toLocaleString()}</td>
+                                                            <td style={{ border: '1.5px solid #1e293b', padding: '7px 6px', textAlign: 'center', fontWeight: 900, color: '#047857' }}>{(Number(stats?.total) || 0).toLocaleString()}</td>
+                                                        </tr>
+                                                    );
+                                                })}
+                                                {pIdx === chunks.length - 1 && (
+                                                    <tr style={{ backgroundColor: '#dbeafe', fontWeight: 900 }}>
+                                                        <td colSpan={3} style={{ border: '1.5px solid #1e293b', padding: '9px 10px', textAlign: 'center', fontSize: '14px', color: '#1e3a8a' }}>
+                                                            الإجمالي العام
+                                                        </td>
+                                                        <td style={{ border: '1.5px solid #1e293b', padding: '9px 6px', textAlign: 'center', fontSize: '14px' }}>
+                                                            {(Number(reportResults?.totalQty) || 0).toLocaleString()}
+                                                        </td>
+                                                        <td style={{ border: '1.5px solid #1e293b', padding: '9px 6px', textAlign: 'center', fontSize: '14px', color: '#047857' }}>
+                                                            {(Number(reportResults?.totalValue) || 0).toLocaleString()} ج.م
+                                                        </td>
+                                                    </tr>
+                                                )}
+                                            </tbody>
+                                        </table>
+                                    </div>
+
+                                    <div style={{
+                                        marginTop: '14px',
+                                        paddingTop: '8px',
+                                        borderTop: '1px solid #cbd5e1',
+                                        display: 'flex',
+                                        justifyContent: 'space-between',
+                                        alignItems: 'center',
+                                        fontSize: '11px',
+                                        fontWeight: 700,
+                                        color: '#64748b'
+                                    }}>
+                                        <span>شركة سوفت روز للتجارة الحديثة — تقرير مبيعات الأصناف</span>
+                                        <span>صفحة {pIdx + 1} من {chunks.length}</span>
+                                    </div>
+                                </div>
+                            ));
+                        })()}
+                    </div>
+                </div>
+            )}
         </>
     );
 };
 
-export default SalesLog;
+export default React.memo(SalesLog);
 

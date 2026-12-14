@@ -30,6 +30,7 @@ export interface LocationValidationResult {
     errorMessage?: string;
     isFakeSuspected?: boolean;
     fakeReason?: string;
+    isBranchUnregistered?: boolean;
     userCoords?: GeoCoordinates;
 }
 
@@ -218,7 +219,8 @@ export function acquireSecurePosition(): Promise<{
  */
 export async function validateEmployeeGeofence(
     branchSlots: Array<{ branchName: string; coordinates: string }>,
-    employeeBranchName?: string
+    employeeBranchName?: string,
+    options?: { allowAnyRegisteredBranch?: boolean }
 ): Promise<LocationValidationResult> {
     try {
         const { position, antiFake } = await acquireSecurePosition();
@@ -242,22 +244,60 @@ export async function validateEmployeeGeofence(
         // 2. Extract and parse all valid branch coordinates
         const validBranches = branchSlots
             .map(slot => ({
-                branchName: slot.branchName,
+                branchName: (slot.branchName || '').trim(),
                 coords: parseCoordinates(slot.coordinates)
             }))
             .filter((item): item is { branchName: string; coords: GeoCoordinates } => item.coords !== null);
 
-        // If no coordinates configured at all by admin
-        if (validBranches.length === 0) {
-            // If admin hasn't set branch coordinates yet
+        const targetBranchNormalized = (employeeBranchName || '').trim().toLowerCase();
+        const matchingTargetBranch = targetBranchNormalized
+            ? validBranches.find(b => b.branchName.toLowerCase() === targetBranchNormalized)
+            : undefined;
+
+        // Branch has no registered coordinates in admin settings
+        if (targetBranchNormalized && !matchingTargetBranch) {
+            if (options?.allowAnyRegisteredBranch && validBranches.length > 0) {
+                // On check-out: employee may check out from any registered branch; if within 1000m of any registered branch, allow without out-of-range
+                let closest = validBranches[0];
+                let minD = calculateHaversineDistance(userLat, userLon, closest.coords.lat, closest.coords.lon);
+                for (let i = 1; i < validBranches.length; i++) {
+                    const d = calculateHaversineDistance(userLat, userLon, validBranches[i].coords.lat, validBranches[i].coords.lon);
+                    if (d < minD) {
+                        minD = d;
+                        closest = validBranches[i];
+                    }
+                }
+                if (minD <= 1000) {
+                    return {
+                        success: true,
+                        distanceMeters: Math.round(minD),
+                        nearestBranchName: closest.branchName,
+                        isBranchUnregistered: true,
+                        userCoords: { lat: userLat, lon: userLon }
+                    };
+                }
+            }
+
             return {
-                success: true, // Allow registration if admin hasn't configured coordinates yet, but log coords
+                success: true,
+                isBranchUnregistered: true,
+                nearestBranchName: employeeBranchName,
                 userCoords: { lat: userLat, lon: userLon }
             };
         }
 
-        // 3. Find closest branch distance
-        let closestBranch = validBranches[0];
+        // If no coordinates configured at all by admin
+        if (validBranches.length === 0) {
+            return {
+                success: true,
+                isBranchUnregistered: true,
+                nearestBranchName: employeeBranchName,
+                userCoords: { lat: userLat, lon: userLon }
+            };
+        }
+
+        // 3. Determine distance to check
+        let closestBranch = matchingTargetBranch || validBranches[0];
         let minDistance = calculateHaversineDistance(
             userLat,
             userLon,
@@ -265,34 +305,19 @@ export async function validateEmployeeGeofence(
             closestBranch.coords.lon
         );
 
-        for (let i = 1; i < validBranches.length; i++) {
-            const branch = validBranches[i];
-            const dist = calculateHaversineDistance(
-                userLat,
-                userLon,
-                branch.coords.lat,
-                branch.coords.lon
-            );
-            if (dist < minDistance) {
-                minDistance = dist;
-                closestBranch = branch;
-            }
-        }
-
-        // Also check if there is a specific branch matching the employee's assigned branch
-        if (employeeBranchName) {
-            const matchingBranch = validBranches.find(b => b.branchName === employeeBranchName);
-            if (matchingBranch) {
-                const specificDist = calculateHaversineDistance(
+        // If allowAnyRegisteredBranch (e.g. check-out) or no specific branch requested, allow closest within any registered branch
+        if (options?.allowAnyRegisteredBranch || !matchingTargetBranch) {
+            for (let i = 0; i < validBranches.length; i++) {
+                const branch = validBranches[i];
+                const dist = calculateHaversineDistance(
                     userLat,
                     userLon,
-                    matchingBranch.coords.lat,
-                    matchingBranch.coords.lon
+                    branch.coords.lat,
+                    branch.coords.lon
                 );
-                // If within 1000m of their specific branch, use that distance
-                if (specificDist <= 1000) {
-                    minDistance = specificDist;
-                    closestBranch = matchingBranch;
+                if (dist < minDistance) {
+                    minDistance = dist;
+                    closestBranch = branch;
                 }
             }
         }
@@ -305,7 +330,7 @@ export async function validateEmployeeGeofence(
                 success: false,
                 distanceMeters,
                 nearestBranchName: closestBranch.branchName,
-                errorMessage: 'عفواً، أنت لست في إطار الفرع.',
+                errorMessage: 'انت خارج اطار الفرع',
                 userCoords: { lat: userLat, lon: userLon }
             };
         }
@@ -314,6 +339,7 @@ export async function validateEmployeeGeofence(
             success: true,
             distanceMeters,
             nearestBranchName: closestBranch.branchName,
+            isBranchUnregistered: false,
             userCoords: { lat: userLat, lon: userLon }
         };
 

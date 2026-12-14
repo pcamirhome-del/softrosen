@@ -6,10 +6,14 @@ import { User, EmployeeProfile } from '../types';
 import { 
     Users, UserPlus, Copy, Check, X, Search, Edit2, 
     Trash2, ChevronDown, ChevronUp, CreditCard, Wallet, 
-    AtSign, ShieldAlert, Sparkles, Filter, FileDown, Loader2 
+    AtSign, ShieldAlert, Sparkles, Filter, FileDown, Loader2, Calendar 
 } from 'lucide-react';
-import html2canvas from 'html2canvas';
-import { jsPDF } from 'jspdf';
+import {
+    exportHtmlReportToPdf,
+    setPdfProgress,
+} from '../utils/pdfExport';
+import { appAlert, appConfirm } from '../utils/dialog';
+import { useModalBodyLock } from '../utils/modalLock';
 
 interface Props {
     user: User;
@@ -20,6 +24,7 @@ const Employees: React.FC<Props> = ({ user }) => {
     const [usersList, setUsersList] = useState<User[]>([]);
     const [profiles, setProfiles] = useState<EmployeeProfile[]>([]);
     const [selectedNameFilter, setSelectedNameFilter] = useState('');
+    const [visibleProfilesCount, setVisibleProfilesCount] = useState<number>(30);
 
     // Selection for PDF printing
     const [selectedEmployeeIds, setSelectedEmployeeIds] = useState<string[]>([]);
@@ -31,6 +36,7 @@ const Employees: React.FC<Props> = ({ user }) => {
     const [selectedAccountId, setSelectedAccountId] = useState('');
     const [fullName, setFullName] = useState('');
     const [nationalId, setNationalId] = useState('');
+    const [hireDate, setHireDate] = useState('');
     const [wallet, setWallet] = useState('');
     const [instapay, setInstapay] = useState('');
     
@@ -40,10 +46,22 @@ const Employees: React.FC<Props> = ({ user }) => {
     // Copy feedback state
     const [copiedKey, setCopiedKey] = useState<string | null>(null);
     const [toastMessage, setToastMessage] = useState<string | null>(null);
+    const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    useModalBodyLock(isModalOpen);
+
+    useEffect(() => {
+        return () => {
+            if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+            if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+        };
+    }, []);
 
     const showToast = (msg: string) => {
         setToastMessage(msg);
-        setTimeout(() => setToastMessage(null), 3000);
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = setTimeout(() => setToastMessage(null), 3000);
     };
 
     const handleCopy = (text: string, keyIdentifier: string) => {
@@ -54,7 +72,8 @@ const Employees: React.FC<Props> = ({ user }) => {
         navigator.clipboard.writeText(text);
         setCopiedKey(keyIdentifier);
         showToast('تم النسخ بنجاح');
-        setTimeout(() => setCopiedKey(null), 2000);
+        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => setCopiedKey(null), 2000);
     };
 
     // Load registered users (excluding admin accounts)
@@ -97,8 +116,8 @@ const Employees: React.FC<Props> = ({ user }) => {
 
     // List of registered names that currently have saved data (for search dropdown)
     const registeredNamesWithData = useMemo(() => {
-        const names = profiles.map(p => p.fullName?.trim()).filter(Boolean);
-        return Array.from(new Set(names)).sort((a, b) => a.localeCompare(b, 'ar'));
+        const names = profiles.map(p => p.fullName?.trim()).filter((n): n is string => Boolean(n));
+        return Array.from(new Set<string>(names)).sort((a, b) => a.localeCompare(b, 'ar'));
     }, [profiles]);
 
     // When admin changes the selected account in the modal
@@ -107,6 +126,7 @@ const Employees: React.FC<Props> = ({ user }) => {
         if (!accountId) {
             setFullName('');
             setNationalId('');
+            setHireDate('');
             setWallet('');
             setInstapay('');
             return;
@@ -119,12 +139,14 @@ const Employees: React.FC<Props> = ({ user }) => {
             // Populate with existing saved data
             setFullName(existing.fullName || selectedUser?.name || '');
             setNationalId(existing.nationalId || '');
+            setHireDate(existing.hireDate || '');
             setWallet(existing.wallet || '');
             setInstapay(existing.instapay || '');
         } else {
             // Blank fields ready for filling
             setFullName(selectedUser?.name || '');
             setNationalId('');
+            setHireDate('');
             setWallet('');
             setInstapay('');
         }
@@ -135,6 +157,7 @@ const Employees: React.FC<Props> = ({ user }) => {
             setSelectedAccountId(targetProfile.userId);
             setFullName(targetProfile.fullName || '');
             setNationalId(targetProfile.nationalId || '');
+            setHireDate(targetProfile.hireDate || '');
             setWallet(targetProfile.wallet || '');
             setInstapay(targetProfile.instapay || '');
         } else {
@@ -142,6 +165,7 @@ const Employees: React.FC<Props> = ({ user }) => {
             setSelectedAccountId('');
             setFullName('');
             setNationalId('');
+            setHireDate('');
             setWallet('');
             setInstapay('');
         }
@@ -151,11 +175,11 @@ const Employees: React.FC<Props> = ({ user }) => {
     const handleSave = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!selectedAccountId) {
-            alert('يرجى اختيار حساب الموظف من القائمة');
+            appAlert('يرجى اختيار حساب الموظف من القائمة');
             return;
         }
         if (!fullName.trim()) {
-            alert('يرجى إدخال الاسم كامل');
+            appAlert('يرجى إدخال الاسم كامل');
             return;
         }
 
@@ -167,6 +191,7 @@ const Employees: React.FC<Props> = ({ user }) => {
             accountUsername: selectedUser?.username || '',
             fullName: fullName.trim(),
             nationalId: nationalId.trim(),
+            hireDate: hireDate.trim(),
             wallet: wallet.trim(),
             instapay: instapay.trim(),
             updatedAt: Date.now()
@@ -178,12 +203,12 @@ const Employees: React.FC<Props> = ({ user }) => {
             setIsModalOpen(false);
         } catch (err) {
             console.error('Error saving employee profile:', err);
-            alert('حدث خطأ أثناء الحفظ');
+            appAlert('حدث خطأ أثناء الحفظ');
         }
     };
 
     const handleDelete = async (profileId: string, name: string) => {
-        if (confirm(`هل أنت متأكد من حذف بيانات الموظف "${name}"؟`)) {
+        if (await appConfirm(`هل أنت متأكد من حذف بيانات الموظف "${name}"؟`)) {
             try {
                 await remove(ref(db, `employee_profiles/${profileId}`));
                 showToast('تم حذف بيانات الموظف بنجاح');
@@ -192,7 +217,7 @@ const Employees: React.FC<Props> = ({ user }) => {
                 }
             } catch (err) {
                 console.error(err);
-                alert('فشل في حذف البيانات');
+                appAlert('فشل في حذف البيانات');
             }
         }
     };
@@ -202,6 +227,15 @@ const Employees: React.FC<Props> = ({ user }) => {
         if (!selectedNameFilter) return true;
         return p.fullName?.trim() === selectedNameFilter;
     });
+
+    useEffect(() => {
+        setVisibleProfilesCount(30);
+    }, [selectedNameFilter]);
+
+    const visibleProfiles = useMemo(
+        () => filteredProfiles.slice(0, visibleProfilesCount),
+        [filteredProfiles, visibleProfilesCount]
+    );
 
     const toggleSelectEmployee = (id: string) => {
         setSelectedEmployeeIds(prev => 
@@ -219,7 +253,6 @@ const Employees: React.FC<Props> = ({ user }) => {
     };
 
     const handleExportEmployeesPDF = async () => {
-        if (!employeesPrintContainerRef.current) return;
         const targetEmployees = selectedEmployeeIds.length > 0
             ? filteredProfiles.filter(p => selectedEmployeeIds.includes(p.id!))
             : filteredProfiles;
@@ -230,47 +263,52 @@ const Employees: React.FC<Props> = ({ user }) => {
         }
 
         setIsExportingPDF(true);
+        setPdfProgress(true, 'جاري تجهيز كشف بيانات الموظفين...', 25);
         try {
-            const container = employeesPrintContainerRef.current;
-            container.style.display = 'block';
-            await new Promise(r => setTimeout(r, 200));
-
-            const canvas = await html2canvas(container, {
-                scale: 2,
-                useCORS: true,
-                backgroundColor: '#ffffff',
-                logging: false,
-                windowWidth: 1200
-            });
-
-            container.style.display = 'none';
-
-            const imgData = canvas.toDataURL('image/jpeg', 0.98);
-            const pdf = new jsPDF('p', 'mm', 'a4');
-            const pdfWidth = pdf.internal.pageSize.getWidth();
-            const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
-            const pageHeight = pdf.internal.pageSize.getHeight();
-            let position = 0;
-
-            if (pdfHeight > pageHeight) {
-                let heightLeft = pdfHeight;
-                while (heightLeft > 0) {
-                    pdf.addImage(imgData, 'JPEG', 0, position, pdfWidth, pdfHeight);
-                    heightLeft -= pageHeight;
-                    position -= pageHeight;
-                    if (heightLeft > 0) pdf.addPage();
-                }
-            } else {
-                pdf.addImage(imgData, 'JPEG', 0, 0, pdfWidth, pdfHeight);
-            }
+            const bodyRows = targetEmployees.map((emp, idx) => ({
+                cells: [
+                    { text: idx + 1, bold: true },
+                    {
+                        lines: emp.accountUsername
+                            ? [emp.fullName || 'غير مسجل', `@${emp.accountUsername}`]
+                            : [emp.fullName || 'غير مسجل'],
+                        align: 'right' as const,
+                        bold: true,
+                    },
+                    { text: emp.nationalId || '-', bold: true, dir: 'ltr' as const },
+                    { text: emp.hireDate || '-', bold: true, color: '#92400e', dir: 'ltr' as const },
+                    { text: emp.wallet || '-', bold: true, dir: 'ltr' as const },
+                    { text: emp.instapay || '-', bold: true, color: '#6b21a8', dir: 'ltr' as const },
+                ],
+            }));
 
             const dateStr = new Date().toISOString().split('T')[0];
-            pdf.save(`كشف_بيانات_الموظفين_${dateStr}.pdf`);
+            await exportHtmlReportToPdf({
+                filename: `كشف_بيانات_الموظفين_${dateStr}.pdf`,
+                orientation: 'l',
+                reportLabel: 'بيانات الموظفين',
+                sections: [
+                    {
+                        title: 'كشف بيانات الموظفين',
+                        subtitle: 'أرقام البطاقات القومية - المحافظ الإلكترونية - حسابات إنستا باي (InstaPay)',
+                        metaRight: [`عدد الموظفين: ${targetEmployees.length}`],
+                        metaLeft: [
+                            `تاريخ الإصدار: ${new Date().toLocaleDateString('ar-EG', { year: 'numeric', month: 'long', day: 'numeric' })}`,
+                        ],
+                        accentColor: '#1e3a8a',
+                        headerBg: '#1e3a8a',
+                        columnWidths: ['6%', '24%', '20%', '14%', '18%', '18%'],
+                        headRows: [['#', 'اسم الموظف', 'الرقم القومي (البطاقة)', 'تاريخ التعيين', 'رقم المحفظة', 'حساب إنستا باي (InstaPay)']],
+                        bodyRows,
+                    },
+                ],
+            });
             showToast('تم تصدير ملف PDF بنجاح');
         } catch (err) {
             console.error('Error exporting PDF:', err);
             showToast('حدث خطأ أثناء تصدير ملف PDF');
         } finally {
+            setPdfProgress(false);
             setIsExportingPDF(false);
         }
     };
@@ -394,7 +432,7 @@ const Employees: React.FC<Props> = ({ user }) => {
                         {selectedNameFilter ? 'لا توجد بيانات لهذا الموظف' : 'لم يتم تسجيل أي بيانات موظفين بعد، اضغط على زر "أضف موظف" للبدء'}
                     </div>
                 ) : (
-                    filteredProfiles.map((emp, index) => {
+                    visibleProfiles.map((emp, index) => {
                         const isExpanded = expandedProfileId === (emp.id || String(index));
                         return (
                             <div 
@@ -499,6 +537,35 @@ const Employees: React.FC<Props> = ({ user }) => {
                                             )}
                                         </div>
 
+                                        {/* 2. تاريخ التعيين */}
+                                        <div 
+                                            onClick={e => e.stopPropagation()}
+                                            className="bg-gray-900 border border-white/10 p-2.5 rounded-xl flex items-center justify-between gap-2 w-full"
+                                        >
+                                            <div className="min-w-0 flex-1">
+                                                <div className="text-[10px] text-gray-400 font-bold mb-0.5 flex items-center gap-1">
+                                                    <Calendar size={12} className="text-amber-400 shrink-0" />
+                                                    <span>تاريخ التعيين:</span>
+                                                </div>
+                                                <div className="font-mono text-xs text-amber-200 font-bold truncate">
+                                                    {emp.hireDate || <span className="opacity-30 italic font-normal text-[11px]">غير مسجل</span>}
+                                                </div>
+                                            </div>
+                                            {emp.hireDate && (
+                                                <button
+                                                    onClick={() => handleCopy(emp.hireDate!, `mob-hd-${emp.id}`)}
+                                                    className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center gap-1 shrink-0 transition ${
+                                                        copiedKey === `mob-hd-${emp.id}`
+                                                            ? 'bg-emerald-600 text-white border-emerald-500'
+                                                            : 'bg-amber-600/20 hover:bg-amber-600 text-amber-300 hover:text-white border-amber-500/40'
+                                                    }`}
+                                                >
+                                                    {copiedKey === `mob-hd-${emp.id}` ? <Check size={13} /> : <Copy size={13} />}
+                                                    <span>نسخ</span>
+                                                </button>
+                                            )}
+                                        </div>
+
                                         {/* 2. المحفظة */}
                                         <div 
                                             onClick={e => e.stopPropagation()}
@@ -562,6 +629,17 @@ const Employees: React.FC<Props> = ({ user }) => {
                         );
                     })
                 )}
+                {filteredProfiles.length > visibleProfilesCount && (
+                    <div className="flex justify-center pt-2">
+                        <button
+                            type="button"
+                            onClick={() => setVisibleProfilesCount(c => c + 30)}
+                            className="px-5 py-2 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/30 font-bold text-xs transition cursor-pointer"
+                        >
+                            عرض المزيد ({filteredProfiles.length - visibleProfilesCount} متبقي)
+                        </button>
+                    </div>
+                )}
             </div>
 
             {/* نسخة سطح المكتب (Desktop Table View) */}
@@ -592,6 +670,7 @@ const Employees: React.FC<Props> = ({ user }) => {
                                 <th className="p-4 w-12 text-center">#</th>
                                 <th className="p-4">الاسم (اضغط لعرض البيانات)</th>
                                 <th className="p-4">رقم البطاقة</th>
+                                <th className="p-4">تاريخ التعيين</th>
                                 <th className="p-4">المحفظة</th>
                                 <th className="p-4">إنستا باي</th>
                                 <th className="p-4 w-24 text-center">إجراءات</th>
@@ -600,12 +679,12 @@ const Employees: React.FC<Props> = ({ user }) => {
                         <tbody className="divide-y divide-white/5 text-gray-200">
                             {filteredProfiles.length === 0 ? (
                                 <tr>
-                                    <td colSpan={7} className="p-12 text-center text-gray-500 italic">
+                                    <td colSpan={8} className="p-12 text-center text-gray-500 italic">
                                         {selectedNameFilter ? 'لا توجد بيانات لهذا الموظف' : 'لم يتم تسجيل أي بيانات موظفين بعد، اضغط على زر "أضف موظف" للبدء'}
                                     </td>
                                 </tr>
                             ) : (
-                                filteredProfiles.map((emp, index) => {
+                                visibleProfiles.map((emp, index) => {
                                     const isExpanded = expandedProfileId === emp.id;
                                     return (
                                         <React.Fragment key={emp.id || index}>
@@ -671,6 +750,13 @@ const Employees: React.FC<Props> = ({ user }) => {
                                                             </button>
                                                         )}
                                                     </div>
+                                                </td>
+
+                                                {/* Hire Date */}
+                                                <td className="p-4">
+                                                    <span className="font-mono text-amber-200 font-bold">
+                                                        {emp.hireDate || <span className="opacity-30 italic text-gray-400 font-normal">غير مسجل</span>}
+                                                    </span>
                                                 </td>
 
                                                 {/* Wallet with Copy */}
@@ -753,7 +839,7 @@ const Employees: React.FC<Props> = ({ user }) => {
                                             {/* Dropdown / Collapsible Details when clicking on the Name */}
                                             {isExpanded && (
                                                 <tr className="bg-gradient-to-r from-blue-950/40 via-gray-900/80 to-purple-950/30 border-y border-blue-500/30">
-                                                    <td colSpan={7} className="p-4 md:p-6">
+                                                    <td colSpan={8} className="p-4 md:p-6">
                                                         <div 
                                                             onClick={() => setExpandedProfileId(null)}
                                                             className="cursor-pointer bg-gray-900/90 border border-blue-500/40 rounded-2xl p-5 shadow-2xl relative space-y-4 hover:border-blue-400 transition"
@@ -783,7 +869,7 @@ const Employees: React.FC<Props> = ({ user }) => {
                                                                 </button>
                                                             </div>
 
-                                                            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                                                            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-3">
                                                                 {/* رقم البطاقة */}
                                                                 <div 
                                                                     onClick={(e) => e.stopPropagation()} 
@@ -808,6 +894,35 @@ const Employees: React.FC<Props> = ({ user }) => {
                                                                             }`}
                                                                         >
                                                                             {copiedKey === `exp-nid-${emp.id}` ? <Check size={14} /> : <Copy size={14} />}
+                                                                            <span>نسخ</span>
+                                                                        </button>
+                                                                    )}
+                                                                </div>
+
+                                                                {/* تاريخ التعيين */}
+                                                                <div 
+                                                                    onClick={(e) => e.stopPropagation()} 
+                                                                    className="bg-black/40 border border-white/10 p-3.5 rounded-xl flex items-center justify-between gap-3"
+                                                                >
+                                                                    <div className="min-w-0">
+                                                                        <div className="text-[10px] text-gray-400 font-bold mb-1 flex items-center gap-1">
+                                                                            <Calendar size={13} className="text-amber-400" />
+                                                                            تاريخ التعيين:
+                                                                        </div>
+                                                                        <div className="font-mono text-sm text-amber-200 font-bold truncate">
+                                                                            {emp.hireDate || <span className="opacity-40 italic text-xs font-normal text-gray-400">غير مسجل</span>}
+                                                                        </div>
+                                                                    </div>
+                                                                    {emp.hireDate && (
+                                                                        <button
+                                                                            onClick={() => handleCopy(emp.hireDate!, `exp-hd-${emp.id}`)}
+                                                                            className={`px-3 py-1.5 rounded-lg border text-xs font-bold flex items-center gap-1.5 transition ${
+                                                                                copiedKey === `exp-hd-${emp.id}`
+                                                                                    ? 'bg-emerald-600 text-white border-emerald-500'
+                                                                                    : 'bg-amber-600/20 hover:bg-amber-600 text-amber-300 hover:text-white border-amber-500/40'
+                                                                            }`}
+                                                                        >
+                                                                            {copiedKey === `exp-hd-${emp.id}` ? <Check size={14} /> : <Copy size={14} />}
                                                                             <span>نسخ</span>
                                                                         </button>
                                                                     )}
@@ -882,6 +997,17 @@ const Employees: React.FC<Props> = ({ user }) => {
                         </tbody>
                     </table>
                 </div>
+                {filteredProfiles.length > visibleProfilesCount && (
+                    <div className="p-4 border-t border-white/10 flex justify-center">
+                        <button
+                            type="button"
+                            onClick={() => setVisibleProfilesCount(c => c + 30)}
+                            className="px-5 py-2 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/30 font-bold text-xs transition cursor-pointer"
+                        >
+                            عرض المزيد ({filteredProfiles.length - visibleProfilesCount} متبقي)
+                        </button>
+                    </div>
+                )}
             </div>
 
             {/* Modal: Add / Edit Employee Popup */}
@@ -1000,6 +1126,34 @@ const Employees: React.FC<Props> = ({ user }) => {
                                 </div>
                             </div>
 
+                            {/* 2.5 تاريخ التعيين + زر نسخ */}
+                            <div>
+                                <label className="block text-xs font-bold text-gray-300 mb-1">
+                                    تاريخ التعيين
+                                </label>
+                                <div className="flex items-center gap-2">
+                                    <input
+                                        type="date"
+                                        value={hireDate}
+                                        onChange={e => setHireDate(e.target.value)}
+                                        className="flex-1 min-w-0 min-h-[44px] bg-gray-800 text-white border border-white/15 rounded-2xl p-2.5 sm:p-3 text-base sm:text-xs focus:outline-none focus:border-blue-500 transition shadow-inner font-mono font-bold"
+                                    />
+                                    <button
+                                        type="button"
+                                        onClick={() => handleCopy(hireDate, 'modal-hiredate')}
+                                        title="نسخ تاريخ التعيين"
+                                        className={`min-h-[44px] px-3 py-2.5 sm:py-3 rounded-2xl border text-xs font-bold flex items-center gap-1 transition shrink-0 ${
+                                            copiedKey === 'modal-hiredate'
+                                                ? 'bg-emerald-600 text-white border-emerald-500'
+                                                : 'bg-white/10 hover:bg-white/20 text-gray-200 border-white/10'
+                                        }`}
+                                    >
+                                        {copiedKey === 'modal-hiredate' ? <Check size={16} /> : <Copy size={16} />}
+                                        <span className="hidden sm:inline">نسخ</span>
+                                    </button>
+                                </div>
+                            </div>
+
                             {/* 3. المحفظة + زر نسخ */}
                             <div>
                                 <label className="block text-xs font-bold text-gray-300 mb-1">
@@ -1071,6 +1225,7 @@ const Employees: React.FC<Props> = ({ user }) => {
                                     onClick={() => {
                                         setFullName('');
                                         setNationalId('');
+                                        setHireDate('');
                                         setWallet('');
                                         setInstapay('');
                                     }}
@@ -1121,9 +1276,10 @@ const Employees: React.FC<Props> = ({ user }) => {
                     <thead>
                         <tr style={{ backgroundColor: '#1e3a8a', color: '#ffffff' }}>
                             <th style={{ padding: '10px 8px', border: '1px solid #1e40af', width: '40px', textAlign: 'center' }}>#</th>
-                            <th style={{ padding: '10px 8px', border: '1px solid #1e40af', width: '220px' }}>اسم الموظف</th>
-                            <th style={{ padding: '10px 8px', border: '1px solid #1e40af', width: '180px', textAlign: 'center' }}>الرقم القومي (البطاقة)</th>
-                            <th style={{ padding: '10px 8px', border: '1px solid #1e40af', width: '180px', textAlign: 'center' }}>رقم المحفظة</th>
+                            <th style={{ padding: '10px 8px', border: '1px solid #1e40af', width: '210px' }}>اسم الموظف</th>
+                            <th style={{ padding: '10px 8px', border: '1px solid #1e40af', width: '165px', textAlign: 'center' }}>الرقم القومي (البطاقة)</th>
+                            <th style={{ padding: '10px 8px', border: '1px solid #1e40af', width: '115px', textAlign: 'center' }}>تاريخ التعيين</th>
+                            <th style={{ padding: '10px 8px', border: '1px solid #1e40af', width: '160px', textAlign: 'center' }}>رقم المحفظة</th>
                             <th style={{ padding: '10px 8px', border: '1px solid #1e40af', textAlign: 'center' }}>حساب إنستا باي (InstaPay)</th>
                         </tr>
                     </thead>
@@ -1142,6 +1298,9 @@ const Employees: React.FC<Props> = ({ user }) => {
                                 </td>
                                 <td style={{ padding: '8px', border: '1px solid #e5e7eb', textAlign: 'center', fontFamily: 'monospace', fontWeight: 'bold' }}>
                                     {emp.nationalId || '-'}
+                                </td>
+                                <td style={{ padding: '8px', border: '1px solid #e5e7eb', textAlign: 'center', fontFamily: 'monospace', fontWeight: 'bold', color: '#92400e' }}>
+                                    {emp.hireDate || '-'}
                                 </td>
                                 <td style={{ padding: '8px', border: '1px solid #e5e7eb', textAlign: 'center', fontFamily: 'monospace', fontWeight: 'bold' }}>
                                     {emp.wallet || '-'}
@@ -1163,4 +1322,4 @@ const Employees: React.FC<Props> = ({ user }) => {
     );
 };
 
-export default Employees;
+export default React.memo(Employees);

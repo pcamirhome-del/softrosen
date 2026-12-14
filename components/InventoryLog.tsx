@@ -1,11 +1,13 @@
 import { onCachedValue, optimisticMergeChild, removeCachedChild } from "../firebaseCache";
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { db } from '../firebase';
 import { ref, remove, update } from "firebase/database";
 import { User, InventoryRecord } from '../types';
 import { exportToCSV } from '../utils';
 import { FileSpreadsheet, Trash2, Edit, Save, X, Calendar, User as UserIcon } from 'lucide-react';
+import { appAlert, appConfirm } from '../utils/dialog';
+import { useModalBodyLock } from '../utils/modalLock';
 
 interface Props {
     user: User;
@@ -17,6 +19,10 @@ const InventoryLog: React.FC<Props> = ({ user, markets, theme }) => {
     const [logs, setLogs] = useState<InventoryRecord[]>([]);
     const [selectedMarket, setSelectedMarket] = useState('');
     const [editingLog, setEditingLog] = useState<InventoryRecord | null>(null);
+    const [visibleCount, setVisibleCount] = useState(30);
+    const loadMoreRef = useRef<HTMLDivElement>(null);
+
+    useModalBodyLock(Boolean(editingLog));
 
     useEffect(() => {
         const invRef = ref(db, 'inventory');
@@ -33,10 +39,30 @@ const InventoryLog: React.FC<Props> = ({ user, markets, theme }) => {
         return () => unsub();
     }, [user]);
 
-    const filteredLogs = selectedMarket ? logs.filter(l => l.market === selectedMarket) : logs;
+    const filteredLogs = useMemo(() => (selectedMarket ? logs.filter(l => l.market === selectedMarket) : logs), [logs, selectedMarket]);
+
+    useEffect(() => {
+        setVisibleCount(30);
+    }, [selectedMarket]);
+
+    const visibleLogs = useMemo(() => filteredLogs.slice(0, visibleCount), [filteredLogs, visibleCount]);
+    const hasMore = filteredLogs.length > visibleCount;
+
+    useEffect(() => {
+        if (!hasMore) return;
+        const el = loadMoreRef.current;
+        if (!el || typeof IntersectionObserver === 'undefined') return;
+        const obs = new IntersectionObserver(entries => {
+            if (entries[0]?.isIntersecting) {
+                setVisibleCount(prev => prev + 30);
+            }
+        }, { rootMargin: '250px' });
+        obs.observe(el);
+        return () => obs.disconnect();
+    }, [hasMore]);
 
     const handleDelete = async (id: string) => {
-        if(confirm("هل أنت متأكد من حذف هذا السجل؟")) {
+        if(await appConfirm("هل أنت متأكد من حذف هذا السجل؟")) {
             setLogs(prev => prev.filter(l => l.id !== id));
             removeCachedChild('inventory', id);
             remove(ref(db, `inventory/${id}`)).catch(e => console.error(e));
@@ -51,7 +77,7 @@ const InventoryLog: React.FC<Props> = ({ user, markets, theme }) => {
         optimisticMergeChild('inventory', logId, { items: nextItems });
         setEditingLog(null);
         update(ref(db, `inventory/${logId}`), { items: nextItems }).catch(e => console.error(e));
-        alert("تم تحديث المخزون");
+        appAlert("تم تحديث المخزون");
     };
 
     return (
@@ -68,7 +94,7 @@ const InventoryLog: React.FC<Props> = ({ user, markets, theme }) => {
             </div>
 
             <div className="space-y-4">
-                {filteredLogs.map((log) => (
+                {visibleLogs.map((log) => (
                     <div key={log.id} className="p-5 rounded-3xl border bg-gray-800 border-white/10 text-white shadow-xl">
                         <div className="flex justify-between items-start mb-4 border-b border-white/5 pb-3">
                             <div>
@@ -95,6 +121,17 @@ const InventoryLog: React.FC<Props> = ({ user, markets, theme }) => {
                         </div>
                     </div>
                 ))}
+                {hasMore && (
+                    <div ref={loadMoreRef} className="py-3 flex justify-center">
+                        <button
+                            type="button"
+                            onClick={() => setVisibleCount(prev => prev + 30)}
+                            className="px-6 py-2.5 rounded-2xl bg-blue-600/25 hover:bg-blue-600/40 text-blue-300 border border-blue-500/30 font-bold text-xs sm:text-sm transition cursor-pointer"
+                        >
+                            عرض المزيد ({filteredLogs.length - visibleCount} متبقي)
+                        </button>
+                    </div>
+                )}
             </div>
 
             {editingLog && (
@@ -126,4 +163,4 @@ const InventoryLog: React.FC<Props> = ({ user, markets, theme }) => {
     );
 };
 
-export default InventoryLog;
+export default React.memo(InventoryLog);

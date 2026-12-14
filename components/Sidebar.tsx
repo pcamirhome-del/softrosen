@@ -1,6 +1,6 @@
 import { onCachedValue } from "../firebaseCache";
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { db } from '../firebase';
 import { ref, onValue, set } from "firebase/database";
 import { User, AppSettings } from '../types';
@@ -10,6 +10,7 @@ import {
     Users, Circle, BookOpen, MessageSquareQuote, UserCheck,
     Move, Save, ChevronUp, ChevronDown, GripVertical, PhoneCall, X
 } from 'lucide-react';
+import { appAlert } from '../utils/dialog';
 
 interface SidebarProps {
     currentView: string;
@@ -19,22 +20,61 @@ interface SidebarProps {
     containerClass: string;
     settings: AppSettings;
     onClose?: () => void;
+    pendingDeviceRequestsCount?: number;
 }
 
 interface UserStatus {
     username: string;
     name: string;
     online: boolean;
+    lastSeen: number;
+    connectedAt?: number;
 }
 
-const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, containerClass, settings, onClose }) => {
-    const [onlineUsers, setOnlineUsers] = useState<UserStatus[]>([]);
+const normalizePresenceName = (val: string): string =>
+    (val || '')
+        .trim()
+        .toLowerCase()
+        .replace(/[أإآ]/g, 'ا')
+        .replace(/ة/g, 'ه')
+        .replace(/ى/g, 'ي')
+        .replace(/\s+/g, ' ');
+
+const formatPresenceDuration = (sinceTs: number, nowTs: number, isOnline: boolean): string => {
+    if (!sinceTs || isNaN(sinceTs) || sinceTs <= 0) {
+        return isOnline ? 'متصل الآن' : '';
+    }
+    const diffMs = Math.max(0, nowTs - sinceTs);
+    const totalMinutes = Math.floor(diffMs / 60000);
+    const totalHours = Math.floor(totalMinutes / 60);
+    const days = Math.floor(totalHours / 24);
+    const remHours = totalHours % 24;
+    const remMinutes = totalMinutes % 60;
+    const prefix = isOnline ? 'متصل منذ ' : 'منذ ';
+
+    if (days > 0) {
+        const dayWord = days === 1 ? 'يوم' : days === 2 ? 'يومين' : days <= 10 ? 'أيام' : 'يوم';
+        return remHours > 0 ? `${prefix}${days} ${dayWord} و ${remHours} س` : `${prefix}${days} ${dayWord}`;
+    }
+    if (totalHours > 0) {
+        return remMinutes > 0 ? `${prefix}${totalHours} س و ${remMinutes} د` : `${prefix}${totalHours} ساعة`;
+    }
+    if (totalMinutes > 0) {
+        return `${prefix}${totalMinutes} د`;
+    }
+    return isOnline ? 'متصل الآن' : 'منذ لحظات';
+};
+
+const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, containerClass, settings, onClose, pendingDeviceRequestsCount = 0 }) => {
+    const [statusMap, setStatusMap] = useState<Record<string, any>>({});
+    const [registeredUsersMap, setRegisteredUsersMap] = useState<Record<string, User>>({});
+    const [usersLoaded, setUsersLoaded] = useState<boolean>(false);
+    const [nowTick, setNowTick] = useState<number>(() => Date.now());
     const [itemsOrder, setItemsOrder] = useState<string[]>([]);
     const [isReordering, setIsReordering] = useState<boolean>(false);
     const [hasReorderChanges, setHasReorderChanges] = useState<boolean>(false);
     const [isSavingOrder, setIsSavingOrder] = useState<boolean>(false);
     const [draggedIndex, setDraggedIndex] = useState<number | null>(null);
-    const [hoveredItemId, setHoveredItemId] = useState<string | null>(null);
 
     const defaultItems = [
         { id: 'sales', label: 'المبيعات اليومية', icon: ShoppingCart, permissionKey: 'showDailySales' },
@@ -78,42 +118,107 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, co
     }, []);
 
     useEffect(() => {
-        if (user.role === 'admin') {
-            const statusRef = ref(db, 'status');
-            const unsubscribe = onCachedValue(statusRef, 'status', (snapshot) => {
-                if (snapshot.exists()) {
-                    const data = snapshot.val();
-                    const list: UserStatus[] = Object.keys(data).map(key => ({
-                        username: data[key].username || key,
-                        name: data[key].name || key,
-                        online: data[key].online || false
-                    }));
-                    
-                    const sortedList = list.sort((a, b) => {
-                        if (a.online === b.online) {
-                            return a.name.localeCompare(b.name, 'ar');
-                        }
-                        return a.online ? -1 : 1;
-                    });
-                    
-                    setOnlineUsers(sortedList);
-                } else {
-                    setOnlineUsers([]);
-                }
-            });
-            return () => unsubscribe();
-        }
+        if (user.role !== 'admin') return;
+        const statusRef = ref(db, 'status');
+        const usersRef = ref(db, 'users');
+
+        const unsubStatus = onCachedValue(statusRef, 'status', (snapshot) => {
+            setStatusMap(snapshot.exists() ? (snapshot.val() || {}) : {});
+        });
+
+        const unsubUsers = onCachedValue(usersRef, 'users', (snapshot) => {
+            setRegisteredUsersMap(snapshot.exists() ? (snapshot.val() || {}) : {});
+            setUsersLoaded(true);
+        });
+
+        const intervalId = window.setInterval(() => {
+            setNowTick(Date.now());
+        }, 60000);
+
+        return () => {
+            unsubStatus();
+            unsubUsers();
+            window.clearInterval(intervalId);
+        };
     }, [user.role]);
 
-    const sortedAllItems = [...defaultItems].sort((a, b) => {
+    const onlineUsers = useMemo<UserStatus[]>(() => {
+        if (user.role !== 'admin' || !usersLoaded) return [];
+
+        const bySafeKey = new Map<string, User>();
+        const byLowerUsername = new Map<string, User>();
+
+        (Object.values(registeredUsersMap) as User[]).forEach((u) => {
+            if (!u || typeof u !== 'object' || u.isArchived) return;
+            const uname = String(u.username || '').trim();
+            if (!uname) return;
+            const safeKey = uname.replace(/[.#$/[\]]/g, '_');
+            bySafeKey.set(safeKey, u);
+            byLowerUsername.set(uname.toLowerCase(), u);
+        });
+
+        const dedupByName = new Map<string, UserStatus>();
+
+        Object.keys(statusMap).forEach((key) => {
+            const entry = statusMap[key];
+            if (!entry || typeof entry !== 'object') return;
+
+            const rawUsername = String(entry.username || key).trim();
+            const safeRawKey = rawUsername.replace(/[.#$/[\]]/g, '_');
+
+            const matchedUser =
+                bySafeKey.get(key) ||
+                bySafeKey.get(safeRawKey) ||
+                byLowerUsername.get(rawUsername.toLowerCase()) ||
+                byLowerUsername.get(key.toLowerCase());
+
+            // إظهار من لهم حساب مسجل فعلي فقط (باستثناء حساب المدير الأساسي admin عند الحاجة)
+            const isSystemAdmin =
+                rawUsername.toLowerCase() === 'admin' || key.toLowerCase() === 'admin';
+            if (!matchedUser && !isSystemAdmin) return;
+
+            const displayName = (matchedUser?.name || entry.name || rawUsername).trim();
+            const normName = normalizePresenceName(displayName);
+
+            // إخفاء أحمد (احمد) وأي أسماء غير صالحة
+            if (!normName || normName === 'احمد' || normName === 'ahmed') return;
+
+            const candidate: UserStatus = {
+                username: matchedUser?.username || rawUsername,
+                name: displayName,
+                online: Boolean(entry.online),
+                lastSeen: Number(entry.lastSeen) || 0,
+                connectedAt: Number(entry.connectedAt) || undefined
+            };
+
+            const existing = dedupByName.get(normName);
+            if (!existing) {
+                dedupByName.set(normName, candidate);
+            } else {
+                const candidatePriority = (candidate.online ? 1 : 0) - (existing.online ? 1 : 0);
+                if (candidatePriority > 0 || (candidatePriority === 0 && candidate.lastSeen > existing.lastSeen)) {
+                    dedupByName.set(normName, candidate);
+                }
+            }
+        });
+
+        return Array.from(dedupByName.values()).sort((a, b) => {
+            if (a.online === b.online) {
+                return a.name.localeCompare(b.name, 'ar');
+            }
+            return a.online ? -1 : 1;
+        });
+    }, [user.role, usersLoaded, statusMap, registeredUsersMap]);
+
+    const sortedAllItems = useMemo(() => [...defaultItems].sort((a, b) => {
         const posA = itemsOrder.indexOf(a.id);
         const posB = itemsOrder.indexOf(b.id);
         const effectiveA = posA === -1 ? 999 : posA;
         const effectiveB = posB === -1 ? 999 : posB;
         return effectiveA - effectiveB;
-    });
+    }), [itemsOrder]);
 
-    const menuItems = sortedAllItems.filter(item => {
+    const menuItems = useMemo(() => sortedAllItems.filter(item => {
         if (user.role === 'admin') return true;
         const perms = (user.permissions || {}) as any;
         const pKey = item.permissionKey;
@@ -127,7 +232,7 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, co
             return false;
         }
         return true;
-    });
+    }), [sortedAllItems, user.role, user.permissions]);
 
     const moveMenuItem = (fromIdx: number, toIdx: number) => {
         if (toIdx < 0 || toIdx >= menuItems.length) return;
@@ -174,38 +279,30 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, co
             localStorage.setItem('softrose_sidebar_order', JSON.stringify(itemsOrder));
             setHasReorderChanges(false);
             setIsReordering(false);
-            alert('تم حفظ ترتيب القائمة الجانبية بنجاح!');
+            appAlert('تم حفظ ترتيب القائمة الجانبية بنجاح!');
         } catch (err) {
             console.error('Failed to save sidebar order', err);
-            alert('حدث خطأ أثناء حفظ الترتيب');
+            appAlert('حدث خطأ أثناء حفظ الترتيب');
         } finally {
             setIsSavingOrder(false);
         }
     };
 
-    const getButtonClass = (itemId: string, isActive: boolean) => {
-        const isHovered = hoveredItemId === itemId;
-        const isAnyHovered = hoveredItemId !== null;
-
-        // تعديل المسافات بين الاختيارات على الهاتف لتكون أكثر راحة وانسيابية (py-2 md:py-3.5 و gap-3 md:gap-4)
-        let classes = "w-full flex items-center gap-3 md:gap-4 px-3 md:px-4 py-2 md:py-3.5 rounded-xl transition-all duration-200 font-bold mb-0.5 md:mb-1 border ";
-        
-        if (isHovered) {
-            // الخانة التي يمر عليها الماوس تحديداً: إضاءة الحواف بلون أبيض
-            classes += "border-white shadow-[0_0_15px_rgba(255,255,255,0.7)] text-white " + 
-                       (isActive ? "bg-blue-600/90" : "bg-white/10 backdrop-blur-md");
-        } else if (isActive && !isAnyHovered) {
-            // عند عدم مرور الماوس على أي خانة، تظهر الخانة النشطة بتوهجها المعتاد
-            classes += "bg-blue-600/80 text-white border-blue-400/50 shadow-[0_0_15px_rgba(59,130,246,0.4)] backdrop-blur-md";
-        } else if (isActive && isAnyHovered) {
-            // عند مرور الماوس على خانة أخرى، تنطفئ إضاءة الخانة النشطة حتى لا تضيء أي خانة أخرى
-            classes += "border-transparent bg-blue-900/40 text-blue-200/80 shadow-none";
-        } else {
-            // باقي الخانات العادية غير المضاءة
-            classes += "border-transparent text-gray-300 shadow-none";
+    const getButtonClass = (isActive: boolean) => {
+        const base = "w-full flex items-center gap-3 md:gap-4 px-3 md:px-4 py-2 md:py-3.5 rounded-xl transition-all duration-200 font-bold mb-0.5 md:mb-1 border ";
+        if (isActive) {
+            return (
+                base +
+                "bg-blue-600/80 text-white border-blue-400/50 shadow-[0_0_15px_rgba(59,130,246,0.4)] " +
+                "group-hover/nav:bg-blue-900/40 group-hover/nav:border-transparent group-hover/nav:text-blue-200/80 group-hover/nav:shadow-none " +
+                "hover:!border-white hover:!shadow-[0_0_15px_rgba(255,255,255,0.7)] hover:!bg-blue-600/90 hover:!text-white"
+            );
         }
-        
-        return classes;
+        return (
+            base +
+            "border-transparent text-gray-300 shadow-none " +
+            "hover:border-white hover:shadow-[0_0_15px_rgba(255,255,255,0.7)] hover:bg-white/10 hover:text-white"
+        );
     };
 
     return (
@@ -229,8 +326,7 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, co
             
             {/* حذف المسطرة الطولية مع الحفاظ على التمرير السلس */}
             <nav 
-                onMouseLeave={() => setHoveredItemId(null)}
-                className="flex-1 flex flex-col gap-0.5 md:gap-1 overflow-y-auto no-scrollbar [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
+                className="group/nav flex-1 flex flex-col gap-0.5 md:gap-1 overflow-y-auto no-scrollbar [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden"
             >
                 {menuItems.map((item, idx) => (
                     <div
@@ -243,19 +339,25 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, co
                     >
                         <button
                             type="button"
-                            onMouseEnter={() => setHoveredItemId(item.id)}
-                            onMouseLeave={() => setHoveredItemId(null)}
                             onClick={() => {
                                 if (!isReordering) {
                                     setView(item.id);
                                 }
                             }}
-                            className={`${getButtonClass(item.id, currentView === item.id)} ${
+                            className={`${getButtonClass(currentView === item.id)} ${
                                 isReordering ? 'border-2 border-dashed border-amber-500/40 bg-amber-500/5' : ''
                             } flex-1`}
                         >
                             <item.icon size={20} strokeWidth={2.5} className="shrink-0" />
                             <span className="text-sm truncate">{item.label}</span>
+                            {item.id === 'settings' && user.role === 'admin' && pendingDeviceRequestsCount > 0 && (
+                                <span
+                                    className="mr-auto px-2 py-0.5 text-[11px] font-black rounded-full bg-red-600 text-white shadow-[0_0_10px_rgba(239,68,68,0.85)] animate-pulse shrink-0"
+                                    title="طلبات إضافة هاتف جديد معلقة"
+                                >
+                                    {pendingDeviceRequestsCount}
+                                </span>
+                            )}
                         </button>
 
                         {/* أدوات التحريك لأعلى وأسفل وسحب أثناء وضع الترتيب */}
@@ -319,25 +421,39 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, co
                 )}
 
                 {user.role === 'admin' && (
-                    <div className="mt-10 border-t pt-6 border-white/10">
-                        <div className="flex items-center gap-2 mb-4 px-2 text-[10px] font-bold uppercase opacity-50">
-                            <Users size={14} />
-                            <span>المتواجدون حالياً</span>
+                    <div className="mt-8 border-t pt-5 border-white/10">
+                        <div className="flex items-center justify-between gap-2 mb-3 px-2 text-[10px] font-bold uppercase opacity-60">
+                            <div className="flex items-center gap-2">
+                                <Users size={14} />
+                                <span>المتواجدون حالياً</span>
+                            </div>
+                            <span className="text-blue-300 font-black">{onlineUsers.length}</span>
                         </div>
-                        <div className="space-y-2 max-h-60 overflow-y-auto no-scrollbar [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden">
+                        <div className="space-y-1.5">
                             {onlineUsers.length === 0 ? (
                                 <div className="text-[10px] opacity-40 italic px-2">لا يوجد مستخدمون نشطون</div>
-                            ) : onlineUsers.map((u) => (
-                                <div key={u.username} className="flex items-center justify-between px-3 py-2 rounded-xl bg-slate-900/50 border border-blue-500/20 transition-all duration-300 hover:border-blue-500/40">
-                                    <span className="text-xs font-bold truncate flex-1 opacity-90 text-white">
-                                        {u.name}
-                                    </span>
-                                    <div 
-                                        className={`w-2.5 h-2.5 rounded-full ${u.online ? 'bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.7)]' : 'bg-gray-600'}`} 
-                                        title={u.online ? "متصل" : "غير متصل"} 
-                                    />
-                                </div>
-                            ))}
+                            ) : onlineUsers.map((u) => {
+                                const sinceTs = u.online ? (u.connectedAt || u.lastSeen) : u.lastSeen;
+                                const durationLabel = formatPresenceDuration(sinceTs, nowTick, u.online);
+                                return (
+                                    <div key={u.username} className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl bg-slate-900/50 border border-blue-500/20 transition-all duration-300 hover:border-blue-500/40 min-w-0">
+                                        <span className="text-xs font-bold truncate min-w-0 flex-1 opacity-95 text-white">
+                                            {u.name}
+                                        </span>
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                            {durationLabel && (
+                                                <span className={`text-[10px] font-bold whitespace-nowrap ${u.online ? 'text-emerald-300/90' : 'text-gray-400'}`}>
+                                                    {durationLabel}
+                                                </span>
+                                            )}
+                                            <div 
+                                                className={`w-2.5 h-2.5 rounded-full shrink-0 ${u.online ? 'bg-emerald-400 shadow-[0_0_10px_rgba(52,211,153,0.7)]' : 'bg-gray-600'}`} 
+                                                title={u.online ? "متصل" : "غير متصل"} 
+                                            />
+                                        </div>
+                                    </div>
+                                );
+                            })}
                         </div>
                     </div>
                 )}
@@ -367,4 +483,4 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, co
     );
 };
 
-export default Sidebar;
+export default React.memo(Sidebar);

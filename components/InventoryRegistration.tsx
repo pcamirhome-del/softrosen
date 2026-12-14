@@ -6,6 +6,7 @@ import { upsertCachedChild } from '../firebaseCache';
 import { User } from '../types';
 import { PRODUCTS_FACIAL, PRODUCTS_KITCHEN, PRODUCTS_TOILET, PRODUCTS_DOLPHIN } from '../constants';
 import { Save, Plus, Trash2 } from 'lucide-react';
+import { appAlert } from '../utils/dialog';
 
 interface Props {
     user: User;
@@ -37,7 +38,7 @@ const InventoryRegistration: React.FC<Props> = ({ user, markets, theme, products
         const newMarket = prompt("أدخل اسم الماركت الجديد:");
         if (newMarket && newMarket.trim()) {
             await push(ref(db, 'settings/markets'), { name: newMarket.trim(), createdBy: 'system' });
-            alert("تم إضافة الماركت بنجاح");
+            appAlert("تم إضافة الماركت بنجاح");
         }
     };
 
@@ -79,7 +80,7 @@ const InventoryRegistration: React.FC<Props> = ({ user, markets, theme, products
     };
 
     const handleSave = async () => {
-        if (!selectedMarket) return alert("اختر الماركت");
+        if (!selectedMarket) return appAlert("اختر الماركت");
         
         const inventoryData = {
             market: selectedMarket,
@@ -88,13 +89,13 @@ const InventoryRegistration: React.FC<Props> = ({ user, markets, theme, products
             employeeName: user.name,
             items: items.filter(i => i.qty > 0).map(i => ({ name: i.name, qty: i.qty, category: i.category }))
         };
-        if (inventoryData.items.length === 0) return alert("الكميات كلها صفر");
+        if (inventoryData.items.length === 0) return appAlert("الكميات كلها صفر");
         const newInvRef = push(ref(db, 'inventory'));
         const newInvId = newInvRef.key || `inv_${Date.now()}`;
         upsertCachedChild('inventory', newInvId, inventoryData);
         setItems(prev => prev.map(i => ({...i, qty: 0})));
         set(newInvRef, inventoryData).catch(e => console.error("Error saving inventory:", e));
-        alert("تم حفظ المخزون");
+        appAlert("تم حفظ المخزون");
     };
 
     const dropdownClass = "w-48 bg-[#808080] text-white border border-white/20 p-2.5 rounded-xl font-bold outline-none";
@@ -156,4 +157,4 @@ const InventoryRegistration: React.FC<Props> = ({ user, markets, theme, products
     );
 };
 
-export default InventoryRegistration;
+export default React.memo(InventoryRegistration);

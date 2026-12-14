@@ -15,9 +15,9 @@ export default defineConfig(({ mode }) => {
       plugins: [
         react(),
         VitePWA({
-          registerType: 'autoUpdate',
+          registerType: 'prompt',
           injectRegister: null,
-          includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
+          includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png', 'fonts/Cairo-Regular.ttf', 'fonts/Cairo-Bold.ttf'],
           manifest: {
             id: '/',
             name: 'Soft Rose Modern Trade',
@@ -53,12 +53,12 @@ export default defineConfig(({ mode }) => {
             ],
           },
           workbox: {
-            skipWaiting: true,
+            skipWaiting: false,
             clientsClaim: true,
             cleanupOutdatedCaches: true,
             navigateFallback: null,
             navigateFallbackDenylist: [/\.json$/i, /firebaseio\.com/i],
-            globPatterns: isProd ? ['**/*.{js,css,html,ico,png,svg,woff,woff2}'] : [],
+            globPatterns: isProd ? ['**/*.{js,css,html,ico,png,svg,woff,woff2,ttf}'] : [],
             globIgnores: ['**/assets/aistudio/**', '**/node_modules/**'],
             maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
             runtimeCaching: [
@@ -86,8 +86,8 @@ export default defineConfig(({ mode }) => {
                         !url.pathname.startsWith('/@') &&
                         !url.search.includes('v=') &&
                         !url.search.includes('t=') &&
-                        (/^\/assets\/.+\.(?:js|css|mjs|png|jpg|jpeg|svg|webp|ico|woff|woff2)$/i.test(url.pathname) ||
-                          /^\/[^/]+\.(?:png|jpg|jpeg|svg|webp|ico|woff|woff2)$/i.test(url.pathname)) &&
+                        (/^\/assets\/.+\.(?:js|css|mjs|png|jpg|jpeg|svg|webp|ico|woff|woff2|ttf)$/i.test(url.pathname) ||
+                          /^\/(?:fonts\/)?[^/]+\.(?:png|jpg|jpeg|svg|webp|ico|woff|woff2|ttf)$/i.test(url.pathname)) &&
                         !/^\/(?:sw|registerSW)\.js$/i.test(url.pathname) &&
                         request.mode !== 'navigate',
                       handler: 'CacheFirst' as const,

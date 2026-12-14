@@ -1,7 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { db } from '../firebase';
 import { ref, push, remove } from 'firebase/database';
-import { onCachedValue } from '../firebaseCache';
+import { onCachedValue, hasCachedDataSync } from '../firebaseCache';
 import { User, CustomerFeedback } from '../types';
 import { 
     MessageSquareQuote, Plus, FileText, Trash2, ChevronDown, 
@@ -9,8 +9,12 @@ import {
     Building2, Calendar, Clock, User as UserIcon, CheckCircle2,
     Eye, Download, Copy, Check
 } from 'lucide-react';
-import jsPDF from 'jspdf';
-import html2canvas from 'html2canvas';
+import {
+    exportHtmlReportToPdf,
+    setPdfProgress,
+} from '../utils/pdfExport';
+import { appAlert, appConfirm } from '../utils/dialog';
+import { useModalBodyLock } from '../utils/modalLock';
 
 interface Props {
     user: User;
@@ -18,21 +22,31 @@ interface Props {
     markets: string[];
 }
 
-export const CustomerFeedbackComponent: React.FC<Props> = ({ user, theme, markets }) => {
+export const CustomerFeedbackComponent: React.FC<Props> = React.memo(({ user, theme, markets }) => {
     const [feedbacks, setFeedbacks] = useState<CustomerFeedback[]>([]);
-    const [loading, setLoading] = useState(true);
+    const [loading, setLoading] = useState<boolean>(() => !hasCachedDataSync('customer_feedback'));
     const [showAddModal, setShowAddModal] = useState(false);
     const [selectedFeedback, setSelectedFeedback] = useState<CustomerFeedback | null>(null);
     const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
     const [selectedExportIds, setSelectedExportIds] = useState<Set<string>>(new Set());
     const [isExportingPDF, setIsExportingPDF] = useState(false);
     const [copiedPhone, setCopiedPhone] = useState(false);
+    const copyPhoneTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    useModalBodyLock(showAddModal || Boolean(selectedFeedback));
+
+    useEffect(() => {
+        return () => {
+            if (copyPhoneTimerRef.current) clearTimeout(copyPhoneTimerRef.current);
+        };
+    }, []);
 
     const handleCopyPhone = (phone: string) => {
         if (!phone) return;
         navigator.clipboard.writeText(phone);
         setCopiedPhone(true);
-        setTimeout(() => setCopiedPhone(false), 2000);
+        if (copyPhoneTimerRef.current) clearTimeout(copyPhoneTimerRef.current);
+        copyPhoneTimerRef.current = setTimeout(() => setCopiedPhone(false), 2000);
     };
 
     // Form state
@@ -47,6 +61,8 @@ export const CustomerFeedbackComponent: React.FC<Props> = ({ user, theme, market
     const [searchQuery, setSearchQuery] = useState('');
     const [filterBranch, setFilterBranch] = useState('all');
     const [filterType, setFilterType] = useState('all');
+    const [visibleCount, setVisibleCount] = useState(30);
+    const loadMoreRef = useRef<HTMLDivElement>(null);
 
     useEffect(() => {
         const feedbackRef = ref(db, 'customer_feedback');
@@ -133,9 +149,9 @@ export const CustomerFeedbackComponent: React.FC<Props> = ({ user, theme, market
                 createdBy: user.username || 'admin'
             });
             setBranchName(name.trim());
-            alert("تمت إضافة الفرع بنجاح");
+            appAlert("تمت إضافة الفرع بنجاح");
         } catch (err) {
-            alert("حدث خطأ أثناء إضافة الفرع");
+            appAlert("حدث خطأ أثناء إضافة الفرع");
         }
     };
 
@@ -152,21 +168,21 @@ export const CustomerFeedbackComponent: React.FC<Props> = ({ user, theme, market
     const handleSubmitFeedback = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!branchName.trim()) {
-            return alert("يرجى اختيار الفرع");
+            return appAlert("يرجى اختيار الفرع");
         }
         if (!customerName.trim()) {
-            return alert("يرجى إدخال اسم العميل");
+            return appAlert("يرجى إدخال اسم العميل");
         }
         if (!phoneNumber.trim()) {
-            return alert("يرجى إدخال رقم الهاتف");
+            return appAlert("يرجى إدخال رقم الهاتف");
         }
         if (!complaint.trim()) {
-            return alert("يرجى كتابة الشكوى أو الرأي");
+            return appAlert("يرجى كتابة الشكوى أو الرأي");
         }
 
         const wordsCount = getWordCount(complaint);
         if (wordsCount > 1000) {
-            return alert("لا يمكن أن تتجاوز الشكوى 1000 كلمة");
+            return appAlert("لا يمكن أن تتجاوز الشكوى 1000 كلمة");
         }
 
         setFormSubmitting(true);
@@ -200,10 +216,10 @@ export const CustomerFeedbackComponent: React.FC<Props> = ({ user, theme, market
             setComplaint('');
             setOpinionType('شكوى');
             setShowAddModal(false);
-            alert("تم إرسال وحفظ رأي العميل بنجاح");
+            appAlert("تم إرسال وحفظ رأي العميل بنجاح");
         } catch (error) {
             console.error("Error submitting feedback:", error);
-            alert("حدث خطأ أثناء حفظ رأي العميل");
+            appAlert("حدث خطأ أثناء حفظ رأي العميل");
         } finally {
             setFormSubmitting(false);
         }
@@ -212,7 +228,7 @@ export const CustomerFeedbackComponent: React.FC<Props> = ({ user, theme, market
     const handleDeleteFeedback = async (id: string, e: React.MouseEvent) => {
         e.stopPropagation();
         if (user.role !== 'admin') return;
-        if (!confirm("هل أنت متأكد من حذف هذا الرأي؟ لا يمكن التراجع عن هذا الإجراء.")) return;
+        if (!(await appConfirm("هل أنت متأكد من حذف هذا الرأي؟ لا يمكن التراجع عن هذا الإجراء."))) return;
 
         try {
             await remove(ref(db, `customer_feedback/${id}`));
@@ -224,122 +240,110 @@ export const CustomerFeedbackComponent: React.FC<Props> = ({ user, theme, market
                 next.delete(id);
                 return next;
             });
-            alert("تم حذف الرأي بنجاح");
+            appAlert("تم حذف الرأي بنجاح");
         } catch (error) {
             console.error("Error deleting feedback:", error);
-            alert("حدث خطأ أثناء حذف الرأي");
+            appAlert("حدث خطأ أثناء حذف الرأي");
         }
     };
 
-    // PDF Export function (Single or Bulk)
+    // HTML-to-PDF Export function (Single or Bulk)
     const exportFeedbacksToPDF = async (itemsToExport: CustomerFeedback[], titlePrefix = "تقرير آراء وشكاوى العملاء") => {
         if (itemsToExport.length === 0) {
-            return alert("لا توجد عناصر محددة للتصدير");
+            return appAlert("لا توجد عناصر محددة للتصدير");
         }
 
         setIsExportingPDF(true);
+        setPdfProgress(true, 'جاري تصدير آراء العملاء...', 25);
         try {
-            const container = document.createElement("div");
-            container.style.position = "absolute";
-            container.style.top = "-9999px";
-            container.style.left = "-9999px";
-            container.style.width = "800px";
-            container.style.padding = "25px";
-            container.style.direction = "rtl";
-            container.style.fontFamily = "'Cairo', 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif";
-            container.style.backgroundColor = "#ffffff";
-            container.style.color = "#111827";
-
-            let html = `
-                <div style="border-bottom: 2px solid #2563eb; padding-bottom: 15px; margin-bottom: 20px; display: flex; justify-content: space-between; align-items: center;">
-                    <div>
-                        <h1 style="color: #1e3a8a; margin: 0; font-size: 22px; font-weight: bold;">شركة سوفت روز للتجارة الحديثة</h1>
-                        <h2 style="color: #4b5563; margin: 5px 0 0 0; font-size: 16px;">${titlePrefix}</h2>
-                    </div>
-                    <div style="text-align: left; font-size: 12px; color: #6b7280;">
-                        <div>تاريخ التصدير: ${new Date().toLocaleDateString('ar-EG')}</div>
-                        <div>العدد الإجمالي: ${itemsToExport.length} شكوى / رأي</div>
-                    </div>
-                </div>
-            `;
-
-            itemsToExport.forEach((item, index) => {
-                html += `
-                    <div style="border: 1px solid #e5e7eb; border-radius: 12px; margin-bottom: 16px; padding: 16px; background-color: ${index % 2 === 0 ? '#f9fafb' : '#ffffff'}; page-break-inside: avoid;">
-                        <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #e5e7eb; padding-bottom: 8px; margin-bottom: 10px;">
-                            <div style="font-weight: bold; color: #1e40af; font-size: 15px; display: flex; align-items: center; gap: 8px;">
-                                <span>#${index + 1} - فرع: ${item.branchName || '-'}</span>
-                                <span style="background-color: ${item.opinionType === 'مقترح' ? '#d1fae5' : '#fee2e2'}; color: ${item.opinionType === 'مقترح' ? '#065f46' : '#991b1b'}; padding: 2px 8px; border-radius: 6px; font-size: 11px;">
-                                    ${item.opinionType || 'شكوى'}
-                                </span>
-                            </div>
-                            <div style="font-size: 12px; color: #4b5563; font-weight: bold;">
-                                ${item.dayName || ''} | ${item.date || ''} | ${item.time || ''}
-                            </div>
-                        </div>
-                        <div style="display: flex; gap: 20px; font-size: 13px; margin-bottom: 8px; color: #374151;">
-                            <div><strong>اسم العميل:</strong> ${item.customerName || '-'}</div>
-                            <div><strong>رقم الهاتف:</strong> <span style="direction: ltr; display: inline-block;">${item.phoneNumber || '-'}</span></div>
-                            <div><strong>الموظف المسجل:</strong> ${item.createdBy || '-'}</div>
-                        </div>
-                        <div style="background-color: #ffffff; border: 1px solid #d1d5db; border-radius: 8px; padding: 12px; font-size: 13px; line-height: 1.6; color: #1f2937; white-space: pre-wrap;">
-                            <strong>نص الشكوى / الرأي:</strong><br/>
-                            ${item.complaint || '-'}
-                        </div>
-                    </div>
-                `;
+            const bodyRows = itemsToExport.map((item, index) => {
+                const isSuggestion = item.opinionType === 'مقترح';
+                return {
+                    cells: [
+                        { text: index + 1, bold: true },
+                        { text: item.branchName || '-', bold: true },
+                        {
+                            text: item.opinionType || 'شكوى',
+                            bold: true,
+                            color: isSuggestion ? '#065f46' : '#991b1b',
+                            bg: isSuggestion ? '#d1fae5' : '#fee2e2',
+                        },
+                        { lines: [item.customerName || '-', item.phoneNumber || '-'] },
+                        { lines: [item.dayName || '', `${item.date || ''} ${item.time || ''}`.trim()].filter(Boolean) },
+                        { text: item.createdBy || '-' },
+                        { text: item.complaint || '-', align: 'right' as const },
+                    ],
+                };
             });
 
-            container.innerHTML = html;
-            document.body.appendChild(container);
-
-            const canvas = await html2canvas(container, { scale: 2, useCORS: true });
-            document.body.removeChild(container);
-
-            const imgData = canvas.toDataURL('image/jpeg', 1.0);
-            const pdf = new jsPDF('p', 'mm', 'a4');
-            const pdfWidth = pdf.internal.pageSize.getWidth();
-            let pdfHeight = (canvas.height * pdfWidth) / canvas.width;
-            const pageHeight = pdf.internal.pageSize.getHeight();
-            let position = 0;
-
-            if (pdfHeight > pageHeight) {
-                while (pdfHeight > 0) {
-                    pdf.addImage(imgData, 'JPEG', 0, position, pdfWidth, (canvas.height * pdfWidth) / canvas.width);
-                    pdfHeight -= pageHeight;
-                    position -= pageHeight;
-                    if (pdfHeight > 0) {
-                        pdf.addPage();
-                    }
-                }
-            } else {
-                pdf.addImage(imgData, 'JPEG', 0, 0, pdfWidth, pdfHeight);
-            }
-
-            const fileName = itemsToExport.length === 1 
-                ? `شكوى_عميل_${itemsToExport[0].customerName || 'عميل'}.pdf` 
+            const fileName = itemsToExport.length === 1
+                ? `شكوى_عميل_${itemsToExport[0].customerName || 'عميل'}.pdf`
                 : `تقرير_اراء_العملاء_${new Date().toISOString().split('T')[0]}.pdf`;
 
-            pdf.save(fileName);
+            await exportHtmlReportToPdf({
+                filename: fileName,
+                orientation: 'p',
+                reportLabel: 'آراء وشكاوى العملاء',
+                sections: [
+                    {
+                        title: titlePrefix,
+                        metaRight: [`إجمالي السجلات: ${itemsToExport.length} شكوى / رأي`],
+                        metaLeft: [
+                            `تاريخ التصدير: ${new Date().toLocaleDateString('ar-EG')}`,
+                            `الساعة: ${new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}`,
+                        ],
+                        accentColor: '#2563eb',
+                        headerBg: '#1e3a8a',
+                        tableFontSize: '11px',
+                        columnWidths: ['6%', '14%', '9%', '16%', '15%', '12%', '28%'],
+                        headRows: [['م', 'الفرع', 'النوع', 'العميل والهاتف', 'التاريخ والوقت', 'المسجل', 'نص الشكوى / الرأي']],
+                        bodyRows,
+                    },
+                ],
+            });
         } catch (error) {
             console.error("PDF Export error:", error);
-            alert("حدث خطأ أثناء تصدير ملف PDF.");
+            appAlert("حدث خطأ أثناء تصدير ملف PDF.");
         } finally {
+            setPdfProgress(false);
             setIsExportingPDF(false);
         }
     };
 
     // Filter feedbacks
-    const filteredFeedbacks = feedbacks.filter(f => {
+    const filteredFeedbacks = useMemo(() => feedbacks.filter(f => {
         const matchesBranch = filterBranch === 'all' || f.branchName === filterBranch;
         const matchesType = filterType === 'all' || (f.opinionType || 'شكوى') === filterType;
+        const q = searchQuery.toLowerCase();
         const matchesQuery = !searchQuery.trim() || 
-            (f.customerName && f.customerName.toLowerCase().includes(searchQuery.toLowerCase())) ||
+            (f.customerName && f.customerName.toLowerCase().includes(q)) ||
             (f.phoneNumber && f.phoneNumber.includes(searchQuery)) ||
-            (f.branchName && f.branchName.toLowerCase().includes(searchQuery.toLowerCase())) ||
-            (f.complaint && f.complaint.toLowerCase().includes(searchQuery.toLowerCase()));
+            (f.branchName && f.branchName.toLowerCase().includes(q)) ||
+            (f.complaint && f.complaint.toLowerCase().includes(q));
         return matchesBranch && matchesType && matchesQuery;
-    });
+    }), [feedbacks, filterBranch, filterType, searchQuery]);
+
+    useEffect(() => {
+        setVisibleCount(30);
+    }, [filterBranch, filterType, searchQuery]);
+
+    useEffect(() => {
+        if (filteredFeedbacks.length <= visibleCount) return;
+        const el = loadMoreRef.current;
+        if (!el || typeof IntersectionObserver === 'undefined') return;
+        const observer = new IntersectionObserver(
+            (entries) => {
+                if (entries[0]?.isIntersecting) {
+                    setVisibleCount(prev => prev + 30);
+                }
+            },
+            { rootMargin: '250px' }
+        );
+        observer.observe(el);
+        return () => observer.disconnect();
+    }, [filteredFeedbacks.length, visibleCount]);
+
+    const visibleFeedbacks = useMemo(() => filteredFeedbacks.slice(0, visibleCount), [filteredFeedbacks, visibleCount]);
 
     const isAllSelected = filteredFeedbacks.length > 0 && selectedExportIds.size === filteredFeedbacks.length;
 
@@ -450,7 +454,7 @@ export const CustomerFeedbackComponent: React.FC<Props> = ({ user, theme, market
                 </div>
             ) : (
                 <div className="space-y-3">
-                    {filteredFeedbacks.map((item, index) => {
+                    {visibleFeedbacks.map((item, index) => {
                         const isExpanded = expandedIds.has(item.id);
                         const isSelected = selectedExportIds.has(item.id);
 
@@ -667,6 +671,17 @@ export const CustomerFeedbackComponent: React.FC<Props> = ({ user, theme, market
                             </div>
                         );
                     })}
+                    {filteredFeedbacks.length > visibleCount && (
+                        <div ref={loadMoreRef} className="py-3 flex justify-center">
+                            <button
+                                type="button"
+                                onClick={() => setVisibleCount(prev => prev + 30)}
+                                className="px-5 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-bold text-xs transition active:scale-95 cursor-pointer"
+                            >
+                                عرض المزيد ({filteredFeedbacks.length - visibleCount} رأي متبقي)
+                            </button>
+                        </div>
+                    )}
                 </div>
             )}
 
@@ -1028,4 +1043,4 @@ export const CustomerFeedbackComponent: React.FC<Props> = ({ user, theme, market
             )}
         </div>
     );
-};
+});

@@ -1,12 +1,14 @@
-import { onCachedValue, upsertCachedChild, broadcastSalesSyncPulse, FIREBASE_DB_URL } from "../firebaseCache";
+import { onCachedValue, upsertCachedChild, enqueueOrExecuteWrite, getSalesRecentCutoffMs } from "../firebaseCache";
 
 import React, { useState, useEffect, useMemo } from 'react';
-import { ref, push, onValue, set, update, remove } from "firebase/database";
+import { ref, push, set, update, remove, query, orderByChild, startAt, runTransaction } from "firebase/database";
 import { db } from '../firebase';
 import { User, ProductItem, UserTarget } from '../types';
 import { PRODUCTS_FACIAL, PRODUCTS_KITCHEN, PRODUCTS_TOILET, PRODUCTS_DOLPHIN, INITIAL_MARKETS } from '../constants';
 import { Save, Plus, Calculator, Target, TrendingUp, AlertCircle, Edit, Trash2, Check, X, Clock } from 'lucide-react';
-import { isMenaAhmed, normalizeArabicText } from './SalesLog';
+import { isMenaAhmed, normalizeArabicText } from '../utils/textUtils';
+import { appAlert, appConfirm } from '../utils/dialog';
+import { useModalBodyLock } from '../utils/modalLock';
 
 interface Props {
     user: User;
@@ -21,6 +23,8 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
     const [userTarget, setUserTarget] = useState<UserTarget | null>(null);
     const [myAchieved, setMyAchieved] = useState(0);
     const [showDailyLimitModal, setShowDailyLimitModal] = useState(false);
+
+    useModalBodyLock(showDailyLimitModal);
 
     // إجمالي التارجت والمحقق والمتبقي الخاص بصلاحيات المدير (Admin)
     const [adminTotalTarget, setAdminTotalTarget] = useState(0);
@@ -99,7 +103,7 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
         const newMarket = prompt("أدخل اسم الماركت الجديد:");
         if (newMarket && newMarket.trim()) {
             await push(ref(db, 'settings/markets'), { name: newMarket.trim(), createdBy: 'system' });
-            alert("تم إضافة الماركت بنجاح");
+            appAlert("تم إضافة الماركت بنجاح");
         }
     };
 
@@ -131,21 +135,30 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
                     const currentMonth = `${now.getFullYear()}-${now.getMonth() + 1}`;
                     
                     if (!isCached && data && typeof data.finalTarget !== 'undefined' && data.lastResetMonth !== currentMonth) {
-                        if (data.lastResetMonth) {
-                            const historyRef = ref(db, `target_history/${user.key}`);
-                            push(historyRef, {
-                                userId: data.userId || user.key,
-                                employeeName: data.employeeName || user.name || 'غير معروف',
-                                month: data.lastResetMonth,
-                                targetAmount: data.finalTarget || 0,
-                                achievedAmount: data.achieved || 0
-                            });
-                        }
+                        const prevMonth = data.lastResetMonth;
+                        const prevTargetAmount = data.finalTarget || 0;
+                        const prevAchievedAmount = data.achieved || 0;
 
-                        update(targetRef, {
-                            achieved: 0,
-                            lastResetMonth: currentMonth
-                        });
+                        runTransaction(targetRef, (current) => {
+                            if (!current || typeof current.finalTarget === 'undefined' || current.lastResetMonth === currentMonth) {
+                                return;
+                            }
+                            return {
+                                ...current,
+                                achieved: 0,
+                                lastResetMonth: currentMonth
+                            };
+                        }).then((res) => {
+                            if (res.committed && prevMonth) {
+                                set(ref(db, `target_history/${user.key}/${prevMonth}`), {
+                                    userId: data.userId || user.key,
+                                    employeeName: data.employeeName || user.name || 'غير معروف',
+                                    month: prevMonth,
+                                    targetAmount: prevTargetAmount,
+                                    achievedAmount: prevAchievedAmount
+                                }).catch(() => {});
+                            }
+                        }).catch(() => {});
                     } else {
                         setUserTarget(data);
                     }
@@ -216,8 +229,12 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
     }, [user.role]);
 
     useEffect(() => {
-        const salesRef = ref(db, 'sales');
-        const unsubscribe = onCachedValue(salesRef, `sales`, (snapshot) => {
+        const salesQuery = query(
+            ref(db, 'sales'),
+            orderByChild('timestamp'),
+            startAt(getSalesRecentCutoffMs())
+        );
+        const unsubscribe = onCachedValue(salesQuery, 'sales_recent', (snapshot) => {
             if (snapshot.exists()) {
                 const allSales = Object.values(snapshot.val() || {}) as any[];
                 setCurrentMonthSalesList(allSales);
@@ -385,7 +402,7 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
     };
 
     const deleteItem = async (id: string) => {
-        if (confirm("هل تريد حذف هذا الصنف من القائمة الحالية؟")) {
+        if (await appConfirm("هل تريد حذف هذا الصنف من القائمة الحالية؟")) {
             setSalesItems(prev => prev.filter(i => i.id !== id));
             if (user.role === 'admin') {
                 await remove(ref(db, `products/${id}`));
@@ -415,7 +432,10 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
         }
     };
 
-    const currentTotal = salesItems.reduce((sum, item) => sum + ((item.price || 0) * (item.qty || 0)), 0);
+    const currentTotal = useMemo(
+        () => salesItems.reduce((sum, item) => sum + ((item.price || 0) * (item.qty || 0)), 0),
+        [salesItems]
+    );
 
     const activeAchieved = myAchieved + currentTotal;
     const remaining = userTarget ? Math.max(0, Number(userTarget.finalTarget) - activeAchieved) : 0;
@@ -474,7 +494,7 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
         const now = new Date();
         const currentHour = now.getHours(); // 0 to 23
         if (currentHour < 12) {
-            alert("تسجيل المبيعات من ١٢ مساء حتي ١٢ صباحا فقط");
+            appAlert("تسجيل المبيعات من ١٢ مساء حتي ١٢ صباحا فقط");
             return;
         }
 
@@ -520,7 +540,7 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
         }
 
         if (!finalMarket) {
-            alert("يرجى اختيار الماركت أولاً");
+            appAlert("يرجى اختيار الماركت أولاً");
             return;
         }
 
@@ -529,7 +549,7 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
         }
 
         const sold = salesItems.filter(i => i.qty > 0 && i.price > 0);
-        if (!sold.length) return alert("أدخل بيانات صحيحة");
+        if (!sold.length) return appAlert("أدخل بيانات صحيحة");
 
         const totalToSave = currentTotal;
         const nowTimestamp = Date.now();
@@ -549,40 +569,34 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
         // 1. تحديث فوري في الذاكرة والكاش المحلي وجميع التبويبات في نفس اللحظة (0ms)
         setCurrentMonthSalesList(prev => [...prev, { id: newSaleId, ...newSaleRecord }]);
         setSalesItems(prev => prev.map(i => ({...i, price: 0, qty: 0})));
-        upsertCachedChild('sales', newSaleId, newSaleRecord);
+        upsertCachedChild('sales_recent', newSaleId, newSaleRecord);
 
-        // 2. إرسال نبضة التزامن الفورية لتصل إلى تطبيق الموبايل (PWA) والمتصفح وتطبيق الكمبيوتر في نفس اللحظة (0ms)
-        broadcastSalesSyncPulse({
-            action: 'upsert',
-            saleId: newSaleId,
-            sale: newSaleRecord,
-            timestamp: nowTimestamp
-        });
-
-        // 3. حفظ مباشر عبر HTTP REST بالتوازي مع WebSocket لضمان عدم تأخر الإرسال من الهاتف نهائياً
-        if (typeof fetch !== 'undefined') {
-            fetch(`${FIREBASE_DB_URL}/sales/${newSaleId}.json`, {
-                method: 'PUT',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(newSaleRecord),
-                cache: 'no-store',
-                keepalive: true
-            }).catch(() => {});
-        }
-
+        // 2. إرسال آمن عبر SDK / طابور الأوفلاين (IndexedDB Outbox) بدون الكتابة المزدوجة
         const writePromises: Promise<any>[] = [
-            set(newSaleRef, newSaleRecord)
+            enqueueOrExecuteWrite({
+                type: 'set',
+                path: `sales/${newSaleId}`,
+                payload: newSaleRecord,
+                createdAt: nowTimestamp
+            })
         ];
 
         if (user.key && userTarget) {
-            const targetRef = ref(db, `targets/${user.key}`);
             const newAchieved = myAchieved + totalToSave;
             upsertCachedChild('targets', user.key, { ...userTarget, achieved: newAchieved });
-            writePromises.push(update(targetRef, { achieved: newAchieved }));
+            writePromises.push(
+                enqueueOrExecuteWrite({
+                    type: 'transaction_inc',
+                    path: `targets/${user.key}/achieved`,
+                    delta: totalToSave,
+                    fallbackBase: myAchieved,
+                    createdAt: nowTimestamp
+                })
+            );
         }
 
         Promise.all(writePromises).catch(err => console.error("Error saving sale:", err));
-        alert("تم الحفظ بنجاح");
+        appAlert("تم الحفظ بنجاح");
     };
 
     return (
@@ -872,4 +886,4 @@ const DailySales: React.FC<Props> = ({ user, markets, theme, products }) => {
     );
 };
 
-export default DailySales;
+export default React.memo(DailySales);

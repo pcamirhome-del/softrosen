@@ -1,11 +1,12 @@
-import { onCachedValue, upsertCachedChild } from "../firebaseCache";
+import { onCachedValue, upsertCachedChild, enqueueOrExecuteWrite, getSalesRecentCutoffMs } from "../firebaseCache";
 
 import React, { useState, useEffect, useMemo } from 'react';
 import { db } from '../firebase';
-import { ref, push, update, remove, onValue } from "firebase/database";
+import { ref, push, update, remove, query, orderByChild, startAt } from "firebase/database";
 import { User } from '../types';
 import { COMPANIES, PRODUCTS_FACIAL, PRODUCTS_KITCHEN, PRODUCTS_TOILET, FINE_FACIAL, FINE_KITCHEN, FINE_TOILET, ZEINA_FACIAL, ZEINA_KITCHEN, ZEINA_TOILET, PAPIA_FACIAL, PAPIA_KITCHEN, PAPIA_TOILET, WHITE_FACIAL, WHITE_KITCHEN, WHITE_TOILET } from '../constants';
 import { Save, Building2, User as UserIcon, Plus, Edit, Trash2, Check } from 'lucide-react';
+import { appAlert, appConfirm } from '../utils/dialog';
 
 interface Props {
     user: User;
@@ -133,7 +134,12 @@ const CompetitorPrices: React.FC<Props> = ({ user, markets, theme, products }) =
             }
         });
 
-        const unsubSales = onCachedValue(ref(db, 'sales'), 'sales', snap => {
+        const recentSalesQuery = query(
+            ref(db, 'sales'),
+            orderByChild('timestamp'),
+            startAt(getSalesRecentCutoffMs())
+        );
+        const unsubSales = onCachedValue(recentSalesQuery, 'sales_recent', snap => {
             if (snap.exists()) {
                 const val = snap.val();
                 const arr = Object.keys(val).map(k => ({ id: k, ...val[k] }));
@@ -205,7 +211,7 @@ const CompetitorPrices: React.FC<Props> = ({ user, markets, theme, products }) =
         let companyId = selectedCompany;
         
         if (item.id.startsWith('fallback-')) {
-            if (confirm('سيتم تهيئة وحفظ أصناف هذه الشركة في قاعدة البيانات لتتمكن من التعديل. هل توافق؟')) {
+            if (await appConfirm('سيتم تهيئة وحفظ أصناف هذه الشركة في قاعدة البيانات لتتمكن من التعديل. هل توافق؟')) {
                 await seedCompanyToFirebase(selectedCompany, item.name, newName.trim());
                 setEditedNames(prev => { const n = {...prev}; delete n[item.id]; return n; });
             }
@@ -218,13 +224,13 @@ const CompetitorPrices: React.FC<Props> = ({ user, markets, theme, products }) =
 
     const handleDeleteItem = async (item: any) => {
         if (user.role !== 'admin') return;
-        if (selectedCompany === 'Soft Rose') return alert("لا يمكن حذف أصناف الشركة من هذه الشاشة.");
+        if (selectedCompany === 'Soft Rose') return appAlert("لا يمكن حذف أصناف الشركة من هذه الشاشة.");
         
         if (item.id.startsWith('fallback-')) {
-             return alert("يجب تهيئة أصناف هذه الشركة أولاً بالضغط على تعديل.");
+             return appAlert("يجب تهيئة أصناف هذه الشركة أولاً بالضغط على تعديل.");
         }
         
-        if (confirm('هل أنت متأكد من حذف هذا الصنف؟')) {
+        if (await appConfirm('هل أنت متأكد من حذف هذا الصنف؟')) {
             await remove(ref(db, `settings/competitor_products/${selectedCompany}/${item.id}`));
             // Remove from local prices
             setPricesState(prev => {
@@ -236,11 +242,11 @@ const CompetitorPrices: React.FC<Props> = ({ user, markets, theme, products }) =
     };
 
     const handleAddCustomItem = async (category: string) => {
-        if (selectedCompany === 'Soft Rose') return alert("أضف أصناف شركتك من الإعدادات.");
+        if (selectedCompany === 'Soft Rose') return appAlert("أضف أصناف شركتك من الإعدادات.");
         
         if (!competitorProductsDB[selectedCompany] && ['Fine', 'Zeina', 'Papia Familia', 'White'].includes(selectedCompany)) {
             // Seed first if it relies on fallbacks
-            if (confirm('سيتم تهيئة وحفظ أصناف هذه الشركة أولاً قبل إضافة صنف جديد. هل توافق؟')) {
+            if (await appConfirm('سيتم تهيئة وحفظ أصناف هذه الشركة أولاً قبل إضافة صنف جديد. هل توافق؟')) {
                 await seedCompanyToFirebase(selectedCompany);
             } else {
                 return;
@@ -257,7 +263,7 @@ const CompetitorPrices: React.FC<Props> = ({ user, markets, theme, products }) =
         const newMarket = prompt("أدخل اسم الماركت الجديد:");
         if (newMarket && newMarket.trim()) {
             await push(ref(db, 'settings/markets'), { name: newMarket.trim(), createdBy: 'system' });
-            alert("تم إضافة الماركت بنجاح");
+            appAlert("تم إضافة الماركت بنجاح");
         }
     };
 
@@ -265,12 +271,12 @@ const CompetitorPrices: React.FC<Props> = ({ user, markets, theme, products }) =
         const newCompany = prompt("أدخل اسم الشركة الجديدة:");
         if (newCompany && newCompany.trim()) {
             await push(ref(db, 'settings/companies'), { name: newCompany.trim(), createdBy: 'system' });
-            alert("تم إضافة الشركة بنجاح");
+            appAlert("تم إضافة الشركة بنجاح");
         }
     };
 
     const handleSaveReport = async () => {
-        if (!selectedMarket || !selectedCompany) return alert("اكمل البيانات");
+        if (!selectedMarket || !selectedCompany) return appAlert("اكمل البيانات");
         
         let validItems = currentTemplate
             .filter(i => pricesState[i.id] && pricesState[i.id] > 0)
@@ -280,7 +286,7 @@ const CompetitorPrices: React.FC<Props> = ({ user, markets, theme, products }) =
                 price: pricesState[i.id] 
             }));
             
-        if (validItems.length === 0) return alert("يرجى إدخال أسعار بعض الأصناف");
+        if (validItems.length === 0) return appAlert("يرجى إدخال أسعار بعض الأصناف");
 
         // التدقيق وتصحيح أسعار سوفت روز أوتوماتيكياً في حال عدم توافقها مع المسجل في سجل المبيعات
         let hasCorrected = false;
@@ -320,15 +326,20 @@ const CompetitorPrices: React.FC<Props> = ({ user, markets, theme, products }) =
             items: validItems
         };
 
-        // تحديث متفائل فوري (0ms) في الكاش المحلي ثم إرسال للخادم
-        upsertCachedChild('competitor_prices', newPriceId, pricePayload);
+        // تحديث متفائل فوري (0ms) في الكاش المحلي ثم إرسال للخادم (أو طابور الأوفلاين IndexedDB)
+        upsertCachedChild('competitor_prices_recent', newPriceId, pricePayload);
         setPricesState({});
         if (hasCorrected) {
-            alert("تم الحفظ بنجاح، وتم تعديل بعض أسعار سوفت روز أوتوماتيكياً لمطابقتها بدقة مع سجل المبيعات.");
+            appAlert("تم الحفظ بنجاح، وتم تعديل بعض أسعار سوفت روز أوتوماتيكياً لمطابقتها بدقة مع سجل المبيعات.");
         } else {
-            alert("تم الحفظ بنجاح");
+            appAlert("تم الحفظ بنجاح");
         }
-        import('firebase/database').then(({ set }) => set(newPriceRef, pricePayload)).catch(e => console.error(e));
+        enqueueOrExecuteWrite({
+            type: 'set',
+            path: `competitor_prices/${newPriceId}`,
+            payload: pricePayload,
+            createdAt: Date.now()
+        }).catch(e => console.error(e));
     };
 
     const inputClass = "w-full p-2.5 sm:p-4 rounded-xl sm:rounded-2xl bg-gray-700 text-white border border-white/10 text-base font-bold outline-none focus:border-blue-500";
@@ -448,4 +459,4 @@ const CompetitorPrices: React.FC<Props> = ({ user, markets, theme, products }) =
     );
 };
 
-export default CompetitorPrices;
+export default React.memo(CompetitorPrices);

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { db } from '../firebase';
 import { ref as dbRef, push, set, remove, update } from 'firebase/database';
 import { onCachedValue, upsertCachedChild, removeCachedChild } from '../firebaseCache';
@@ -6,18 +6,11 @@ import { compressImageToWebP } from '../utils';
 import { User } from '../types';
 import { 
     Plus, Search, List, Grid, Image as ImageIcon, Link as LinkIcon, 
-    Upload, X, Save, Copy, Check, Download, FileSpreadsheet, File as FilePdf, Trash2, Edit, ChevronRight, ChevronLeft
+    Upload, X, Save, Copy, Check, Download, FileSpreadsheet, File as FilePdf, Trash2, Edit, ChevronRight, ChevronLeft, Loader2
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
-import jsPDF from 'jspdf';
-import autoTable from 'jspdf-autotable';
-
-import html2canvas from 'html2canvas';
-
-// Type definitions for jspdf-autotable so TypeScript doesn't complain
-interface jsPDFWithAutoTable extends jsPDF {
-    autoTable: (options: any) => void;
-}
+import { loadHtml2Canvas, loadJsPDF, loadXLSX, exportHtmlReportToPdf, getCachedImageDataUrl, setPdfProgress } from '../utils/pdfExport';
+import { appAlert, appConfirm } from '../utils/dialog';
+import { useModalBodyLock } from '../utils/modalLock';
 
 interface Product {
     id: string;
@@ -138,6 +131,7 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
     const [tempUrl, setTempUrl] = useState('');
     
     const [isSaving, setIsSaving] = useState(false);
+    const [isExportingPdf, setIsExportingPdf] = useState(false);
     const fileInputRef = useRef<HTMLInputElement>(null);
 
     // Lightbox State
@@ -146,6 +140,19 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
 
     // Toast State
     const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+    // Pagination State
+    const [visibleCount, setVisibleCount] = useState(30);
+    const loadMoreRef = useRef<HTMLDivElement>(null);
+    const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    useModalBodyLock(showAddModal || lightboxImages.length > 0);
+
+    useEffect(() => {
+        return () => {
+            if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        };
+    }, []);
 
     useEffect(() => {
         const itemsRef = dbRef(db, 'products_registry');
@@ -166,7 +173,8 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
 
     const showToast = (msg: string) => {
         setToastMessage(msg);
-        setTimeout(() => setToastMessage(null), 2500);
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = setTimeout(() => setToastMessage(null), 2500);
     };
 
     const handleCopy = (text: string, label: string) => {
@@ -184,8 +192,8 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
     };
 
     const handleSave = async () => {
-        if (!selectedProductId) return alert("الرجاء اختيار الصنف");
-        if (!barcode.trim()) return alert("الرجاء إدخال كود الصنف");
+        if (!selectedProductId) return appAlert("الرجاء اختيار الصنف");
+        if (!barcode.trim()) return appAlert("الرجاء إدخال كود الصنف");
         
         setIsSaving(true);
         try {
@@ -214,7 +222,7 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
                         }
                     } catch (uploadError) {
                         console.error("Upload error:", uploadError);
-                        alert(`حدث خطأ أثناء رفع إحدى الصور. قد يكون السبب مشكلة في الاتصال أو استخدام مانع إعلانات (AdBlocker) يمنع الرفع.`);
+                        appAlert(`حدث خطأ أثناء رفع إحدى الصور. قد يكون السبب مشكلة في الاتصال أو استخدام مانع إعلانات (AdBlocker) يمنع الرفع.`);
                         setIsSaving(false);
                         return;
                     }
@@ -279,14 +287,14 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
             setTempUrl('');
         } catch (error) {
             console.error("Error saving product:", error);
-            alert("حدث خطأ أثناء الحفظ. يرجى المحاولة مرة أخرى.");
+            appAlert("حدث خطأ أثناء الحفظ. يرجى المحاولة مرة أخرى.");
         } finally {
             setIsSaving(false);
         }
     };
 
     const handleDelete = async (id: string) => {
-        if (confirm("هل أنت متأكد من حذف هذا الصنف من السجل؟")) {
+        if (await appConfirm("هل أنت متأكد من حذف هذا الصنف من السجل؟")) {
             // Optimistic UI & Cache Removal (0ms)
             setItems(prev => prev.filter(it => it.id !== id));
             removeCachedChild('products_registry', id);
@@ -296,27 +304,114 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
     };
 
     // Filter items
-    const filteredItems = items.filter(item => 
-        item.productName.toLowerCase().includes(searchTerm.toLowerCase()) || 
-        item.barcode.toLowerCase().includes(searchTerm.toLowerCase())
-    );
+    const filteredItems = useMemo(() => {
+        const q = searchTerm.toLowerCase();
+        if (!q) return items;
+        return items.filter(item => 
+            item.productName.toLowerCase().includes(q) || 
+            item.barcode.toLowerCase().includes(q)
+        );
+    }, [items, searchTerm]);
 
-    // Base64 image encoding helper for PDF
-    const getBase64ImageFromUrl = async (imageUrl: string) => {
-        const res = await fetch(imageUrl);
-        if (!res.ok) throw new Error("Failed to fetch image");
-        const blob = await res.blob();
-        if (!blob.type.startsWith("image/")) throw new Error("Not an image");
-        return new Promise<string>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onloadend = () => resolve(reader.result as string);
-            reader.onerror = reject;
-            reader.readAsDataURL(blob);
+    useEffect(() => {
+        setVisibleCount(30);
+    }, [searchTerm]);
+
+    useEffect(() => {
+        if (filteredItems.length <= visibleCount) return;
+        const el = loadMoreRef.current;
+        if (!el || typeof IntersectionObserver === 'undefined') return;
+        const observer = new IntersectionObserver(
+            (entries) => {
+                if (entries[0]?.isIntersecting) {
+                    setVisibleCount(prev => prev + 30);
+                }
+            },
+            { rootMargin: '250px' }
+        );
+        observer.observe(el);
+        return () => observer.disconnect();
+    }, [filteredItems.length, visibleCount]);
+
+    const visibleItems = useMemo(() => filteredItems.slice(0, visibleCount), [filteredItems, visibleCount]);
+
+    // Base64 image encoding helper for PDF (with memory cache, CacheStorage, fetch timeout, and canvas CORS fallback)
+    const getBase64ImageFromUrl = async (imageUrl: string): Promise<string> => {
+        if (!imageUrl) return '';
+        if (imageUrl.startsWith('data:image/')) return imageUrl;
+
+        return getCachedImageDataUrl(imageUrl, async (targetUrl) => {
+            const blobToDataUrl = (blob: Blob) => new Promise<string>((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onloadend = () => resolve((reader.result as string) || '');
+                reader.onerror = reject;
+                reader.readAsDataURL(blob);
+            });
+
+            try {
+                if (typeof caches !== 'undefined') {
+                    const cache = await caches.open('products-images-v1');
+                    const cached = await cache.match(targetUrl);
+                    if (cached) {
+                        const blob = await cached.blob();
+                        if (blob.type.startsWith('image/')) {
+                            return await blobToDataUrl(blob);
+                        }
+                    }
+                }
+            } catch {
+                // ignore cache error and fall through
+            }
+
+            try {
+                const controller = new AbortController();
+                const timer = setTimeout(() => controller.abort(), 4500);
+                const res = await fetch(targetUrl, { signal: controller.signal, mode: 'cors' });
+                clearTimeout(timer);
+                if (res.ok) {
+                    const blob = await res.blob();
+                    if (blob.type.startsWith('image/')) {
+                        return await blobToDataUrl(blob);
+                    }
+                }
+            } catch {
+                // fall through to Image canvas fallback
+            }
+
+            return new Promise<string>((resolve) => {
+                try {
+                    const img = new Image();
+                    img.crossOrigin = 'anonymous';
+                    const timer = setTimeout(() => resolve(''), 4000);
+                    img.onload = () => {
+                        clearTimeout(timer);
+                        try {
+                            const canvas = document.createElement('canvas');
+                            canvas.width = img.naturalWidth || img.width || 120;
+                            canvas.height = img.naturalHeight || img.height || 120;
+                            const ctx = canvas.getContext('2d');
+                            if (!ctx) return resolve('');
+                            ctx.drawImage(img, 0, 0);
+                            resolve(canvas.toDataURL('image/jpeg', 0.85));
+                        } catch {
+                            resolve('');
+                        }
+                    };
+                    img.onerror = () => {
+                        clearTimeout(timer);
+                        resolve('');
+                    };
+                    img.src = targetUrl;
+                } catch {
+                    resolve('');
+                }
+            });
         });
     };
 
     // Exports
-    const exportExcel = () => {
+    const exportExcel = async () => {
+        const XLSX = await loadXLSX();
         const dataToExport = filteredItems.map(item => ({
             "اسم الصنف": item.productName,
             "الباركود": item.barcode
@@ -335,151 +430,236 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
     };
 
     const exportPDF = async () => {
+        if (filteredItems.length === 0) {
+            showToast("لا توجد منتجات للتصدير");
+            return;
+        }
         showToast("جاري تجهيز ملف PDF...");
+        setPdfProgress(true, 'جاري إنشاء سجل المنتجات...', 25);
         try {
-            // إنشاء جدول HTML مخفي للتصدير لضمان دعم اللغة العربية وتنسيقات CSS
-            const container = document.createElement("div");
-            container.style.position = "absolute";
-            container.style.top = "-9999px";
-            container.style.left = "-9999px";
-            container.style.width = "800px";
-            container.style.backgroundColor = "#ffffff";
-            container.style.color = "#000000";
-            container.style.padding = "20px";
-            container.style.direction = "rtl";
-            container.style.fontFamily = "sans-serif";
-            
-            let html = `
-                <h1 style="text-align: center; color: #1e3a8a; margin-bottom: 20px;">سجل المنتجات</h1>
-                <table style="width: 100%; border-collapse: collapse; text-align: right;">
-                    <thead>
-                        <tr style="background-color: #f3f4f6;">
-                            <th style="padding: 10px; border: 1px solid #d1d5db;">الصنف</th>
-                            <th style="padding: 10px; border: 1px solid #d1d5db;">الباركود</th>
-                            <th style="padding: 10px; border: 1px solid #d1d5db;">العدد في البالة</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-            `;
-            
-            for (let item of filteredItems) {
-                html += `
-                    <tr>
-                        <td style="padding: 10px; border: 1px solid #d1d5db;">${item.productName || '-'}</td>
-                        <td style="padding: 10px; border: 1px solid #d1d5db;">${item.barcode || '-'}</td>
-                        <td style="padding: 10px; border: 1px solid #d1d5db;">${item.baleQuantity || '-'}</td>
-                    </tr>
-                `;
-            }
-            
-            html += `</tbody></table>`;
-            container.innerHTML = html;
-            document.body.appendChild(container);
-            
-            const canvas = await html2canvas(container, { scale: 2, useCORS: true });
-            document.body.removeChild(container);
-            
-            const imgData = canvas.toDataURL('image/jpeg', 1.0);
-            const pdf = new jsPDF('p', 'mm', 'a4');
-            const pdfWidth = pdf.internal.pageSize.getWidth();
-            const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
-            
-            pdf.addImage(imgData, 'JPEG', 0, 0, pdfWidth, pdfHeight);
-            pdf.save("سجل_المنتجات.pdf");
+            const bodyRows = filteredItems.map((item, idx) => ({
+                cells: [
+                    { text: idx + 1, bold: true },
+                    { text: item.productName || '-', align: 'right' as const, bold: true },
+                    { text: item.barcode || '-', dir: 'ltr' as const },
+                    { text: item.baleQuantity || '-', bold: true, color: '#1d4ed8' },
+                ],
+            }));
+
+            await exportHtmlReportToPdf({
+                filename: 'سجل_المنتجات.pdf',
+                orientation: 'p',
+                reportLabel: 'سجل المنتجات',
+                sections: [
+                    {
+                        title: 'سجل المنتجات',
+                        subtitle: `إجمالي الأصناف: ${filteredItems.length}`,
+                        metaLeft: [`تاريخ التصدير: ${new Date().toLocaleDateString('ar-EG')}`],
+                        compactHeader: true,
+                        accentColor: '#1e3a8a',
+                        headerBg: '#1e3a8a',
+                        columnWidths: ['8%', '46%', '26%', '20%'],
+                        headRows: [['م', 'الصنف', 'الباركود', 'العدد في البالة']],
+                        bodyRows,
+                    },
+                ],
+            });
+            showToast("تم تصدير ملف PDF بنجاح");
         } catch (error) {
             console.error("PDF Export error:", error);
-            alert("حدث خطأ أثناء تصدير ملف PDF.");
+            appAlert("حدث خطأ أثناء تصدير ملف PDF.");
+        } finally {
+            setPdfProgress(false);
         }
     };
 
-    // Advanced PDF Export with Images
+    // Advanced PDF Export with Images (paginated A4 sheets with cached images & optimized capture)
     const exportPDFWithImages = async () => {
-        showToast("جاري تحميل الصور وتجهيز ملف PDF، قد يستغرق بعض الوقت...");
+        if (isExportingPdf) return;
+        if (filteredItems.length === 0) {
+            showToast("لا توجد منتجات للتصدير");
+            return;
+        }
+        setIsExportingPdf(true);
+        setPdfProgress(true, 'جاري تحميل صور المنتجات...', 8);
+        showToast("جاري تحميل الصور وتجهيز ملف PDF...");
+
+        const escapeHtml = (val: string) =>
+            String(val ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+
+        const host = document.createElement("div");
+        host.style.position = "absolute";
+        host.style.top = "-9999px";
+        host.style.left = "-9999px";
+        host.style.zIndex = "-1";
+        host.style.backgroundColor = "#ffffff";
+
         try {
-            // إنشاء جدول HTML مخفي للتصدير لضمان دعم اللغة العربية والصور
-            const container = document.createElement("div");
-            container.style.position = "absolute";
-            container.style.top = "-9999px";
-            container.style.left = "-9999px";
-            container.style.width = "800px";
-            container.style.backgroundColor = "#ffffff";
-            container.style.color = "#000000";
-            container.style.padding = "20px";
-            container.style.direction = "rtl";
-            container.style.fontFamily = "sans-serif";
-            
-            let html = `
-                <h1 style="text-align: center; color: #1e3a8a; margin-bottom: 20px;">سجل المنتجات (بالصور)</h1>
-                <table style="width: 100%; border-collapse: collapse; text-align: right;">
-                    <thead>
-                        <tr style="background-color: #f3f4f6;">
-                            <th style="padding: 10px; border: 1px solid #d1d5db; width: 80px;">الصورة</th>
-                            <th style="padding: 10px; border: 1px solid #d1d5db;">الصنف</th>
-                            <th style="padding: 10px; border: 1px solid #d1d5db;">الباركود</th>
-                            <th style="padding: 10px; border: 1px solid #d1d5db;">العدد في البالة</th>
-                        </tr>
-                    </thead>
-                    <tbody>
-            `;
-            
-            for (let item of filteredItems) {
-                let imgSrc = "";
-                if (item.imageUrl) {
-                    try {
-                        imgSrc = await getBase64ImageFromUrl(item.imageUrl);
-                    } catch (e) {
-                        console.log("Failed to load image for PDF", e);
-                    }
-                }
-                
-                const imgTag = imgSrc ? `<img src="${imgSrc}" style="width: 60px; height: 60px; object-fit: cover; border-radius: 8px;" />` : '';
-                
-                html += `
-                    <tr>
-                        <td style="padding: 10px; border: 1px solid #d1d5db; text-align: center;">${imgTag}</td>
-                        <td style="padding: 10px; border: 1px solid #d1d5db; vertical-align: middle;">${item.productName || '-'}</td>
-                        <td style="padding: 10px; border: 1px solid #d1d5db; vertical-align: middle;">${item.barcode || '-'}</td>
-                        <td style="padding: 10px; border: 1px solid #d1d5db; vertical-align: middle;">${item.baleQuantity || '-'}</td>
-                    </tr>
-                `;
+            // Load images in parallel batches with in-memory cache so repeated exports are near-instant
+            const resolvedImages: string[] = new Array(filteredItems.length).fill('');
+            const batchSize = 8;
+            for (let i = 0; i < filteredItems.length; i += batchSize) {
+                const slice = filteredItems.slice(i, i + batchSize);
+                const results = await Promise.all(
+                    slice.map(async (item) => {
+                        const primarySrc = item.imageUrl || (item.images && item.images[0]) || '';
+                        if (!primarySrc) return '';
+                        try {
+                            return await getBase64ImageFromUrl(primarySrc);
+                        } catch {
+                            return '';
+                        }
+                    })
+                );
+                results.forEach((b64, offset) => {
+                    resolvedImages[i + offset] = b64;
+                });
+                const fetchPct = 10 + Math.round(((Math.min(i + batchSize, filteredItems.length)) / filteredItems.length) * 45);
+                setPdfProgress(true, `جاري تجهيز الصور (${Math.min(i + batchSize, filteredItems.length)} / ${filteredItems.length})...`, fetchPct);
             }
-            
-            html += `</tbody></table>`;
-            container.innerHTML = html;
-            document.body.appendChild(container);
-            
-            // Wait a small moment to ensure images in DOM are fully rendered
-            await new Promise(resolve => setTimeout(resolve, 500));
-            
-            const canvas = await html2canvas(container, { scale: 2, useCORS: true });
-            document.body.removeChild(container);
-            
-            const imgData = canvas.toDataURL('image/jpeg', 1.0);
-            const pdf = new jsPDF('p', 'mm', 'a4');
-            const pdfWidth = pdf.internal.pageSize.getWidth();
-            let pdfHeight = (canvas.height * pdfWidth) / canvas.width;
-            
-            // Handle multi-page if table is too long
-            const pageHeight = pdf.internal.pageSize.getHeight();
-            let position = 0;
-            
-            if (pdfHeight > pageHeight) {
-                while (pdfHeight > 0) {
-                    pdf.addImage(imgData, 'JPEG', 0, position, pdfWidth, (canvas.height * pdfWidth) / canvas.width);
-                    pdfHeight -= pageHeight;
-                    position -= pageHeight;
-                    if (pdfHeight > 0) {
-                        pdf.addPage();
-                    }
-                }
+
+            const now = new Date();
+            const exportDateStr = now.toLocaleDateString('ar-EG', { weekday: 'long', year: 'numeric', month: '2-digit', day: '2-digit' });
+            const exportTimeStr = now.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
+
+            const firstPageLimit = 10;
+            const nextPageLimit = 12;
+            const pageChunks: Array<{ item: RegistryItem; imgSrc: string; index: number }[]> = [];
+            const mapped = filteredItems.map((item, index) => ({
+                item,
+                imgSrc: resolvedImages[index] || '',
+                index
+            }));
+
+            if (mapped.length <= firstPageLimit) {
+                pageChunks.push(mapped);
             } else {
-                pdf.addImage(imgData, 'JPEG', 0, 0, pdfWidth, pdfHeight);
+                pageChunks.push(mapped.slice(0, firstPageLimit));
+                for (let idx = firstPageLimit; idx < mapped.length; idx += nextPageLimit) {
+                    pageChunks.push(mapped.slice(idx, idx + nextPageLimit));
+                }
             }
-            
+
+            const pageWidthPx = 920;
+            const pageMinHeightPx = Math.round(920 * (297 / 210));
+            const totalPages = pageChunks.length;
+
+            const pagesHtml = pageChunks.map((chunk, pIdx) => {
+                const headerHtml = pIdx === 0
+                    ? `
+                        <div style="border-bottom: 3px solid #1e3a8a; padding-bottom: 12px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center; gap: 16px;">
+                            <div style="text-align: right;">
+                                <div style="font-size: 22px; font-weight: 900; color: #1e3a8a;">شركة سوفت روز للتجارة الحديثة</div>
+                                <div style="font-size: 16px; font-weight: 800; color: #0f172a; margin-top: 4px;">سجل المنتجات بالصور</div>
+                                <div style="font-size: 13px; font-weight: 700; color: #1d4ed8; margin-top: 3px;">إجمالي الأصناف: ${filteredItems.length}</div>
+                            </div>
+                            <div style="text-align: left; font-size: 12px; font-weight: 700; color: #334155; background-color: #f8fafc; border: 1.5px solid #cbd5e1; border-radius: 10px; padding: 8px 14px; line-height: 1.7; flex-shrink: 0;">
+                                <div>تاريخ التصدير: ${escapeHtml(exportDateStr)}</div>
+                                <div>الساعة: ${escapeHtml(exportTimeStr)}</div>
+                            </div>
+                        </div>
+                    `
+                    : `
+                        <div style="border-bottom: 2px solid #1e3a8a; padding-bottom: 8px; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center;">
+                            <div style="font-size: 15px; font-weight: 900; color: #1e3a8a;">تابع: سجل المنتجات بالصور</div>
+                            <div style="font-size: 12px; font-weight: 700; color: #475569;">صفحة ${pIdx + 1} من ${totalPages}</div>
+                        </div>
+                    `;
+
+                const rowsHtml = chunk.map(({ item, imgSrc, index }, rIdx) => {
+                    const bg = rIdx % 2 === 0 ? '#ffffff' : '#f8fafc';
+                    const imgCell = imgSrc
+                        ? `<img src="${imgSrc}" style="width: 68px; height: 68px; object-fit: cover; border-radius: 8px; border: 1px solid #cbd5e1; display: block; margin: 0 auto;" />`
+                        : `<div style="width: 68px; height: 68px; border-radius: 8px; border: 1px dashed #94a3b8; background-color: #f1f5f9; color: #64748b; font-size: 10px; font-weight: 700; display: flex; align-items: center; justify-content: center; margin: 0 auto;">بدون صورة</div>`;
+
+                    return `
+                        <tr style="background-color: ${bg};">
+                            <td style="border: 1.5px solid #1e293b; padding: 8px 6px; text-align: center; vertical-align: middle; font-weight: 800;">${index + 1}</td>
+                            <td style="border: 1.5px solid #1e293b; padding: 8px; text-align: center; vertical-align: middle;">${imgCell}</td>
+                            <td style="border: 1.5px solid #1e293b; padding: 8px 10px; text-align: center; vertical-align: middle; font-weight: 800; color: #0f172a; word-break: break-word;">${escapeHtml(item.productName || '-')}</td>
+                            <td style="border: 1.5px solid #1e293b; padding: 8px 6px; text-align: center; vertical-align: middle; font-weight: 800; color: #1d4ed8;">${escapeHtml(item.baleQuantity || '-')}</td>
+                            <td style="border: 1.5px solid #1e293b; padding: 8px 8px; text-align: center; vertical-align: middle; font-weight: 700; font-family: monospace; font-size: 13px; color: #334155; direction: ltr;">${escapeHtml(item.barcode || '-')}</td>
+                        </tr>
+                    `;
+                }).join('');
+
+                return `
+                    <div class="prod-pdf-page" style="width: ${pageWidthPx}px; min-height: ${pageMinHeightPx}px; background-color: #ffffff; color: #0f172a; padding: 30px 36px; direction: rtl; font-family: Cairo, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; box-sizing: border-box; display: flex; flex-direction: column; justify-content: space-between; margin-bottom: 16px;">
+                        <div>
+                            ${headerHtml}
+                            <table style="width: 100%; border-collapse: collapse; table-layout: fixed; font-size: 13.5px; color: #0f172a;">
+                                <thead>
+                                    <tr style="background-color: #1e293b; color: #ffffff;">
+                                        <th style="width: 7%; border: 1.5px solid #1e293b; padding: 10px 6px; text-align: center; font-weight: 800;">م</th>
+                                        <th style="width: 15%; border: 1.5px solid #1e293b; padding: 10px 6px; text-align: center; font-weight: 800;">صورة المنتج</th>
+                                        <th style="width: 40%; border: 1.5px solid #1e293b; padding: 10px 8px; text-align: center; font-weight: 800;">اسم الصنف</th>
+                                        <th style="width: 15%; border: 1.5px solid #1e293b; padding: 10px 6px; text-align: center; font-weight: 800;">العدد في البالة</th>
+                                        <th style="width: 23%; border: 1.5px solid #1e293b; padding: 10px 6px; text-align: center; font-weight: 800;">الباركود</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    ${rowsHtml}
+                                </tbody>
+                            </table>
+                        </div>
+                        <div style="margin-top: 14px; padding-top: 8px; border-top: 1px solid #cbd5e1; display: flex; justify-content: space-between; align-items: center; font-size: 11px; font-weight: 700; color: #64748b;">
+                            <span>شركة سوفت روز للتجارة الحديثة — سجل المنتجات بالصور</span>
+                            <span>Developed by Amir Lamay</span>
+                            <span>صفحة ${pIdx + 1} من ${totalPages}</span>
+                        </div>
+                    </div>
+                `;
+            }).join('');
+
+            host.innerHTML = pagesHtml;
+            document.body.appendChild(host);
+            await new Promise(resolve => setTimeout(resolve, 90));
+
+            const [jsPDF, html2canvas] = await Promise.all([loadJsPDF(), loadHtml2Canvas()]);
+            const pdf = new jsPDF({ orientation: 'p', unit: 'mm', format: 'a4', compress: true });
+            const pdfWidth = pdf.internal.pageSize.getWidth();
+            const pdfPageHeight = pdf.internal.pageSize.getHeight();
+            const pageElements = Array.from(host.querySelectorAll('.prod-pdf-page')) as HTMLElement[];
+
+            for (let pIdx = 0; pIdx < pageElements.length; pIdx++) {
+                const pagePct = 58 + Math.round(((pIdx + 1) / pageElements.length) * 38);
+                setPdfProgress(true, `جاري إنشاء صفحة ${pIdx + 1} من ${pageElements.length}...`, pagePct);
+                const pageEl = pageElements[pIdx];
+                const canvas = await html2canvas(pageEl, {
+                    scale: 1.75,
+                    useCORS: true,
+                    allowTaint: true,
+                    backgroundColor: '#ffffff',
+                    logging: false,
+                    width: pageEl.offsetWidth,
+                    height: pageEl.offsetHeight
+                });
+                if (pIdx > 0) pdf.addPage();
+                const imgData = canvas.toDataURL('image/jpeg', 0.90);
+                const ratio = Math.min(pdfWidth / canvas.width, pdfPageHeight / canvas.height);
+                const drawW = canvas.width * ratio;
+                const drawH = canvas.height * ratio;
+                const offsetX = Math.max(0, (pdfWidth - drawW) / 2);
+                pdf.addImage(imgData, 'JPEG', offsetX, 0, drawW, drawH);
+            }
+
+            setPdfProgress(true, 'جاري حفظ الملف...', 98);
             pdf.save("سجل_المنتجات_بالصور.pdf");
+            showToast("تم تصدير ملف PDF بالصور بنجاح");
         } catch (error) {
             console.error("PDF Export error:", error);
-            alert("حدث خطأ أثناء تصدير ملف PDF بالصور.");
+            appAlert("حدث خطأ أثناء تصدير ملف PDF بالصور.");
+        } finally {
+            if (host.parentNode) {
+                host.parentNode.removeChild(host);
+            }
+            setPdfProgress(false);
+            setIsExportingPdf(false);
         }
     };
 
@@ -554,8 +734,13 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
                             <button onClick={exportExcel} className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded-xl font-bold flex items-center gap-2 transition text-sm">
                                 <FileSpreadsheet size={16} /> Excel
                             </button>
-                            <button onClick={exportPDFWithImages} className="bg-red-600 hover:bg-red-500 text-white px-4 py-2 rounded-xl font-bold flex items-center gap-2 transition text-sm">
-                                <FilePdf size={16} /> PDF
+                            <button
+                                onClick={exportPDFWithImages}
+                                disabled={isExportingPdf}
+                                className="bg-red-600 hover:bg-red-500 disabled:opacity-50 text-white px-4 py-2 rounded-xl font-bold flex items-center gap-2 transition text-sm cursor-pointer"
+                            >
+                                {isExportingPdf ? <Loader2 size={16} className="animate-spin" /> : <FilePdf size={16} />}
+                                <span>{isExportingPdf ? 'جاري التصدير...' : 'PDF'}</span>
                             </button>
                             <button onClick={() => {
                                 setEditingItemId(null);
@@ -612,7 +797,7 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
                 </div>
             ) : (
                 <div className={`overflow-y-auto custom-scrollbar flex-1 pb-20 ${viewMode === 'grid' ? 'grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-2 sm:gap-6' : 'grid grid-cols-2 sm:flex sm:flex-col gap-2 sm:gap-4'}`}>
-                    {filteredItems.map(item => (
+                    {visibleItems.map(item => (
                         <div key={item.id} className={`bg-gray-800/80 border border-white/10 rounded-2xl overflow-hidden shadow-xl hover:border-white/20 transition group flex flex-col ${viewMode === 'list' ? 'sm:flex-row' : ''}`}>
                             
                             {/* Image Section */}
@@ -708,6 +893,17 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
                             </div>
                         </div>
                     ))}
+                    {filteredItems.length > visibleCount && (
+                        <div ref={loadMoreRef} className="col-span-full py-3 flex justify-center">
+                            <button
+                                type="button"
+                                onClick={() => setVisibleCount(prev => prev + 30)}
+                                className="px-5 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-bold text-xs transition active:scale-95 cursor-pointer"
+                            >
+                                عرض المزيد ({filteredItems.length - visibleCount} صنف متبقي)
+                            </button>
+                        </div>
+                    )}
                 </div>
             )}
 
@@ -955,4 +1151,4 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
     );
 };
 
-export default ProductsRegistry;
+export default React.memo(ProductsRegistry);

@@ -1,9 +1,16 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { db } from '../firebase';
-import { ref, set, update, push } from 'firebase/database';
-import { onCachedValue } from '../firebaseCache';
-import { User, AttendanceRecord, AttendanceScheduleSettings, EmployeeBranchLocation } from '../types';
-import { validateEmployeeGeofence } from '../geoSecurity';
+import { ref, set, update, push, query, orderByKey, orderByChild, startAt, endAt, runTransaction } from 'firebase/database';
+import { onCachedValue, enqueueOrExecuteWrite, getLeaveYearStartMs } from '../firebaseCache';
+import { User, AttendanceRecord, AttendanceScheduleSettings, EmployeeBranchLocation, LeaveBalance, LeaveRecord, AttendanceBranchVisit, AttendanceBreakEntry } from '../types';
+import { validateEmployeeGeofence, parseCoordinates } from '../geoSecurity';
+import {
+    exportHtmlReportToPdf,
+    setPdfProgress,
+} from '../utils/pdfExport';
+import { useModalBodyLock } from '../utils/modalLock';
+import { appAlert, appConfirm } from '../utils/dialog';
+import { AttendanceRecordsModal } from './AttendanceRecordsModal';
 import { 
     Clock, AlertTriangle, LogIn, LogOut, Users, 
     CheckCircle2, Building2, Search, Calendar, 
@@ -15,23 +22,168 @@ import {
     PauseCircle, PlayCircle, Hourglass, Timer, Edit3,
     FileDown, Printer
 } from 'lucide-react';
-import jsPDF from 'jspdf';
-import html2canvas from 'html2canvas';
-import { AttendanceRecordsModal } from './AttendanceRecordsModal';
+
+const ARABIC_DAYS = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
+
+const normalizeArabicText = (text?: string): string => {
+    if (!text) return '';
+    return text
+        .trim()
+        .replace(/[\u064B-\u065F]/g, '')
+        .replace(/[أإآ]/g, 'ا')
+        .replace(/ى/g, 'ي')
+        .replace(/ة/g, 'ه')
+        .toLowerCase();
+};
+
+const getFirstName = (fullName?: string): string => {
+    const clean = (fullName || '').trim();
+    if (!clean) return 'موظف';
+    return clean.split(/\s+/)[0] || clean;
+};
+
+const getLocalISODate = (d: Date): string => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+};
+
+// Business day starts and resets daily at 1:00 AM local time
+const getAttendanceBusinessDate = (d: Date): string => {
+    const shifted = new Date(d.getTime() - 60 * 60 * 1000);
+    return getLocalISODate(shifted);
+};
+
+const formatClock12Hour = (date: Date) => {
+    let hours = date.getHours();
+    const minutes = date.getMinutes().toString().padStart(2, '0');
+    const seconds = date.getSeconds().toString().padStart(2, '0');
+    const ampm = hours >= 12 ? 'PM' : 'AM';
+    const ampmArabic = hours >= 12 ? 'مساءً' : 'صباحاً';
+    hours = hours % 12;
+    hours = hours ? hours : 12;
+    const strHours = hours.toString().padStart(2, '0');
+    return {
+        time: `${strHours}:${minutes}:${seconds}`,
+        ampm,
+        ampmArabic,
+    };
+};
+
+const LiveHeroClock: React.FC<{ isActive?: boolean }> = React.memo(({ isActive = true }) => {
+    const [now, setNow] = useState<Date>(() => new Date());
+    useEffect(() => {
+        if (!isActive) return;
+        setNow(new Date());
+        const timer = setInterval(() => setNow(new Date()), 1000);
+        return () => clearInterval(timer);
+    }, [isActive]);
+    const liveTimeObj = formatClock12Hour(now);
+    const currentDayName = ARABIC_DAYS[now.getDay()];
+    const todayDate = getLocalISODate(now);
+
+    return (
+        <div className="flex flex-col items-center">
+            <div className="flex items-baseline justify-center gap-3">
+                <span className="text-4xl sm:text-6xl md:text-7xl font-black tracking-wider text-white font-mono drop-shadow-[0_0_25px_rgba(59,130,246,0.3)]">
+                    {liveTimeObj.time}
+                </span>
+                <div className="flex flex-col text-right">
+                    <span className="text-xl sm:text-2xl font-black text-blue-400 font-mono">
+                        {liveTimeObj.ampm}
+                    </span>
+                    <span className="text-xs sm:text-sm font-bold text-gray-400">
+                        {liveTimeObj.ampmArabic}
+                    </span>
+                </div>
+            </div>
+            <div className="flex items-center gap-2 mt-2 text-xs sm:text-sm text-gray-300 font-bold bg-white/5 px-4 py-1.5 rounded-full border border-white/5">
+                <Calendar size={14} className="text-blue-400" />
+                <span>{currentDayName}</span>
+                <span className="text-white/30">•</span>
+                <span className="font-mono text-gray-300">{todayDate}</span>
+            </div>
+        </div>
+    );
+});
+
+const LiveModalClock: React.FC = React.memo(() => {
+    const [now, setNow] = useState<Date>(() => new Date());
+    useEffect(() => {
+        const timer = setInterval(() => setNow(new Date()), 1000);
+        return () => clearInterval(timer);
+    }, []);
+    const liveTimeObj = formatClock12Hour(now);
+    const currentDayName = ARABIC_DAYS[now.getDay()];
+    const todayDate = getLocalISODate(now);
+
+    return (
+        <div className="bg-gray-950/80 border border-white/10 p-4 rounded-2xl text-center space-y-1">
+            <span className="text-[11px] text-gray-400 font-bold block">الوقت المعتمد للتسجيل لحظياً</span>
+            <div className="text-3xl sm:text-4xl font-black font-mono text-emerald-400 tracking-wider">
+                {liveTimeObj.time}
+            </div>
+            <div className="text-xs font-bold text-gray-300">
+                {liveTimeObj.ampm} ({liveTimeObj.ampmArabic}) • {currentDayName} {todayDate}
+            </div>
+        </div>
+    );
+});
+
+const LiveCountdownBoxes: React.FC<{ targetEndTimestamp: number; isActive?: boolean }> = React.memo(({ targetEndTimestamp, isActive = true }) => {
+    const [nowMs, setNowMs] = useState<number>(() => Date.now());
+    useEffect(() => {
+        if (!isActive) return;
+        setNowMs(Date.now());
+        const timer = setInterval(() => setNowMs(Date.now()), 1000);
+        return () => clearInterval(timer);
+    }, [isActive]);
+    const diffMs = targetEndTimestamp - nowMs;
+    const totalSec = diffMs > 0 ? Math.floor(diffMs / 1000) : 0;
+    const days = Math.floor(totalSec / 86400);
+    const hours = Math.floor((totalSec % 86400) / 3600);
+    const minutes = Math.floor((totalSec % 3600) / 60);
+    const seconds = totalSec % 60;
+
+    return (
+        <div className="grid grid-cols-4 gap-1.5 sm:gap-4 w-full max-w-lg mb-4">
+            <div className="bg-gray-900/90 border border-amber-500/30 rounded-2xl p-2 sm:p-4 text-center shadow-lg">
+                <span className="block text-xl sm:text-4xl font-black text-amber-400 font-mono">{days}</span>
+                <span className="text-[10px] sm:text-xs text-amber-200/80 font-bold mt-1 block">يوم</span>
+            </div>
+            <div className="bg-gray-900/90 border border-amber-500/30 rounded-2xl p-2 sm:p-4 text-center shadow-lg">
+                <span className="block text-xl sm:text-4xl font-black text-white font-mono">{String(hours).padStart(2, '0')}</span>
+                <span className="text-[10px] sm:text-xs text-amber-200/80 font-bold mt-1 block">ساعة</span>
+            </div>
+            <div className="bg-gray-900/90 border border-amber-500/30 rounded-2xl p-2 sm:p-4 text-center shadow-lg">
+                <span className="block text-xl sm:text-4xl font-black text-white font-mono">{String(minutes).padStart(2, '0')}</span>
+                <span className="text-[10px] sm:text-xs text-amber-200/80 font-bold mt-1 block">دقيقة</span>
+            </div>
+            <div className="bg-gray-900/90 border border-amber-500/30 rounded-2xl p-2 sm:p-4 text-center shadow-lg">
+                <span className="block text-xl sm:text-4xl font-black text-amber-300 font-mono">{String(seconds).padStart(2, '0')}</span>
+                <span className="text-[10px] sm:text-xs text-amber-200/80 font-bold mt-1 block">ثانية</span>
+            </div>
+        </div>
+    );
+});
 
 interface Props {
     user: User;
     theme: string;
     markets: string[];
+    isActive?: boolean;
 }
 
-export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
+export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = true }) => {
     // Current live time
     const [currentTime, setCurrentTime] = useState<Date>(new Date());
     
     // Attendance & Users real-time data
     const [todayAttendance, setTodayAttendance] = useState<Record<string, AttendanceRecord>>({});
     const [allAttendanceHistory, setAllAttendanceHistory] = useState<Record<string, Record<string, AttendanceRecord>>>({});
+    const [loadOlderAttendance, setLoadOlderAttendance] = useState<boolean>(false);
+    const autoAbsentProcessedRef = useRef<Set<string>>(new Set());
     const [usersList, setUsersList] = useState<User[]>([]);
     const [searchQuery, setSearchQuery] = useState('');
     const [selectedBranch, setSelectedBranch] = useState<string>('all');
@@ -116,15 +268,40 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
     const [customEmpCheckIn, setCustomEmpCheckIn] = useState<string>('10:00');
     const [customEmpCheckOut, setCustomEmpCheckOut] = useState<string>('18:00');
 
-    // اختيار يوم محدد لعرض الحضور والانصراف المسجل به
-    const [selectedDayDate, setSelectedDayDate] = useState<string>(() => new Date().toISOString().split('T')[0]);
+    // اختيار يوم محدد لعرض الحضور والانصراف المسجل به (يتحدث تلقائياً الساعة 1 صباحاً)
+    const [selectedDayDate, setSelectedDayDate] = useState<string>(() => getAttendanceBusinessDate(new Date()));
     const [isSavingCustomSched, setIsSavingCustomSched] = useState<boolean>(false);
+    const [visibleEmployeesCount, setVisibleEmployeesCount] = useState<number>(30);
+    const empLoadMoreRef = useRef<HTMLDivElement>(null);
+
+    // Leaves & Weekly Off Balances (real-time)
+    const [leaveBalancesMap, setLeaveBalancesMap] = useState<Record<string, LeaveBalance>>({});
+    const [leaveHistoryList, setLeaveHistoryList] = useState<LeaveRecord[]>([]);
+
+    // Detail popup on clicking employee name & Personal History Modal ("السجل")
+    const [selectedEmployeeDetailRow, setSelectedEmployeeDetailRow] = useState<any | null>(null);
+    const [showPersonalHistoryModal, setShowPersonalHistoryModal] = useState<boolean>(false);
 
     // Check-in & Check-out Action Modal State
     const [showActionModal, setShowActionModal] = useState(false);
     const [actionModalMode, setActionModalMode] = useState<'check_in' | 'check_out'>('check_in');
     const [actionModalSelectedBranch, setActionModalSelectedBranch] = useState<string>('');
     const [branchSelectionError, setBranchSelectionError] = useState<string | null>(null);
+
+    const settingsSaveMsgTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const showTemporarySettingsMsg = useCallback((msg: string, duration = 3500) => {
+        setSettingsSaveMsg(msg);
+        if (settingsSaveMsgTimerRef.current) clearTimeout(settingsSaveMsgTimerRef.current);
+        settingsSaveMsgTimerRef.current = setTimeout(() => setSettingsSaveMsg(null), duration);
+    }, []);
+
+    useEffect(() => {
+        return () => {
+            if (settingsSaveMsgTimerRef.current) clearTimeout(settingsSaveMsgTimerRef.current);
+        };
+    }, []);
+
+    useModalBodyLock(showAdminSettings || showActionModal || Boolean(selectedEmployeeDetailRow) || showPersonalHistoryModal);
 
     // Helper to strip undefined values so Firebase Realtime Database never throws
     const sanitizeForFirebase = <T,>(data: T): T => {
@@ -161,18 +338,34 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
         return list;
     };
 
-    // Live clock ticker
+    // Coarse minute/date ticker (1-second UI updates are isolated inside LiveHeroClock/LiveModalClock/LiveCountdownBoxes)
     useEffect(() => {
+        if (!isActive) return;
+        setCurrentTime(new Date());
         const timer = setInterval(() => {
             setCurrentTime(new Date());
-        }, 1000);
+        }, 30000);
         return () => clearInterval(timer);
-    }, []);
+    }, [isActive]);
 
-    // Today's date YYYY-MM-DD
-    const todayDate = currentTime.toISOString().split('T')[0];
+    useEffect(() => {
+        setVisibleEmployeesCount(30);
+    }, [selectedDayDate, selectedBranch, searchQuery]);
 
-    // Listen to today's attendance & users
+    // Today's business date YYYY-MM-DD (resets daily at 01:00 AM local time)
+    const todayDate = getAttendanceBusinessDate(currentTime);
+    const prevTodayDateRef = useRef<string>(todayDate);
+
+    useEffect(() => {
+        if (prevTodayDateRef.current !== todayDate) {
+            if (selectedDayDate === prevTodayDateRef.current) {
+                setSelectedDayDate(todayDate);
+            }
+            prevTodayDateRef.current = todayDate;
+        }
+    }, [todayDate, selectedDayDate]);
+
+    // Listen to today's attendance & bounded current-cycle history (no full-node double subscription)
     useEffect(() => {
         const attendanceRef = ref(db, `attendance/${todayDate}`);
         const unsubAttendance = onCachedValue(attendanceRef, `attendance_${todayDate}`, (snapshot) => {
@@ -183,9 +376,25 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             }
         });
 
-        // Listen to all attendance history for real-time employee cycle stats (التأخيرات والغيابات لحظياً)
-        const allAttendanceRef = ref(db, 'attendance');
-        const unsubAllAttendance = onCachedValue(allAttendanceRef, 'attendance_all_history', (snapshot) => {
+        const [tY, tM, tD] = todayDate.split('-').map(Number);
+        const cycleStartObj = tD >= 21 ? new Date(tY, tM - 1, 21) : new Date(tY, tM - 2, 21);
+        const cycleStartStr = getLocalISODate(cycleStartObj);
+        const yesterdayObj = new Date(tY, tM - 1, tD - 1);
+        const yesterdayStr = getLocalISODate(yesterdayObj);
+
+        const historySource = loadOlderAttendance
+            ? ref(db, 'attendance')
+            : query(
+                ref(db, 'attendance'),
+                orderByKey(),
+                startAt(cycleStartStr),
+                endAt(yesterdayStr >= cycleStartStr ? yesterdayStr : cycleStartStr)
+            );
+        const historyCacheKey = loadOlderAttendance
+            ? 'attendance_all_history'
+            : `attendance_cycle_${cycleStartStr}`;
+
+        const unsubAllAttendance = onCachedValue(historySource, historyCacheKey, (snapshot) => {
             if (snapshot.exists()) {
                 setAllAttendanceHistory(snapshot.val() || {});
             } else {
@@ -193,6 +402,13 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             }
         });
 
+        return () => {
+            unsubAttendance();
+            unsubAllAttendance();
+        };
+    }, [todayDate, loadOlderAttendance]);
+
+    useEffect(() => {
         const usersRef = ref(db, 'users');
         const unsubUsers = onCachedValue(usersRef, 'users', (snapshot) => {
             if (snapshot.exists()) {
@@ -320,9 +536,34 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             }
         });
 
+        // Listen to Leave Balances (الإجازات الأسبوعية) and Leave History (سنوي / عارضة / غياب بإذن)
+        const leaveBalancesRef = ref(db, 'leave_balances');
+        const unsubLeaveBalances = onCachedValue(leaveBalancesRef, 'leave_balances', (snapshot) => {
+            if (snapshot.exists()) {
+                setLeaveBalancesMap(snapshot.val() || {});
+            } else {
+                setLeaveBalancesMap({});
+            }
+        });
+
+        const leaveHistoryQuery = query(
+            ref(db, 'leave_history'),
+            orderByChild('timestamp'),
+            startAt(getLeaveYearStartMs())
+        );
+        const unsubLeaveHistory = onCachedValue(leaveHistoryQuery, 'leave_history_recent', (snapshot) => {
+            if (snapshot.exists()) {
+                const list: LeaveRecord[] = [];
+                snapshot.forEach((child) => {
+                    list.push({ id: child.key!, ...child.val() });
+                });
+                setLeaveHistoryList(list);
+            } else {
+                setLeaveHistoryList([]);
+            }
+        });
+
         return () => {
-            unsubAttendance();
-            unsubAllAttendance();
             unsubUsers();
             unsubSchedules();
             unsubLocations();
@@ -332,17 +573,19 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             unsubEmpSchedules();
             unsubHiddenSchedEmp();
             unsubStarted();
+            unsubLeaveBalances();
+            unsubLeaveHistory();
         };
-    }, [todayDate]);
+    }, []);
 
     // Helper: Check if an employee is hidden from attendance
-    const isEmployeeHidden = (emp?: { key?: string; username?: string; isArchived?: boolean } | null): boolean => {
+    const isEmployeeHidden = useCallback((emp?: { key?: string; username?: string; isArchived?: boolean } | null): boolean => {
         if (!emp) return false;
         if (emp.isArchived) return true;
         const k1 = emp.key || '';
         const k2 = emp.username || '';
         return !!((k1 && hiddenEmployees[k1]) || (k2 && hiddenEmployees[k2]));
-    };
+    }, [hiddenEmployees]);
 
     // Helper: Toggle employee visibility in attendance
     const handleToggleEmployeeVisibility = async (empKey: string) => {
@@ -425,32 +668,50 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
     const userIdentifier = user.key || user.username || 'unknown_user';
     const myRecord = todayAttendance[userIdentifier];
 
-    // Compute branches that have a registered location (coordinates) for this employee
-    const employeeLocationBranches = useMemo(() => {
-        const branchSet = new Set<string>();
+    // Compute branches configured for this employee (all slots, plus which ones have registered GPS coordinates)
+    const { employeeLocationBranches, registeredCoordinateBranchSet } = useMemo(() => {
+        const allSlotBranches = new Set<string>();
+        const coordBranches = new Set<string>();
         const userSlots = allEmployeeLocations[userIdentifier] || 
                          (user.key ? allEmployeeLocations[user.key] : null) || 
                          (user.username ? allEmployeeLocations[user.username] : null) || 
                          [];
         userSlots.forEach(s => {
-            if (s.branchName && s.branchName.trim() && s.coordinates && s.coordinates.trim()) {
-                branchSet.add(s.branchName.trim());
+            const bName = (s.branchName || '').trim();
+            if (bName) {
+                allSlotBranches.add(bName);
+                if (s.coordinates && parseCoordinates(s.coordinates) !== null) {
+                    coordBranches.add(bName.toLowerCase());
+                }
             }
         });
-        return Array.from(branchSet);
+        return {
+            employeeLocationBranches: Array.from(allSlotBranches),
+            registeredCoordinateBranchSet: coordBranches
+        };
     }, [allEmployeeLocations, userIdentifier, user]);
 
-    // For check-in actions & dropdowns: only branches with registered location for employee
+    // Branches selectable in check-in/check-out modals
     const userRegisteredBranches = useMemo(() => {
-        if (employeeLocationBranches.length > 0) {
-            return employeeLocationBranches;
+        const set = new Set<string>(employeeLocationBranches);
+        if (Array.isArray((user as any).assignedMarkets)) {
+            ((user as any).assignedMarkets as string[]).forEach(m => {
+                if (m && m.trim()) set.add(m.trim());
+            });
         }
-        // If admin, fallback to markets
-        if (user.role === 'admin') {
-            return markets;
+        if (set.size === 0 || user.role === 'admin') {
+            markets.forEach(m => {
+                if (m && m.trim()) set.add(m.trim());
+            });
         }
-        return [];
-    }, [employeeLocationBranches, user.role, markets]);
+        return Array.from(set);
+    }, [employeeLocationBranches, user, markets]);
+
+    const isSelectedModalBranchUnregistered = useMemo(() => {
+        const trimmed = (actionModalSelectedBranch || '').trim().toLowerCase();
+        if (!trimmed) return false;
+        return !registeredCoordinateBranchSet.has(trimmed);
+    }, [actionModalSelectedBranch, registeredCoordinateBranchSet]);
 
     // Calculate employee's real-time delay days & absence days in the current work cycle (من 21 إلى 20)
     const { myCycleLateCount, myCycleAbsentCount } = useMemo(() => {
@@ -486,10 +747,34 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
         });
 
         return { myCycleLateCount: lateCount, myCycleAbsentCount: absentCount };
-    }, [allAttendanceHistory, user, userIdentifier, currentTime]);
+    }, [allAttendanceHistory, user, userIdentifier, todayDate]);
 
-    // Phase 3: Automatic Absence Rule at 12:00 PM (Skips hidden employees & requires isAttendanceStarted)
+    // Helper to resolve employee weekly off days & daily leave
+    const getEmployeeWeeklyDays = useCallback((empKey: string, empUsername?: string, empName?: string): string[] => {
+        const direct = leaveBalancesMap[empKey] || (empUsername ? leaveBalancesMap[empUsername] : undefined);
+        if (direct && Array.isArray(direct.weeklyDays)) return direct.weeklyDays;
+        const normName = normalizeArabicText(empName);
+        const found = (Object.values(leaveBalancesMap) as LeaveBalance[]).find(b =>
+            (b?.userId && (b.userId === empKey || b.userId === empUsername)) ||
+            (normName && normalizeArabicText(b?.employeeName) === normName)
+        );
+        return found && Array.isArray(found.weeklyDays) ? found.weeklyDays : [];
+    }, [leaveBalancesMap]);
+
+    const findEmployeeLeaveForDate = useCallback((dateStr: string, empKey: string, empUsername?: string, empName?: string): LeaveRecord | undefined => {
+        const normName = normalizeArabicText(empName);
+        const normUser = normalizeArabicText(empUsername);
+        return leaveHistoryList.find(l => {
+            if (l.date !== dateStr) return false;
+            if (l.userId && (l.userId === empKey || l.userId === empUsername)) return true;
+            const lNameNorm = normalizeArabicText(l.employeeName);
+            return (normName && lNameNorm === normName) || (normUser && lNameNorm === normUser);
+        });
+    }, [leaveHistoryList]);
+
+    // Phase 3: Automatic Absence Rule at 12:00 PM (Admin-only session + Atomic runTransaction)
     useEffect(() => {
+        if (user.role !== 'admin') return;
         if (!usersList || usersList.length === 0) return;
         if (!isAttendanceStarted || isSystemSuspended) return;
 
@@ -501,21 +786,36 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                 return;
             }
 
+            const todayArabicDay = ARABIC_DAYS[new Date(`${todayDate}T12:00:00`).getDay()];
+            const todayNormDay = normalizeArabicText(todayArabicDay);
+
             // If current time is 12:00 PM or later
             if (now.getHours() >= 12) {
                 for (const emp of usersList) {
-                    // System admins are not subject to daily branch attendance
-                    if (emp.role === 'admin') continue;
-
-                    // Skip employees hidden by management
+                    if (emp.role === 'admin' || emp.isArchived) continue;
                     if (isEmployeeHidden(emp)) continue;
 
                     const empKey = emp.key || emp.username;
                     if (!empKey) continue;
 
+                    // Never mark absent on employee's weekly off day
+                    const empWeeklyDays = getEmployeeWeeklyDays(empKey, emp.username, emp.name);
+                    if (empWeeklyDays.some(d => normalizeArabicText(d) === todayNormDay)) {
+                        continue;
+                    }
+
+                    // Never mark auto-absent if employee has a recorded leave today
+                    const empLeaveToday = findEmployeeLeaveForDate(todayDate, empKey, emp.username, emp.name);
+                    if (empLeaveToday) {
+                        continue;
+                    }
+
+                    const lockToken = `${todayDate}_${empKey}`;
+                    if (autoAbsentProcessedRef.current.has(lockToken)) continue;
+
                     const existing = todayAttendance[empKey];
-                    // If employee hasn't checked in and isn't already marked absent
                     if (!existing?.checkInTime && existing?.status !== 'absent') {
+                        autoAbsentProcessedRef.current.add(lockToken);
                         try {
                             const empUsername = emp.username || emp.key || empKey;
                             const empName = emp.name || emp.username || empKey;
@@ -523,14 +823,20 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                 userId: emp.key || empKey,
                                 username: empUsername,
                                 employeeName: empName,
-                                branchName: (emp.assignedMarkets && emp.assignedMarkets[0]) || 'الفرع الرئيسي',
+                                branchName: ((emp as any).assignedMarkets && (emp as any).assignedMarkets[0]) || 'الفرع الرئيسي',
                                 date: todayDate,
                                 status: 'absent',
                                 autoAbsent: true,
                                 note: 'غياب تلقائي (تجاوز الساعة 12:00 ظهراً دون تسجيل حضور)'
                             };
-                            await set(ref(db, `attendance/${todayDate}/${empKey}`), sanitizeForFirebase(absentRecord));
+                            await runTransaction(ref(db, `attendance/${todayDate}/${empKey}`), (current) => {
+                                if (current && (current.checkInTime || current.status === 'absent')) {
+                                    return;
+                                }
+                                return sanitizeForFirebase(absentRecord);
+                            });
                         } catch (err) {
+                            autoAbsentProcessedRef.current.delete(lockToken);
                             console.error('Error applying auto absence:', err);
                         }
                     }
@@ -539,10 +845,10 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
         };
 
         checkAndApplyAutoAbsence();
-    }, [todayDate, usersList, todayAttendance, hiddenEmployees, isAttendanceStarted, isSystemSuspended]);
+    }, [user.role, todayDate, usersList, todayAttendance, hiddenEmployees, isAttendanceStarted, isSystemSuspended, leaveBalancesMap, leaveHistoryList]);
 
-    // Handle "تسجيل الحضور" and "حضور بريك" with branch & GPS validation
-    const handleCheckIn = async (branchOverride?: string, checkType: 'regular' | 'break' = 'regular') => {
+    // Handle Break Out ("خروج بريك") & Break Return ("رجوع بريك") — atomic transaction & offline-safe
+    const handleBreakAction = async (breakMode: 'out' | 'return') => {
         if (!isAttendanceStarted) {
             setActionMessage({
                 type: 'error',
@@ -555,8 +861,123 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
         setIsSubmitting(true);
         setActionMessage(null);
         try {
-            const userBranch = branchOverride || (user.assignedMarkets && user.assignedMarkets.length > 0
-                ? user.assignedMarkets[0]
+            const now = new Date();
+            const ts = now.getTime();
+            const formattedTime = format12Hour(now);
+            const timeStr = `${formattedTime.time} ${formattedTime.ampm}`;
+            const firstName = getFirstName(user.name || user.username);
+            const recordPath = `attendance/${todayDate}/${userIdentifier}`;
+
+            const existingBreaks: AttendanceBreakEntry[] = Array.isArray(myRecord?.breaks)
+                ? myRecord!.breaks.map(b => ({ ...b }))
+                : [];
+
+            const baseRecord: AttendanceRecord = sanitizeForFirebase(myRecord ? { ...myRecord } : {
+                userId: user.key || user.username || userIdentifier,
+                username: user.username || user.key || userIdentifier,
+                employeeName: user.name || user.username || userIdentifier,
+                branchName: actionModalSelectedBranch || userRegisteredBranches[0] || 'غير محدد',
+                date: todayDate,
+                status: 'present',
+                breaks: existingBreaks
+            });
+
+            if (breakMode === 'out') {
+                existingBreaks.push({ outTime: timeStr, outTimestamp: ts });
+                const breakNote = myRecord?.note ? `${myRecord.note} | خروج بريك (${timeStr})` : `خروج بريك (${timeStr})`;
+                setTodayAttendance(prev => ({
+                    ...prev,
+                    [userIdentifier]: {
+                        ...baseRecord,
+                        breakOutTime: timeStr,
+                        breakOutTimestamp: ts,
+                        breaks: existingBreaks,
+                        note: breakNote
+                    }
+                }));
+
+                await enqueueOrExecuteWrite({
+                    type: 'transaction_attendance_break',
+                    path: recordPath,
+                    breakMode: 'out',
+                    timeStr,
+                    ts,
+                    baseRecord,
+                    createdAt: ts
+                });
+
+                setActionMessage({
+                    type: 'success',
+                    text: `أهلاً ${firstName}، تم تسجيل خروج بريك بنجاح في تمام الساعة ${timeStr}`
+                });
+            } else {
+                const lastOpenIdx = existingBreaks.map(b => !!b.outTime && !b.returnTime).lastIndexOf(true);
+                if (lastOpenIdx >= 0) {
+                    existingBreaks[lastOpenIdx] = {
+                        ...existingBreaks[lastOpenIdx],
+                        returnTime: timeStr,
+                        returnTimestamp: ts
+                    };
+                } else {
+                    existingBreaks.push({ returnTime: timeStr, returnTimestamp: ts });
+                }
+                const breakNote = myRecord?.note ? `${myRecord.note} | رجوع بريك (${timeStr})` : `رجوع بريك (${timeStr})`;
+                setTodayAttendance(prev => ({
+                    ...prev,
+                    [userIdentifier]: {
+                        ...baseRecord,
+                        breakReturnTime: timeStr,
+                        breakReturnTimestamp: ts,
+                        breaks: existingBreaks,
+                        note: breakNote
+                    }
+                }));
+
+                await enqueueOrExecuteWrite({
+                    type: 'transaction_attendance_break',
+                    path: recordPath,
+                    breakMode: 'return',
+                    timeStr,
+                    ts,
+                    baseRecord,
+                    createdAt: ts
+                });
+
+                setActionMessage({
+                    type: 'success',
+                    text: `أهلاً ${firstName}، تم تسجيل رجوع بريك بنجاح في تمام الساعة ${timeStr}`
+                });
+            }
+            setShowActionModal(false);
+        } catch (error: any) {
+            console.error('Error during break action:', error);
+            setActionMessage({
+                type: 'error',
+                text: error?.message || 'حدث خطأ أثناء تسجيل البريك.'
+            });
+        } finally {
+            setIsSubmitting(false);
+        }
+    };
+
+    // Handle "تسجيل الحضور" and "تسجيل حضور اخر" with branch & GPS validation
+    const handleCheckIn = async (branchOverride?: string, checkType: 'regular' | 'extra' = 'regular') => {
+        if (!isAttendanceStarted) {
+            setActionMessage({
+                type: 'error',
+                text: 'لم يتم بدء تسجيل الحضور والانصراف من الإدارة بعد! يرجى الانتظار حتى تفعيل التسجيل.'
+            });
+            setShowActionModal(false);
+            return;
+        }
+
+        setIsSubmitting(true);
+        setActionMessage(null);
+        setBranchSelectionError(null);
+        try {
+            const firstName = getFirstName(user.name || user.username);
+            const userBranch = branchOverride || ((user as any).assignedMarkets && (user as any).assignedMarkets.length > 0
+                ? (user as any).assignedMarkets[0]
                 : (markets[0] || 'الفرع الرئيسي'));
 
             const recordRef = ref(db, `attendance/${todayDate}/${userIdentifier}`);
@@ -564,7 +985,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             if (checkType === 'regular' && myRecord?.checkInTime) {
                 setActionMessage({
                     type: 'info',
-                    text: `لقد تم تسجيل حضورك مسبقاً اليوم في تمام الساعة: ${myRecord.checkInTime}`
+                    text: `أهلاً ${firstName}، لقد تم تسجيل حضورك مسبقاً اليوم في تمام الساعة: ${myRecord.checkInTime}`
                 });
                 setIsSubmitting(false);
                 setShowActionModal(false);
@@ -580,7 +1001,6 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             const geoValidation = await validateEmployeeGeofence(employeeSavedSlots, userBranch);
 
             if (!geoValidation.success) {
-                // Suspicion of Fake Location: Stop check-in and notify admin immediately!
                 if (geoValidation.isFakeSuspected) {
                     try {
                         const alertRef = ref(db, 'notifications/admin_alerts');
@@ -598,19 +1018,16 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                         console.error('Error sending admin alert for fake location:', err);
                     }
 
-                    setActionMessage({
-                        type: 'error',
-                        text: 'اشتباه: تم رصد محاولة استخدام برنامج Fake Location. تم إيقاف التسجيل وإرسال تنبيه للإدارة.'
-                    });
+                    const fakeMsg = 'اشتباه: تم رصد محاولة استخدام برنامج Fake Location. تم إيقاف التسجيل وإرسال تنبيه للإدارة.';
+                    setBranchSelectionError(fakeMsg);
+                    setActionMessage({ type: 'error', text: fakeMsg });
                     setIsSubmitting(false);
                     return;
                 }
 
-                // Geofence violation (> 1000 meters) or GPS error
-                setActionMessage({
-                    type: 'error',
-                    text: geoValidation.errorMessage || 'عفواً، أنت لست في إطار الفرع.'
-                });
+                const outMsg = geoValidation.errorMessage || 'انت خارج اطار الفرع';
+                setBranchSelectionError(outMsg);
+                setActionMessage({ type: 'error', text: outMsg });
                 setIsSubmitting(false);
                 return;
             }
@@ -618,44 +1035,83 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             const now = new Date();
             const formattedTime = format12Hour(now);
             const timeStr = `${formattedTime.time} ${formattedTime.ampm}`;
+            const isOutOfRangeBranch = !!geoValidation.isBranchUnregistered;
 
-            // Check if Break Return
-            if (checkType === 'break') {
-                const noteText = myRecord?.note ? `${myRecord.note} | حضور بريك (${timeStr})` : `حضور بريك (${timeStr})`;
-                if (myRecord) {
-                    await update(recordRef, sanitizeForFirebase({
-                        branchName: userBranch,
-                        status: 'present',
-                        note: noteText,
-                        distanceMeters: geoValidation.distanceMeters,
-                        locationCoords: geoValidation.userCoords ? `${geoValidation.userCoords.lat.toFixed(6)}, ${geoValidation.userCoords.lon.toFixed(6)}` : undefined
-                    }));
-                } else {
-                    const newRecord: AttendanceRecord = {
-                        userId: user.key || user.username || userIdentifier,
-                        username: user.username || user.key || userIdentifier,
-                        employeeName: user.name || user.username || userIdentifier,
-                        branchName: userBranch,
-                        date: todayDate,
-                        checkInTime: timeStr,
-                        checkInTimestamp: now.getTime(),
-                        status: 'present',
-                        note: 'حضور بريك',
-                        distanceMeters: geoValidation.distanceMeters,
-                        locationCoords: geoValidation.userCoords ? `${geoValidation.userCoords.lat.toFixed(6)}, ${geoValidation.userCoords.lon.toFixed(6)}` : undefined
-                    };
-                    await set(recordRef, sanitizeForFirebase(newRecord));
+            // Extra branch check-in ("تسجيل حضور اخر")
+            if (checkType === 'extra') {
+                const existingVisits: AttendanceBranchVisit[] = Array.isArray(myRecord?.branchVisits)
+                    ? myRecord!.branchVisits.map(v => ({ ...v }))
+                    : [];
+                if (existingVisits.length === 0 && myRecord?.checkInTime && myRecord?.branchName) {
+                    existingVisits.push({
+                        branchName: myRecord.branchName,
+                        time: myRecord.checkInTime,
+                        timestamp: myRecord.checkInTimestamp || now.getTime(),
+                        type: 'check_in',
+                        isOutOfRange: !!myRecord.isOutOfRange
+                    });
                 }
+                const visitEntry: AttendanceBranchVisit = {
+                    branchName: userBranch,
+                    time: timeStr,
+                    timestamp: now.getTime(),
+                    type: 'extra_check_in',
+                    isOutOfRange: isOutOfRangeBranch
+                };
+                existingVisits.push(visitEntry);
+
+                const noteAddition = `حضور فرع ${userBranch} (${timeStr})${isOutOfRangeBranch ? ' - خارج إطار الفرع' : ''}`;
+                const nextNote = myRecord?.note ? `${myRecord.note} | ${noteAddition}` : noteAddition;
+                const extraPatch = sanitizeForFirebase({
+                    branchName: userBranch,
+                    checkInTime: myRecord?.checkInTime || timeStr,
+                    checkInTimestamp: myRecord?.checkInTimestamp || now.getTime(),
+                    isOutOfRange: isOutOfRangeBranch || !!myRecord?.isOutOfRange,
+                    distanceMeters: geoValidation.distanceMeters,
+                    locationCoords: geoValidation.userCoords ? `${geoValidation.userCoords.lat.toFixed(6)}, ${geoValidation.userCoords.lon.toFixed(6)}` : undefined
+                });
+                const baseExtraRecord: AttendanceRecord = sanitizeForFirebase(myRecord ? { ...myRecord } : {
+                    userId: user.key || user.username || userIdentifier,
+                    username: user.username || user.key || userIdentifier,
+                    employeeName: user.name || user.username || userIdentifier,
+                    branchName: userBranch,
+                    date: todayDate,
+                    checkInTime: timeStr,
+                    checkInTimestamp: now.getTime(),
+                    status: 'present'
+                });
+
+                setTodayAttendance(prev => ({
+                    ...prev,
+                    [userIdentifier]: {
+                        ...baseExtraRecord,
+                        ...extraPatch,
+                        branchVisits: existingVisits,
+                        note: nextNote
+                    }
+                }));
+
+                await enqueueOrExecuteWrite({
+                    type: 'transaction_attendance_visit',
+                    path: `attendance/${todayDate}/${userIdentifier}`,
+                    visit: sanitizeForFirebase(visitEntry),
+                    patch: extraPatch,
+                    noteAddition,
+                    baseRecord: baseExtraRecord,
+                    createdAt: now.getTime()
+                });
 
                 setActionMessage({
-                    type: 'success',
-                    text: `تم تسجيل حضور البريك بنجاح في تمام الساعة ${timeStr} بالفرع: ${userBranch}`
+                    type: isOutOfRangeBranch ? 'error' : 'success',
+                    text: isOutOfRangeBranch
+                        ? `أهلاً ${firstName}، انت خارج اطار الفرع (${userBranch}) - تم تسجيل دخولك الساعة ${timeStr}`
+                        : `أهلاً ${firstName}، تم تسجيل حضور آخر بالفرع (${userBranch}) في تمام الساعة ${timeStr}`
                 });
                 setShowActionModal(false);
                 return;
             }
 
-            // Regular Check-In: Delay calculation based on custom approved schedule or scheduleCheckIn and gracePeriodMinutes
+            // Regular Morning Check-In: Delay calculation based on custom approved schedule or scheduleCheckIn and gracePeriodMinutes
             let isLate = false;
             let delayMinutes = 0;
             const empCustomSched = employeeCustomSchedules[userIdentifier] || 
@@ -673,7 +1129,19 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                 }
             }
 
-            const newRecord: AttendanceRecord = {
+            const initialVisit: AttendanceBranchVisit = {
+                branchName: userBranch,
+                time: timeStr,
+                timestamp: now.getTime(),
+                type: 'check_in',
+                isOutOfRange: isOutOfRangeBranch
+            };
+            const initialVisits: AttendanceBranchVisit[] = [initialVisit];
+            const checkInNote = isLate
+                ? `تأخير ${delayMinutes} دقيقة - خصم ربع يوم${isOutOfRangeBranch ? ' | خارج إطار الفرع' : ''}`
+                : (isOutOfRangeBranch ? 'خارج إطار الفرع (غير مسجل اللوكيشن)' : undefined);
+
+            const newRecord: AttendanceRecord = sanitizeForFirebase({
                 userId: user.key || user.username || userIdentifier,
                 username: user.username || user.key || userIdentifier,
                 employeeName: user.name || user.username || userIdentifier,
@@ -683,25 +1151,55 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                 checkInTimestamp: now.getTime(),
                 status: 'present',
                 isLate: isLate,
+                isOutOfRange: isOutOfRangeBranch,
+                branchVisits: initialVisits,
                 delayPenalty: isLate ? 'خصم ربع يوم' : undefined,
                 penaltyAmount: isLate ? 0.25 : 0,
-                note: isLate ? `تأخير ${delayMinutes} دقيقة - خصم ربع يوم` : undefined,
+                note: checkInNote,
                 distanceMeters: geoValidation.distanceMeters,
                 locationCoords: geoValidation.userCoords ? `${geoValidation.userCoords.lat.toFixed(6)}, ${geoValidation.userCoords.lon.toFixed(6)}` : undefined
-            };
+            });
 
-            await set(recordRef, sanitizeForFirebase(newRecord));
+            setTodayAttendance(prev => ({
+                ...prev,
+                [userIdentifier]: { ...(prev[userIdentifier] || {}), ...newRecord }
+            }));
+
+            await enqueueOrExecuteWrite({
+                type: 'transaction_attendance_visit',
+                path: `attendance/${todayDate}/${userIdentifier}`,
+                visit: sanitizeForFirebase(initialVisit),
+                patch: sanitizeForFirebase({
+                    branchName: userBranch,
+                    checkInTime: timeStr,
+                    checkInTimestamp: now.getTime(),
+                    isLate,
+                    isOutOfRange: isOutOfRangeBranch,
+                    delayPenalty: isLate ? 'خصم ربع يوم' : undefined,
+                    penaltyAmount: isLate ? 0.25 : 0,
+                    distanceMeters: geoValidation.distanceMeters,
+                    locationCoords: geoValidation.userCoords ? `${geoValidation.userCoords.lat.toFixed(6)}, ${geoValidation.userCoords.lon.toFixed(6)}` : undefined
+                }),
+                noteAddition: checkInNote,
+                baseRecord: newRecord,
+                createdAt: now.getTime()
+            });
             setShowActionModal(false);
 
-            if (isLate) {
+            if (isOutOfRangeBranch) {
                 setActionMessage({
                     type: 'error',
-                    text: `تم تسجيل ميعادك بـ (${timeStr}) بالفرع (${userBranch})، تأخير! خصم ربع يوم.`
+                    text: `أهلاً ${firstName}، انت خارج اطار الفرع (${userBranch}) - تم تسجيل ميعادك (${timeStr})${isLate ? ' مع تأخير: خصم ربع يوم' : ''}`
+                });
+            } else if (isLate) {
+                setActionMessage({
+                    type: 'error',
+                    text: `أهلاً ${firstName}، تم تسجيل ميعادك بـ (${timeStr}) بالفرع (${userBranch})، تأخير! خصم ربع يوم.`
                 });
             } else {
                 setActionMessage({
                     type: 'success',
-                    text: `تم تسجيل الحضور بنجاح في تمام الساعة ${timeStr} بالفرع: ${userBranch}`
+                    text: `أهلاً ${firstName}، تم تسجيل الحضور بنجاح في تمام الساعة ${timeStr} بالفرع: ${userBranch}`
                 });
             }
         } catch (error: any) {
@@ -715,7 +1213,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
         }
     };
 
-    // Handle "تسجيل الانصراف" with Geofencing & Anti-Fake GPS Verification
+    // Handle "تسجيل الانصراف" from ANY registered branch of the employee
     const handleCheckOut = async (branchOverride?: string) => {
         if (!isAttendanceStarted) {
             setActionMessage({
@@ -728,7 +1226,9 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
 
         setIsSubmitting(true);
         setActionMessage(null);
+        setBranchSelectionError(null);
         try {
+            const firstName = getFirstName(user.name || user.username);
             const recordRef = ref(db, `attendance/${todayDate}/${userIdentifier}`);
 
             if (!myRecord?.checkInTime) {
@@ -744,7 +1244,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             if (myRecord?.checkOutTime) {
                 setActionMessage({
                     type: 'info',
-                    text: `لقد تم تسجيل انصرافك مسبقاً اليوم في تمام الساعة: ${myRecord.checkOutTime}`
+                    text: `أهلاً ${firstName}، لقد تم تسجيل انصرافك مسبقاً اليوم في تمام الساعة: ${myRecord.checkOutTime}`
                 });
                 setIsSubmitting(false);
                 setShowActionModal(false);
@@ -752,18 +1252,17 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             }
 
             const userBranch = branchOverride || myRecord.branchName || 
-                               ((user.assignedMarkets && user.assignedMarkets.length > 0) ? user.assignedMarkets[0] : (markets[0] || 'الفرع الرئيسي'));
+                               (((user as any).assignedMarkets && (user as any).assignedMarkets.length > 0) ? (user as any).assignedMarkets[0] : (markets[0] || 'الفرع الرئيسي'));
 
-            // Phase 4: Geolocation Geofencing & Anti-Fake GPS
+            // Phase 4: Geolocation Geofencing allowing ANY registered branch for check-out
             const employeeSavedSlots = allEmployeeLocations[userIdentifier] || 
                                        (user.key ? allEmployeeLocations[user.key] : null) || 
                                        (user.username ? allEmployeeLocations[user.username] : null) || 
                                        [];
 
-            const geoValidation = await validateEmployeeGeofence(employeeSavedSlots, userBranch);
+            const geoValidation = await validateEmployeeGeofence(employeeSavedSlots, userBranch, { allowAnyRegisteredBranch: true });
 
             if (!geoValidation.success) {
-                // Suspicion of Fake Location: Stop checkout and notify admin!
                 if (geoValidation.isFakeSuspected) {
                     try {
                         const alertRef = ref(db, 'notifications/admin_alerts');
@@ -781,19 +1280,16 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                         console.error('Error sending admin alert for fake location:', err);
                     }
 
-                    setActionMessage({
-                        type: 'error',
-                        text: 'اشتباه: تم رصد محاولة استخدام برنامج Fake Location. تم إيقاف التسجيل وإرسال تنبيه للإدارة.'
-                    });
+                    const fakeMsg = 'اشتباه: تم رصد محاولة استخدام برنامج Fake Location. تم إيقاف التسجيل وإرسال تنبيه للإدارة.';
+                    setBranchSelectionError(fakeMsg);
+                    setActionMessage({ type: 'error', text: fakeMsg });
                     setIsSubmitting(false);
                     return;
                 }
 
-                // Geofence violation (> 1000 meters) or GPS error
-                setActionMessage({
-                    type: 'error',
-                    text: geoValidation.errorMessage || 'عفواً، أنت لست في إطار الفرع.'
-                });
+                const outMsg = geoValidation.errorMessage || 'انت خارج اطار الفرع';
+                setBranchSelectionError(outMsg);
+                setActionMessage({ type: 'error', text: outMsg });
                 setIsSubmitting(false);
                 return;
             }
@@ -801,19 +1297,64 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             const now = new Date();
             const formattedTime = format12Hour(now);
             const timeStr = `${formattedTime.time} ${formattedTime.ampm}`;
+            const isOutOfRangeBranch = !!geoValidation.isBranchUnregistered;
 
-            await update(recordRef, sanitizeForFirebase({
+            const existingVisits: AttendanceBranchVisit[] = Array.isArray(myRecord?.branchVisits)
+                ? myRecord!.branchVisits.map(v => ({ ...v }))
+                : [];
+            if (existingVisits.length === 0 && myRecord?.checkInTime && myRecord?.branchName) {
+                existingVisits.push({
+                    branchName: myRecord.branchName,
+                    time: myRecord.checkInTime,
+                    timestamp: myRecord.checkInTimestamp || now.getTime(),
+                    type: 'check_in',
+                    isOutOfRange: !!myRecord.isOutOfRange
+                });
+            }
+            const checkOutVisit: AttendanceBranchVisit = {
+                branchName: userBranch,
+                time: timeStr,
+                timestamp: now.getTime(),
+                type: 'check_out',
+                isOutOfRange: isOutOfRangeBranch
+            };
+            existingVisits.push(checkOutVisit);
+
+            const checkOutPatch = sanitizeForFirebase({
                 checkOutTime: timeStr,
                 checkOutTimestamp: now.getTime(),
+                checkOutBranch: userBranch,
                 status: 'departed',
-                branchName: userBranch,
+                isOutOfRange: isOutOfRangeBranch || !!myRecord.isOutOfRange,
                 distanceMeters: geoValidation.distanceMeters,
                 locationCoords: geoValidation.userCoords ? `${geoValidation.userCoords.lat.toFixed(6)}, ${geoValidation.userCoords.lon.toFixed(6)}` : undefined
+            });
+            const baseOutRecord = sanitizeForFirebase({ ...myRecord });
+
+            setTodayAttendance(prev => ({
+                ...prev,
+                [userIdentifier]: {
+                    ...baseOutRecord,
+                    ...checkOutPatch,
+                    branchVisits: existingVisits
+                }
             }));
 
+            await enqueueOrExecuteWrite({
+                type: 'transaction_attendance_visit',
+                path: `attendance/${todayDate}/${userIdentifier}`,
+                visit: sanitizeForFirebase(checkOutVisit),
+                patch: checkOutPatch,
+                baseRecord: baseOutRecord,
+                isCheckOut: true,
+                createdAt: now.getTime()
+            });
+
             setActionMessage({
-                type: 'success',
-                text: `تم تسجيل الانصراف بنجاح في تمام الساعة ${timeStr} بالفرع: ${userBranch}`
+                type: isOutOfRangeBranch ? 'error' : 'success',
+                text: isOutOfRangeBranch
+                    ? `أهلاً ${firstName}، انت خارج اطار الفرع (${userBranch}) - تم تسجيل الانصراف الساعة ${timeStr}`
+                    : `أهلاً ${firstName}، تم تسجيل الانصراف بنجاح في تمام الساعة ${timeStr} بالفرع: ${userBranch}`
             });
             setShowActionModal(false);
         } catch (error: any) {
@@ -828,7 +1369,18 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
     };
 
     // Execute attendance action from modal with branch confirmation
-    const executeAttendanceAction = (actionType: 'check_in' | 'break_return' | 'check_out') => {
+    const executeAttendanceAction = (actionType: 'check_in' | 'extra_check_in' | 'break_out' | 'break_return' | 'check_out') => {
+        if (actionType === 'break_out') {
+            setBranchSelectionError(null);
+            handleBreakAction('out');
+            return;
+        }
+        if (actionType === 'break_return') {
+            setBranchSelectionError(null);
+            handleBreakAction('return');
+            return;
+        }
+
         if (!actionModalSelectedBranch || !actionModalSelectedBranch.trim()) {
             setBranchSelectionError('يرجى تحديد الفرع أولاً قبل تسجيل الحضور أو الانصراف!');
             return;
@@ -837,8 +1389,8 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
 
         if (actionType === 'check_in') {
             handleCheckIn(actionModalSelectedBranch, 'regular');
-        } else if (actionType === 'break_return') {
-            handleCheckIn(actionModalSelectedBranch, 'break');
+        } else if (actionType === 'extra_check_in') {
+            handleCheckIn(actionModalSelectedBranch, 'extra');
         } else if (actionType === 'check_out') {
             handleCheckOut(actionModalSelectedBranch);
         }
@@ -882,7 +1434,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
     // Phase 2: Capture device coordinates helper
     const handleGetDeviceCoordinates = (index: number) => {
         if (!navigator.geolocation) {
-            alert("خاصية تحديد الموقع الجغرافي غير مدعومة في متصفحك");
+            appAlert("خاصية تحديد الموقع الجغرافي غير مدعومة في متصفحك");
             return;
         }
         navigator.geolocation.getCurrentPosition(
@@ -891,7 +1443,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                 handleUpdateSlotField(index, 'coordinates', coords);
             },
             (err) => {
-                alert(`تعذر جلب الموقع الجغرافي: ${err.message}`);
+                appAlert(`تعذر جلب الموقع الجغرافي: ${err.message}`);
             },
             { enableHighAccuracy: true, timeout: 10000 }
         );
@@ -935,17 +1487,17 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             } catch (e) {
                 console.error('LocalStorage write error:', e);
             }
-            setSettingsSaveMsg(
+            showTemporarySettingsMsg(
                 !nextSuspended
                     ? "تم فتح تسجيل الحضور والانصراف لجميع الحسابات لحظياً!"
                     : nextShowAdminReg
                     ? "تم تعليق التسجيل مع إظهار وتفعيل التسجيل لصلاحيات Admin فقط!"
-                    : "تم تعليق التسجيل وحساب العداد التنازلي بنجاح!"
+                    : "تم تعليق التسجيل وحساب العداد التنازلي بنجاح!",
+                3500
             );
-            setTimeout(() => setSettingsSaveMsg(null), 3500);
         } catch (error) {
             console.error("Error saving suspension settings:", error);
-            alert("حدث خطأ أثناء حفظ حالة تعليق النظام، يرجى المحاولة مجدداً.");
+            appAlert("حدث خطأ أثناء حفظ حالة تعليق النظام، يرجى المحاولة مجدداً.");
         } finally {
             setIsSavingSettings(false);
         }
@@ -968,12 +1520,11 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             setAttendanceStartedInfo(payload);
             setTodayAttendance({});
             setAllAttendanceHistory({});
-            setSettingsSaveMsg("تم بنجاح بدء تسجيل الحضور والانصراف ومسح أي تسجيلات عشوائية سابقة!");
+            showTemporarySettingsMsg("تم بنجاح بدء تسجيل الحضور والانصراف ومسح أي تسجيلات عشوائية سابقة!", 4000);
             setActionMessage({
                 type: 'success',
                 text: "تم بنجاح بدء تسجيل الحضور والانصراف وتصفير أي تسجيلات سابقة!"
             });
-            setTimeout(() => setSettingsSaveMsg(null), 4000);
         } catch (e: any) {
             console.error("Error starting attendance:", e);
             setActionMessage({
@@ -996,12 +1547,11 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             await set(ref(db, 'attendance_settings/is_started'), sanitizeForFirebase(payload));
             setIsAttendanceStarted(false);
             setAttendanceStartedInfo(payload);
-            setSettingsSaveMsg("تم إيقاف تسجيل الحضور والانصراف بنجاح.");
+            showTemporarySettingsMsg("تم إيقاف تسجيل الحضور والانصراف بنجاح.", 4000);
             setActionMessage({
                 type: 'info',
                 text: "تم إيقاف تسجيل الحضور والانصراف مؤقتاً."
             });
-            setTimeout(() => setSettingsSaveMsg(null), 4000);
         } catch (e) {
             console.error(e);
         } finally {
@@ -1015,12 +1565,11 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             await set(ref(db, 'attendance'), null);
             setTodayAttendance({});
             setAllAttendanceHistory({});
-            setSettingsSaveMsg("تم تصفير وحذف جميع السجلات العشوائية السابقة بنجاح!");
+            showTemporarySettingsMsg("تم تصفير وحذف جميع السجلات العشوائية السابقة بنجاح!", 4000);
             setActionMessage({
                 type: 'success',
                 text: "تم تصفير وحذف جميع السجلات العشوائية السابقة بنجاح!"
             });
-            setTimeout(() => setSettingsSaveMsg(null), 4000);
         } catch (e: any) {
             console.error(e);
             setActionMessage({
@@ -1045,26 +1594,25 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                     updatedAt: Date.now(),
                     updatedBy: user.name || user.username || 'Admin'
                 }));
-                setSettingsSaveMsg("تم حفظ مواعيد العمل وفترة السماح بنجاح!");
+                showTemporarySettingsMsg("تم حفظ مواعيد العمل وفترة السماح بنجاح!", 3500);
             } else if (activeTab === 'locations') {
                 if (!selectedEmployeeId) {
-                    alert("يرجى اختيار الموظف أولاً");
+                    appAlert("يرجى اختيار الموظف أولاً");
                     setIsSavingSettings(false);
                     return;
                 }
                 await set(ref(db, `attendance_settings/employee_locations/${selectedEmployeeId}`), sanitizeForFirebase(branchSlots));
-                setSettingsSaveMsg("تم حفظ الفروع وإحداثيات اللوكيشن للموظف بنجاح!");
+                showTemporarySettingsMsg("تم حفظ الفروع وإحداثيات اللوكيشن للموظف بنجاح!", 3500);
             } else if (activeTab === 'employees') {
                 await set(ref(db, 'attendance_settings/hidden_employees'), sanitizeForFirebase(hiddenEmployees));
-                setSettingsSaveMsg("تم حفظ إعدادات ظهور وإخفاء العاملين بنجاح!");
+                showTemporarySettingsMsg("تم حفظ إعدادات ظهور وإخفاء العاملين بنجاح!", 3500);
             } else if (activeTab === 'advanced') {
                 await handleSaveSuspensionSettings();
                 return;
             }
-            setTimeout(() => setSettingsSaveMsg(null), 3500);
         } catch (error) {
             console.error("Error saving admin settings:", error);
-            alert("حدث خطأ أثناء حفظ الإعدادات، يرجى المحاولة مجدداً.");
+            appAlert("حدث خطأ أثناء حفظ الإعدادات، يرجى المحاولة مجدداً.");
         } finally {
             setIsSavingSettings(false);
         }
@@ -1084,7 +1632,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             });
         } catch (e) {
             console.error('Error saving notice message:', e);
-            alert('حدث خطأ أثناء حفظ رسالة الملاحظة');
+            appAlert('حدث خطأ أثناء حفظ رسالة الملاحظة');
         } finally {
             setIsSavingNotice(false);
         }
@@ -1109,11 +1657,10 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                 checkOutTime: outTime,
                 approvedAt: Date.now()
             }));
-            setSettingsSaveMsg('تم اعتماد وحفظ مواعيد الموظف بنجاح!');
-            setTimeout(() => setSettingsSaveMsg(null), 3000);
+            showTemporarySettingsMsg('تم اعتماد وحفظ مواعيد الموظف بنجاح!', 3000);
         } catch (e) {
             console.error('Error saving employee custom schedule:', e);
-            alert('حدث خطأ أثناء حفظ ميعاد الموظف');
+            appAlert('حدث خطأ أثناء حفظ ميعاد الموظف');
         } finally {
             setIsSavingCustomSched(false);
         }
@@ -1126,8 +1673,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             delete updated[empKeyToRemove];
             setEmployeeCustomSchedules(updated);
             await set(ref(db, `attendance_settings/employee_custom_schedules/${empKeyToRemove}`), null);
-            setSettingsSaveMsg('تم إلغاء الميعاد المخصص والعودة للمواعيد العامة.');
-            setTimeout(() => setSettingsSaveMsg(null), 3000);
+            showTemporarySettingsMsg('تم إلغاء الميعاد المخصص والعودة للمواعيد العامة.', 3000);
         } catch (e) {
             console.error('Error removing employee schedule:', e);
         }
@@ -1136,7 +1682,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
     // Helper: Delete employee from the schedule approval list
     const handleDeleteEmployeeFromScheduleList = async (empKeyToDelete: string, empName: string) => {
         if (!empKeyToDelete) return;
-        if (!window.confirm(`هل أنت متأكد من حذف الموظف "${empName}" من قائمة مواعيد الحضور والانصراف؟`)) return;
+        if (!(await appConfirm(`هل أنت متأكد من حذف الموظف "${empName}" من قائمة مواعيد الحضور والانصراف؟`))) return;
         try {
             const updatedHidden = { ...hiddenScheduleEmployees, [empKeyToDelete]: true };
             setHiddenScheduleEmployees(updatedHidden);
@@ -1147,8 +1693,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                 setEmployeeCustomSchedules(updatedCustom);
                 await set(ref(db, `attendance_settings/employee_custom_schedules/${empKeyToDelete}`), null);
             }
-            setSettingsSaveMsg(`تم حذف "${empName}" من القائمة بنجاح.`);
-            setTimeout(() => setSettingsSaveMsg(null), 3000);
+            showTemporarySettingsMsg(`تم حذف "${empName}" من القائمة بنجاح.`, 3000);
         } catch (e) {
             console.error('Error deleting employee from schedule list:', e);
         }
@@ -1158,7 +1703,10 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
     const isPastNoon = currentTime.getHours() >= 12;
 
     const activeDayDate = selectedDayDate || todayDate;
-    const currentDayAttendance = (activeDayDate === todayDate ? todayAttendance : allAttendanceHistory[activeDayDate]) || {};
+    const currentDayAttendance = useMemo(
+        () => (activeDayDate === todayDate ? todayAttendance : allAttendanceHistory[activeDayDate]) || {},
+        [activeDayDate, todayDate, todayAttendance, allAttendanceHistory]
+    );
 
     const attendanceDatesList = useMemo(() => {
         const set = new Set<string>();
@@ -1174,25 +1722,25 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
     // Handlers for Reset All Attendance and Delete Single Attendance
     const handleResetAllAttendance = async () => {
         const confirmMsg = `تأكيد تصفير الحضور والانصراف:\nهل أنت متأكد من تصفير ومسح سجل الحضور والانصراف بالكامل المسجل ليوم (${activeDayDate})؟\nهذا الإجراء سيقوم بحذف كافة تسجيلات الحضور والانصراف لهذا اليوم.`;
-        if (window.confirm(confirmMsg)) {
+        if (await appConfirm(confirmMsg)) {
             try {
                 await set(ref(db, `attendance/${activeDayDate}`), null);
-                alert(`تم تصفير سجل الحضور والانصراف ليوم (${activeDayDate}) بنجاح.`);
+                appAlert(`تم تصفير سجل الحضور والانصراف ليوم (${activeDayDate}) بنجاح.`);
             } catch (e) {
                 console.error(e);
-                alert("حدث خطأ أثناء تصفير السجل");
+                appAlert("حدث خطأ أثناء تصفير السجل");
             }
         }
     };
 
     const handleDeleteSingleAttendance = async (empKey: string, empName: string) => {
-        if (window.confirm(`هل أنت متأكد من حذف تسجيل الحضور والانصراف للموظف "${empName}" ليوم (${activeDayDate})؟`)) {
+        if (await appConfirm(`هل أنت متأكد من حذف تسجيل الحضور والانصراف للموظف "${empName}" ليوم (${activeDayDate})؟`)) {
             try {
                 await set(ref(db, `attendance/${activeDayDate}/${empKey}`), null);
-                alert(`تم حذف تسجيل "${empName}" بنجاح.`);
+                appAlert(`تم حذف تسجيل "${empName}" بنجاح.`);
             } catch (e) {
                 console.error(e);
-                alert("حدث خطأ أثناء الحذف");
+                appAlert("حدث خطأ أثناء الحذف");
             }
         }
     };
@@ -1202,145 +1750,393 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
     const attendancePrintContainerRef = React.useRef<HTMLDivElement>(null);
 
     const handleDownloadAttendanceDailyPDF = async () => {
-        if (!attendancePrintContainerRef.current) return;
         setIsExportingAttendancePDF(true);
+        setPdfProgress(true, 'جاري تجهيز سجل الحضور اليومي...', 25);
         try {
-            const container = attendancePrintContainerRef.current;
-            container.style.display = 'block';
-            await new Promise(r => setTimeout(r, 200));
-
-            const canvas = await html2canvas(container, {
-                scale: 2,
-                useCORS: true,
-                backgroundColor: '#ffffff',
-                logging: false,
-                windowWidth: 1200
+            const branchText = selectedBranch === 'all' ? 'جميع الفروع' : selectedBranch;
+            const bodyRows = filteredEmployees.map((emp, idx) => {
+                const statusLabel = emp.checkOutTime
+                    ? 'انصرف'
+                    : emp.isLate
+                    ? 'متأخر (خصم ربع يوم)'
+                    : emp.checkInTime
+                    ? 'حاضر في الموعد'
+                    : 'غياب';
+                return {
+                    cells: [
+                        { text: idx + 1, bold: true },
+                        { text: emp.name || emp.username, bold: true, align: 'right' as const },
+                        { text: `@${emp.username}`, dir: 'ltr' as const },
+                        { text: emp.branch || '-' },
+                        {
+                            text: emp.checkInTime || '-',
+                            bold: true,
+                            color: emp.isLate ? '#dc2626' : '#16a34a',
+                            dir: 'ltr' as const,
+                        },
+                        {
+                            text: emp.checkOutTime || (emp.checkInTime ? 'قيد العمل' : '-'),
+                            bold: true,
+                            color: '#7c3aed',
+                            dir: emp.checkOutTime ? ('ltr' as const) : ('rtl' as const),
+                        },
+                        {
+                            text: statusLabel,
+                            bold: true,
+                            color: emp.isLate ? '#be123c' : emp.checkInTime ? '#15803d' : '#c2410c',
+                        },
+                    ],
+                };
             });
 
-            container.style.display = 'none';
-
-            const imgData = canvas.toDataURL('image/jpeg', 0.98);
-            const pdf = new jsPDF('p', 'mm', 'a4');
-            const pdfWidth = pdf.internal.pageSize.getWidth();
-            const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
-            const pageHeight = pdf.internal.pageSize.getHeight();
-            let position = 0;
-
-            if (pdfHeight > pageHeight) {
-                let heightLeft = pdfHeight;
-                while (heightLeft > 0) {
-                    pdf.addImage(imgData, 'JPEG', 0, position, pdfWidth, pdfHeight);
-                    heightLeft -= pageHeight;
-                    position -= pageHeight;
-                    if (heightLeft > 0) pdf.addPage();
-                }
-            } else {
-                pdf.addImage(imgData, 'JPEG', 0, 0, pdfWidth, pdfHeight);
-            }
-
             const branchLabel = selectedBranch !== 'all' ? `_فرع_${selectedBranch}` : '';
-            pdf.save(`سجل_الحضور_اليومي_${activeDayDate}${branchLabel}.pdf`);
+            await exportHtmlReportToPdf({
+                filename: `سجل_الحضور_اليومي_${activeDayDate}${branchLabel}.pdf`,
+                orientation: 'p',
+                reportLabel: 'سجل الحضور اليومي',
+                sections: [
+                    {
+                        title: 'كشف سجل الحضور والانصراف اليومي',
+                        subtitle: `الفرع: ${branchText}`,
+                        metaRight: [
+                            `التاريخ: ${activeDayDate}`,
+                            `إجمالي الموظفين: ${filteredEmployees.length} موظف`,
+                        ],
+                        metaLeft: [
+                            `تاريخ التصدير: ${new Date().toLocaleDateString('ar-EG')}`,
+                            `الساعة: ${new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}`,
+                        ],
+                        accentColor: '#2563eb',
+                        headerBg: '#1e3a8a',
+                        columnWidths: ['6%', '22%', '14%', '17%', '12%', '13%', '16%'],
+                        headRows: [['#', 'اسم الموظف', 'اسم المستخدم', 'الفرع', 'وقت الحضور', 'وقت الانصراف', 'الحالة']],
+                        bodyRows,
+                        emptyMessage: 'لا توجد تسجيلات حضور في هذا اليوم',
+                    },
+                ],
+            });
         } catch (error) {
             console.error('PDF error:', error);
-            alert('حدث خطأ أثناء تصدير ملف PDF، يرجى المحاولة مرة أخرى.');
+            appAlert('حدث خطأ أثناء تصدير ملف PDF، يرجى المحاولة مرة أخرى.');
         } finally {
+            setPdfProgress(false);
             setIsExportingAttendancePDF(false);
         }
     };
 
     // Filter visible employees (exclude hidden ones and archived accounts from attendance lists)
-    const visibleUsers = usersList.filter(u => !isEmployeeHidden(u) && !u.isArchived);
+    const visibleUsers = useMemo(
+        () => usersList.filter(u => !isEmployeeHidden(u) && !u.isArchived),
+        [usersList, isEmployeeHidden]
+    );
 
-    // Combine users and attendance for real-time list
-    const combinedEmployeeList = visibleUsers.map((emp) => {
-        const empKey = emp.key || emp.username;
-        const att = currentDayAttendance[empKey];
-        const isLate = !!att?.isLate;
-        const isAbsent = att?.status === 'absent' || (!att?.checkInTime && (isPastNoon || !!att?.autoAbsent));
+    const activeDayArabicName = useMemo(() => {
+        try {
+            return ARABIC_DAYS[new Date(`${activeDayDate}T12:00:00`).getDay()] || '';
+        } catch {
+            return '';
+        }
+    }, [activeDayDate]);
+    const activeDayNormName = normalizeArabicText(activeDayArabicName);
 
-        return {
-            key: empKey,
-            name: emp.name || emp.username || 'موظف',
-            username: emp.username || '',
-            role: emp.role,
-            assignedMarkets: emp.assignedMarkets || [],
-            checkInTime: att?.checkInTime || null,
-            checkInTimestamp: att?.checkInTimestamp || (att?.checkInTime ? new Date(`1970/01/01 ${att.checkInTime}`).getTime() : 0),
-            checkOutTime: att?.checkOutTime || null,
-            status: att?.status || (att?.checkInTime ? 'present' : isAbsent ? 'absent' : 'pending'),
-            branch: att?.branchName || (emp.assignedMarkets?.[0] || 'غير محدد'),
-            isLate,
-            delayPenalty: att?.delayPenalty,
-            penaltyAmount: att?.penaltyAmount,
-            autoAbsent: !!att?.autoAbsent || (!att?.checkInTime && isPastNoon),
-            distanceMeters: att?.distanceMeters,
-            locationCoords: att?.locationCoords
-        };
-    });
+    // Combine users, attendance, weekly offs & daily leaves for real-time list
+    const combinedEmployeeList = useMemo(() => {
+        const list = visibleUsers.map((emp) => {
+            const empKey = emp.key || emp.username;
+            const att = currentDayAttendance[empKey] || currentDayAttendance[emp.username];
+            const empWeeklyDays = getEmployeeWeeklyDays(empKey, emp.username, emp.name);
+            const isWeeklyOff = empWeeklyDays.some(d => normalizeArabicText(d) === activeDayNormName);
+            const dayLeave = findEmployeeLeaveForDate(activeDayDate, empKey, emp.username, emp.name);
 
-    Object.keys(currentDayAttendance).forEach((key) => {
-        // Skip hidden employees or archived employees from appearing in the attendance list
-        if (hiddenEmployees[key]) return;
-        const matchingUser = usersList.find((u) => u.key === key || u.username === key);
-        if (matchingUser && (isEmployeeHidden(matchingUser) || matchingUser.isArchived)) return;
-
-        if (!combinedEmployeeList.some((e) => e.key === key)) {
-            const att = currentDayAttendance[key];
             const isLate = !!att?.isLate;
-            const isAbsent = att?.status === 'absent' || (!att?.checkInTime && (isPastNoon || !!att?.autoAbsent));
-            combinedEmployeeList.push({
-                key,
-                name: att.employeeName || att.username || key || 'موظف',
-                username: att.username || key || '',
-                role: 'employee',
-                assignedMarkets: att.branchName ? [att.branchName] : [],
-                checkInTime: att.checkInTime || null,
-                checkInTimestamp: att.checkInTimestamp || (att.checkInTime ? new Date(`1970/01/01 ${att.checkInTime}`).getTime() : 0),
-                checkOutTime: att.checkOutTime || null,
-                status: att.status || (att.checkInTime ? 'present' : isAbsent ? 'absent' : 'pending'),
-                branch: att.branchName || 'غير محدد',
+            const isAbsent = !isWeeklyOff && !dayLeave && (att?.status === 'absent' || (!att?.checkInTime && (isPastNoon || !!att?.autoAbsent)));
+
+            return {
+                key: empKey,
+                name: emp.name || emp.username || 'موظف',
+                username: emp.username || '',
+                role: emp.role,
+                assignedMarkets: (emp as any).assignedMarkets || [],
+                checkInTime: att?.checkInTime || null,
+                checkInTimestamp: att?.checkInTimestamp || (att?.checkInTime ? new Date(`1970/01/01 ${att.checkInTime}`).getTime() : 0),
+                checkOutTime: att?.checkOutTime || null,
+                checkOutBranch: att?.checkOutBranch || null,
+                breakOutTime: att?.breakOutTime || null,
+                breakReturnTime: att?.breakReturnTime || null,
+                breaks: Array.isArray(att?.breaks) ? att!.breaks : [],
+                branchVisits: Array.isArray(att?.branchVisits) ? att!.branchVisits : [],
+                isOutOfRange: !!att?.isOutOfRange,
+                status: att?.status || (att?.checkInTime ? 'present' : dayLeave ? 'leave' : isWeeklyOff ? 'weekly_off' : isAbsent ? 'absent' : 'pending'),
+                branch: att?.branchName || ((emp as any).assignedMarkets?.[0] || 'غير محدد'),
                 isLate,
-                delayPenalty: att.delayPenalty,
-                penaltyAmount: att.penaltyAmount,
-                autoAbsent: !!att.autoAbsent || (!att.checkInTime && isPastNoon),
-                distanceMeters: att.distanceMeters,
-                locationCoords: att.locationCoords
+                delayPenalty: att?.delayPenalty,
+                penaltyAmount: att?.penaltyAmount,
+                autoAbsent: !isWeeklyOff && !dayLeave && (!!att?.autoAbsent || (!att?.checkInTime && isPastNoon)),
+                isWeeklyOff,
+                dayLeave,
+                distanceMeters: att?.distanceMeters,
+                locationCoords: att?.locationCoords
+            };
+        });
+
+        const existingKeys = new Set<string>();
+        list.forEach(e => {
+            if (e.key) existingKeys.add(e.key);
+            if (e.username) existingKeys.add(e.username);
+        });
+
+        Object.keys(currentDayAttendance).forEach((key) => {
+            if (hiddenEmployees[key]) return;
+            const matchingUser = usersList.find((u) => u.key === key || u.username === key);
+            if (matchingUser && (isEmployeeHidden(matchingUser) || matchingUser.isArchived)) return;
+
+            if (!existingKeys.has(key)) {
+                const att = currentDayAttendance[key];
+                const empWeeklyDays = getEmployeeWeeklyDays(key, att.username, att.employeeName);
+                const isWeeklyOff = empWeeklyDays.some(d => normalizeArabicText(d) === activeDayNormName);
+                const dayLeave = findEmployeeLeaveForDate(activeDayDate, key, att.username, att.employeeName);
+                const isLate = !!att?.isLate;
+                const isAbsent = !isWeeklyOff && !dayLeave && (att?.status === 'absent' || (!att?.checkInTime && (isPastNoon || !!att?.autoAbsent)));
+                list.push({
+                    key,
+                    name: att.employeeName || att.username || key || 'موظف',
+                    username: att.username || key || '',
+                    role: 'employee',
+                    assignedMarkets: att.branchName ? [att.branchName] : [],
+                    checkInTime: att.checkInTime || null,
+                    checkInTimestamp: att.checkInTimestamp || (att.checkInTime ? new Date(`1970/01/01 ${att.checkInTime}`).getTime() : 0),
+                    checkOutTime: att.checkOutTime || null,
+                    checkOutBranch: att.checkOutBranch || null,
+                    breakOutTime: att.breakOutTime || null,
+                    breakReturnTime: att.breakReturnTime || null,
+                    breaks: Array.isArray(att.breaks) ? att.breaks : [],
+                    branchVisits: Array.isArray(att.branchVisits) ? att.branchVisits : [],
+                    isOutOfRange: !!att.isOutOfRange,
+                    status: att.status || (att.checkInTime ? 'present' : dayLeave ? 'leave' : isWeeklyOff ? 'weekly_off' : isAbsent ? 'absent' : 'pending'),
+                    branch: att.branchName || 'غير محدد',
+                    isLate,
+                    delayPenalty: att.delayPenalty,
+                    penaltyAmount: att.penaltyAmount,
+                    autoAbsent: !isWeeklyOff && !dayLeave && (!!att.autoAbsent || (!att.checkInTime && isPastNoon)),
+                    isWeeklyOff,
+                    dayLeave,
+                    distanceMeters: att.distanceMeters,
+                    locationCoords: att.locationCoords
+                });
+            }
+        });
+
+        return list;
+    }, [visibleUsers, currentDayAttendance, getEmployeeWeeklyDays, activeDayNormName, findEmployeeLeaveForDate, activeDayDate, isPastNoon, hiddenEmployees, usersList, isEmployeeHidden]);
+
+    // Show employees who checked in (ordered chronologically #1, #2...), OR are on Weekly Off / Recorded Leave today
+    const checkedInEmployees = useMemo(() => {
+        return combinedEmployeeList
+            .filter(emp => !!emp.checkInTime || emp.isWeeklyOff || !!emp.dayLeave)
+            .sort((a, b) => {
+                if (a.checkInTime && !b.checkInTime) return -1;
+                if (!a.checkInTime && b.checkInTime) return 1;
+                if (a.checkInTimestamp && b.checkInTimestamp && a.checkInTimestamp !== b.checkInTimestamp) {
+                    return a.checkInTimestamp - b.checkInTimestamp;
+                }
+                return (a.name || '').localeCompare(b.name || '', 'ar');
             });
-        }
-    });
-
-    // Requirement: يظهر فقط الذي سجل حضور ويكون بالترتيب الاول يبتدي ب رقم 1 و الثاني رقم 2 وهاكذا
-    const checkedInEmployees = combinedEmployeeList.filter(emp => !!emp.checkInTime);
-
-    // Sort chronologically by check-in time / timestamp so earliest check-in is #1
-    checkedInEmployees.sort((a, b) => {
-        if (a.checkInTimestamp && b.checkInTimestamp && a.checkInTimestamp !== b.checkInTimestamp) {
-            return a.checkInTimestamp - b.checkInTimestamp;
-        }
-        return (a.checkInTime || '').localeCompare(b.checkInTime || '');
-    });
+    }, [combinedEmployeeList]);
 
     // Filter employees by search & branch
-    const filteredEmployees = checkedInEmployees.filter((emp) => {
-        const empName = emp.name || emp.username || '';
-        const empUsername = emp.username || '';
-        const matchesSearch = !searchQuery.trim() || 
-            empName.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            empUsername.toLowerCase().includes(searchQuery.toLowerCase());
-        const matchesBranch = selectedBranch === 'all' || 
-            emp.branch === selectedBranch || 
-            (emp.assignedMarkets && emp.assignedMarkets.includes(selectedBranch));
-        return matchesSearch && matchesBranch;
-    });
+    const filteredEmployees = useMemo(() => {
+        const q = searchQuery.toLowerCase();
+        return checkedInEmployees.filter((emp) => {
+            const empName = emp.name || emp.username || '';
+            const empUsername = emp.username || '';
+            const matchesSearch = !searchQuery.trim() || 
+                empName.toLowerCase().includes(q) ||
+                empUsername.toLowerCase().includes(q);
+            const matchesBranch = selectedBranch === 'all' || 
+                emp.branch === selectedBranch || 
+                (emp.assignedMarkets && emp.assignedMarkets.includes(selectedBranch)) ||
+                (emp.branchVisits && emp.branchVisits.some(v => v.branchName === selectedBranch));
+            return matchesSearch && matchesBranch;
+        });
+    }, [checkedInEmployees, searchQuery, selectedBranch]);
+
+    const visibleEmployees = useMemo(
+        () => filteredEmployees.slice(0, visibleEmployeesCount),
+        [filteredEmployees, visibleEmployeesCount]
+    );
+    const hasMoreEmployees = filteredEmployees.length > visibleEmployeesCount;
+
+    useEffect(() => {
+        if (!hasMoreEmployees || !isActive) return;
+        const el = empLoadMoreRef.current;
+        if (!el || typeof IntersectionObserver === 'undefined') return;
+        const obs = new IntersectionObserver(entries => {
+            if (entries[0]?.isIntersecting) {
+                setVisibleEmployeesCount(prev => prev + 30);
+            }
+        }, { rootMargin: '200px' });
+        obs.observe(el);
+        return () => obs.disconnect();
+    }, [hasMoreEmployees, isActive]);
+
+    // Personal Attendance History ("السجل") for current logged-in user across current work cycle
+    const personalCycleHistory = useMemo(() => {
+        const now = currentTime;
+        const day = now.getDate();
+        let dStart: Date;
+        let dEnd: Date;
+        if (day >= 21) {
+            dStart = new Date(now.getFullYear(), now.getMonth(), 21);
+            dEnd = new Date(now.getFullYear(), now.getMonth() + 1, 20);
+        } else {
+            dStart = new Date(now.getFullYear(), now.getMonth() - 1, 21);
+            dEnd = new Date(now.getFullYear(), now.getMonth(), 20);
+        }
+        const cycleStartStr = getLocalISODate(dStart);
+        const cycleEndStr = getLocalISODate(dEnd);
+        const capEndStr = cycleEndStr > todayDate ? todayDate : cycleEndStr;
+
+        // Find earliest date attendance was started/recorded so days before launch aren't counted as unrecorded
+        const recordedDatesSorted = Object.keys(allAttendanceHistory || {})
+            .filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k))
+            .sort();
+        const startedAtDate = attendanceStartedInfo?.startedAt
+            ? getAttendanceBusinessDate(new Date(attendanceStartedInfo.startedAt))
+            : null;
+        const effectiveFloorDate = [cycleStartStr, startedAtDate, recordedDatesSorted[0]]
+            .filter((x): x is string => !!x)
+            .sort()[0] || cycleStartStr;
+        const finalStartStr = effectiveFloorDate > cycleStartStr ? effectiveFloorDate : cycleStartStr;
+
+        const myWeeklyDays = getEmployeeWeeklyDays(userIdentifier, user.username, user.name);
+        const userKeys = [user.key, user.username, userIdentifier].filter(Boolean) as string[];
+        const rows: Array<{
+            date: string;
+            dayName: string;
+            checkInTime: string | null;
+            checkOutTime: string | null;
+            hasPenalty: boolean;
+            penaltyText: string;
+            statusLabel: string;
+            isPresent: boolean;
+            isUnrecorded: boolean;
+        }> = [];
+
+        let presentDays = 0;
+        let unrecordedDays = 0;
+        let penaltiesCount = 0;
+
+        if (finalStartStr <= capEndStr) {
+            const [sy, sm, sd] = finalStartStr.split('-').map(Number);
+            const [ey, em, ed] = capEndStr.split('-').map(Number);
+            const cursor = new Date(sy, sm - 1, sd);
+            const last = new Date(ey, em - 1, ed);
+
+            while (cursor <= last) {
+                const dStr = getLocalISODate(cursor);
+                const dDayName = ARABIC_DAYS[cursor.getDay()];
+                const normDay = normalizeArabicText(dDayName);
+                const isWeekly = myWeeklyDays.some(w => normalizeArabicText(w) === normDay);
+
+                const dayRecords = (dStr === todayDate ? todayAttendance : allAttendanceHistory[dStr]) || {};
+                let rec: AttendanceRecord | undefined;
+                for (const k of userKeys) {
+                    if (dayRecords[k]) {
+                        rec = dayRecords[k];
+                        break;
+                    }
+                }
+
+                const dayLeave = findEmployeeLeaveForDate(dStr, userIdentifier, user.username, user.name);
+                const officialHoliday = leaveHistoryList.find(l => l.date === dStr && l.type === 'official');
+
+                const hasCheckIn = !!rec?.checkInTime;
+                const isLeaveExcused = !!officialHoliday || (!!dayLeave && dayLeave.type !== 'unpaid' && dayLeave.type !== 'penalty');
+                const isPenaltyLeave = dayLeave?.type === 'penalty';
+                const hasLatePenalty = !!rec?.isLate || isPenaltyLeave || (Number(rec?.penaltyAmount) || 0) > 0;
+
+                if (hasCheckIn) presentDays++;
+                if (hasLatePenalty) penaltiesCount++;
+
+                const isUnrecorded = !hasCheckIn && !isWeekly && !isLeaveExcused;
+                if (isUnrecorded) unrecordedDays++;
+
+                const leaveTypeText = dayLeave
+                    ? (dayLeave.type === 'annual' ? 'إجازة سنوية'
+                        : dayLeave.type === 'casual' ? 'إجازة عارضة'
+                        : dayLeave.type === 'sick' ? 'إجازة مرضية'
+                        : dayLeave.type === 'exams' ? 'إجازة امتحانات'
+                        : dayLeave.type === 'unpaid' ? 'غيااااب'
+                        : dayLeave.type === 'official' ? 'إجازة رسمية'
+                        : (dayLeave.customLabel || 'إجازة'))
+                    : (officialHoliday ? 'إجازة رسمية' : '');
+
+                rows.push({
+                    date: dStr,
+                    dayName: dDayName,
+                    checkInTime: rec?.checkInTime || (isWeekly ? 'إجازة أسبوعية' : leaveTypeText || 'لم يسجل'),
+                    checkOutTime: rec?.checkOutTime || null,
+                    hasPenalty: hasLatePenalty,
+                    penaltyText: hasLatePenalty ? (rec?.delayPenalty || (isPenaltyLeave ? 'جزاء إداري' : 'خصم ربع يوم')) : 'لا يوجد خصم',
+                    statusLabel: hasCheckIn ? 'حاضر' : isWeekly ? 'إجازة أسبوعية' : leaveTypeText || 'غير مسجل',
+                    isPresent: hasCheckIn,
+                    isUnrecorded
+                });
+
+                cursor.setDate(cursor.getDate() + 1);
+            }
+        }
+
+        return {
+            cycleStartStr,
+            cycleEndStr,
+            rows: rows.reverse(),
+            presentDays,
+            unrecordedDays,
+            penaltiesCount
+        };
+    }, [currentTime, todayDate, allAttendanceHistory, todayAttendance, leaveHistoryList, leaveBalancesMap, user, userIdentifier, attendanceStartedInfo]);
 
     // Phase 3: Stats
-    const totalEmployees = combinedEmployeeList.length;
-    const totalPresent = combinedEmployeeList.filter(e => !!e.checkInTime).length;
-    const totalOnTime = combinedEmployeeList.filter(e => !!e.checkInTime && !e.isLate).length;
-    const totalLate = combinedEmployeeList.filter(e => !!e.checkInTime && !!e.isLate).length;
-    const totalAbsent = combinedEmployeeList.filter(e => e.status === 'absent' || (!e.checkInTime && (isPastNoon || e.autoAbsent))).length;
-    const totalDeparted = combinedEmployeeList.filter(e => !!e.checkOutTime).length;
-    const attendancePercentage = totalEmployees > 0 ? Math.round((totalPresent / totalEmployees) * 100) : 0;
+    const {
+        totalEmployees,
+        totalPresent,
+        totalOnTime,
+        totalLate,
+        totalAbsent,
+        totalDeparted,
+        attendancePercentage,
+    } = useMemo(() => {
+        const tEmployees = combinedEmployeeList.length;
+        let tPresent = 0;
+        let tOnTime = 0;
+        let tLate = 0;
+        let tAbsent = 0;
+        let tDeparted = 0;
+
+        for (let i = 0; i < combinedEmployeeList.length; i++) {
+            const e = combinedEmployeeList[i];
+            if (e.checkInTime) {
+                tPresent++;
+                if (e.isLate) tLate++;
+                else tOnTime++;
+            }
+            if (!e.isWeeklyOff && !e.dayLeave && (e.status === 'absent' || (!e.checkInTime && (isPastNoon || e.autoAbsent)))) {
+                tAbsent++;
+            }
+            if (e.checkOutTime) tDeparted++;
+        }
+
+        return {
+            totalEmployees: tEmployees,
+            totalPresent: tPresent,
+            totalOnTime: tOnTime,
+            totalLate: tLate,
+            totalAbsent: tAbsent,
+            totalDeparted: tDeparted,
+            attendancePercentage: tEmployees > 0 ? Math.round((tPresent / tEmployees) * 100) : 0,
+        };
+    }, [combinedEmployeeList, isPastNoon]);
 
     return (
         <div className="space-y-6">
@@ -1453,64 +2249,25 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                         <span>الوقت الحالي لحظياً (Live Clock)</span>
                     </div>
 
-                    {/* Digital Live Clock Display - 12-Hour System */}
-                    <div className="flex flex-col items-center">
-                        <div className="flex items-baseline justify-center gap-3">
-                            <span className="text-4xl sm:text-6xl md:text-7xl font-black tracking-wider text-white font-mono drop-shadow-[0_0_25px_rgba(59,130,246,0.3)]">
-                                {liveTimeObj.time}
-                            </span>
-                            <div className="flex flex-col text-right">
-                                <span className="text-xl sm:text-2xl font-black text-blue-400 font-mono">
-                                    {liveTimeObj.ampm}
-                                </span>
-                                <span className="text-xs sm:text-sm font-bold text-gray-400">
-                                    {liveTimeObj.ampmArabic}
-                                </span>
-                            </div>
-                        </div>
-
-                        {/* Date and Day Name */}
-                        <div className="flex items-center gap-2 mt-2 text-xs sm:text-sm text-gray-300 font-bold bg-white/5 px-4 py-1.5 rounded-full border border-white/5">
-                            <Calendar size={14} className="text-blue-400" />
-                            <span>{currentDayName}</span>
-                            <span className="text-white/30">•</span>
-                            <span className="font-mono text-gray-300">{todayDate}</span>
-                        </div>
-                    </div>
+                    {/* Digital Live Clock Display - 12-Hour System (isolated 1s component) */}
+                    <LiveHeroClock isActive={isActive} />
 
                     {/* Conditional Rendering: تعليق التسجيل VS فتح التسجيل */}
                     {effectiveSystemSuspended ? (
                         <div className="w-full max-w-2xl mt-4 p-6 sm:p-8 rounded-3xl bg-gradient-to-b from-amber-500/15 via-amber-500/10 to-transparent border-2 border-amber-500/40 shadow-2xl backdrop-blur-md flex flex-col items-center text-center animate-in zoom-in-95">
                             {/* شارة التنبيه والحالة */}
-                            <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-xs sm:text-sm font-black mb-3 shadow-sm">
-                                <Hourglass className="animate-spin text-amber-400" size={16} style={{ animationDuration: '6s' }} />
-                                <span>وضع تعليق النظام والصيانة مؤقتاً</span>
+                            <div className="inline-flex flex-nowrap items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-1.5 rounded-full bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[11px] sm:text-sm font-black mb-3 shadow-sm whitespace-nowrap max-w-full">
+                                <Hourglass className="animate-spin text-amber-400 shrink-0" size={15} style={{ animationDuration: '6s' }} />
+                                <span className="whitespace-nowrap">وضع تعليق النظام والصيانة مؤقتاً</span>
                             </div>
 
                             {/* النص المطلوب: "جاري العمل به.. باقي من الزمن:" */}
-                            <h3 className="text-xl sm:text-3xl font-black text-amber-300 mb-4 tracking-wide drop-shadow-md">
+                            <h3 className="text-[17px] sm:text-3xl font-black text-amber-300 mb-4 tracking-wide drop-shadow-md whitespace-nowrap">
                                 جاري العمل به.. باقي من الزمن:
                             </h3>
 
                             {/* عداد حي رقمي متقدم للوحدات الأربعة (يوم، ساعة، دقيقة، ثانية) فقط في المربعات */}
-                            <div className="grid grid-cols-4 gap-1.5 sm:gap-4 w-full max-w-lg mb-4">
-                                <div className="bg-gray-900/90 border border-amber-500/30 rounded-2xl p-2 sm:p-4 text-center shadow-lg">
-                                    <span className="block text-xl sm:text-4xl font-black text-amber-400 font-mono">{countdown.days}</span>
-                                    <span className="text-[10px] sm:text-xs text-amber-200/80 font-bold mt-1 block">يوم</span>
-                                </div>
-                                <div className="bg-gray-900/90 border border-amber-500/30 rounded-2xl p-2 sm:p-4 text-center shadow-lg">
-                                    <span className="block text-xl sm:text-4xl font-black text-white font-mono">{String(countdown.hours).padStart(2, '0')}</span>
-                                    <span className="text-[10px] sm:text-xs text-amber-200/80 font-bold mt-1 block">ساعة</span>
-                                </div>
-                                <div className="bg-gray-900/90 border border-amber-500/30 rounded-2xl p-2 sm:p-4 text-center shadow-lg">
-                                    <span className="block text-xl sm:text-4xl font-black text-white font-mono">{String(countdown.minutes).padStart(2, '0')}</span>
-                                    <span className="text-[10px] sm:text-xs text-amber-200/80 font-bold mt-1 block">دقيقة</span>
-                                </div>
-                                <div className="bg-gray-900/90 border border-amber-500/30 rounded-2xl p-2 sm:p-4 text-center shadow-lg">
-                                    <span className="block text-xl sm:text-4xl font-black text-amber-300 font-mono">{String(countdown.seconds).padStart(2, '0')}</span>
-                                    <span className="text-[10px] sm:text-xs text-amber-200/80 font-bold mt-1 block">ثانية</span>
-                                </div>
-                            </div>
+                            <LiveCountdownBoxes targetEndTimestamp={targetEndTimestamp} isActive={isActive} />
 
                             <p className="text-xs sm:text-sm text-amber-200/80 font-medium max-w-md leading-relaxed">
                                 تم تعليق تسجيل الحضور والانصراف مؤقتاً بواسطة إدارة النظام. سيعود النظام للعمل الطبيعي فور انتهاء العداد التنازلي.
@@ -1560,6 +2317,18 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                         </div>
                     ) : (
                         <>
+                            {/* زر السجل الشخصي أعلى ملاحظة هامة للموظفين */}
+                            <div className="w-full max-w-3xl mt-2 flex justify-center sm:justify-start">
+                                <button
+                                    type="button"
+                                    onClick={() => setShowPersonalHistoryModal(true)}
+                                    className="px-5 py-2.5 rounded-2xl bg-gradient-to-r from-blue-600/90 to-indigo-600/90 hover:from-blue-500 hover:to-indigo-500 text-white font-black text-xs sm:text-sm border border-blue-400/30 shadow-lg shadow-blue-600/25 flex items-center gap-2 transition active:scale-95 cursor-pointer"
+                                >
+                                    <BookOpen size={16} />
+                                    <span>السجل</span>
+                                </button>
+                            </div>
+
                             {/* Warning Notice Box - Editable for Admin Only */}
                             <div className="w-full max-w-3xl mt-3 p-3.5 sm:p-5 rounded-2xl bg-amber-500/10 border border-amber-500/30 text-amber-200 text-right shadow-lg backdrop-blur-sm overflow-hidden">
                                 {isEditingNotice && user.role === 'admin' ? (
@@ -1654,9 +2423,17 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                             ) : (myRecord?.isLate && (user.role === 'admin' || myRecord?.userId === user.key || myRecord?.username === user.username)) ? (
                                 <div className="w-full max-w-xl p-3.5 rounded-xl text-xs sm:text-sm font-bold flex items-center justify-center gap-2 bg-red-600/20 text-red-300 border border-red-500/40 animate-in fade-in">
                                     <AlertTriangle size={18} className="text-red-400" />
-                                    <span>تم تسجيل ميعادك بـ ({myRecord.checkInTime})، تأخير! خصم ربع يوم.</span>
+                                    <span>أهلاً {getFirstName(user.name || user.username)}، تم تسجيل ميعادك بـ ({myRecord.checkInTime})، تأخير! خصم ربع يوم.</span>
                                 </div>
                             ) : null}
+
+                            {/* Persistent Out-of-Range Banner on Main Screen if Branch Location Not Registered */}
+                            {myRecord?.isOutOfRange && (
+                                <div className="w-full max-w-xl p-3 rounded-xl text-xs sm:text-sm font-black flex items-center justify-center gap-2 bg-rose-600/25 text-rose-200 border border-rose-500/50 animate-in fade-in">
+                                    <MapPin size={17} className="text-rose-400 shrink-0" />
+                                    <span>انت خارج اطار الفرع</span>
+                                </div>
+                            )}
 
                             {/* Notice if employee account is hidden */}
                             {isEmployeeHidden(user) && (
@@ -1716,7 +2493,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                             ) : (
                                 /* Two Prominent Action Buttons: تسجيل الحضور & تسجيل الانصراف بجانب بعض في الهاتف */
                                 <div className="grid grid-cols-2 gap-2 sm:gap-4 w-full max-w-2xl pt-2">
-                                    {/* Check-In Button */}
+                                    {/* Check-In & Break Button (stays enabled after check-in for breaks and extra branch check-ins) */}
                                     <button
                                         onClick={() => {
                                             if (isEmployeeHidden(user)) return;
@@ -1725,14 +2502,14 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                             setBranchSelectionError(null);
                                             setShowActionModal(true);
                                         }}
-                                        disabled={isSubmitting || !!myRecord?.checkInTime || isEmployeeHidden(user)}
+                                        disabled={isSubmitting || isEmployeeHidden(user)}
                                         className={`group relative py-3 sm:py-5 px-2 sm:px-6 rounded-2xl font-black transition-all duration-300 shadow-xl flex items-center justify-center gap-1.5 sm:gap-3 cursor-pointer overflow-hidden ${
                                             isEmployeeHidden(user)
                                                 ? 'bg-gray-800/40 text-gray-500 border border-white/5 cursor-not-allowed'
-                                                : myRecord?.checkInTime
-                                                ? 'bg-emerald-900/30 text-emerald-400/60 border border-emerald-500/20 cursor-not-allowed'
                                                 : isSubmitting
                                                 ? 'bg-emerald-700/60 text-white cursor-wait'
+                                                : myRecord?.checkInTime
+                                                ? 'bg-gradient-to-r from-emerald-700/80 to-teal-700/80 hover:from-emerald-600 hover:to-teal-600 text-white border border-emerald-400/40 shadow-emerald-600/20 active:scale-95'
                                                 : 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white shadow-emerald-600/30 hover:shadow-emerald-600/50 hover:scale-[1.02] active:scale-95 border border-emerald-400/30'
                                         }`}
                                     >
@@ -1744,8 +2521,8 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                                 {isSubmitting ? 'جاري الفحص...' : 'تسجيل الحضور'}
                                             </span>
                                             {myRecord?.checkInTime && (
-                                                <span className={`block text-[9px] sm:text-[11px] font-mono truncate ${myRecord.isLate && (user.role === 'admin' || myRecord?.userId === user.key || myRecord?.username === user.username) ? 'text-red-400 font-bold' : 'text-emerald-400 font-normal'}`}>
-                                                    تم: {myRecord.checkInTime}
+                                                <span className={`block text-[9px] sm:text-[11px] font-mono truncate ${myRecord.isLate && (user.role === 'admin' || myRecord?.userId === user.key || myRecord?.username === user.username) ? 'text-red-300 font-bold' : 'text-emerald-200 font-normal'}`}>
+                                                    تم: {myRecord.checkInTime} • البريك/فرع آخر
                                                 </span>
                                             )}
                                         </div>
@@ -1885,7 +2662,20 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                             </select>
                         </div>
 
-                        {/* 4. زر تصفير الحضور والانصراف بالكامل */}
+                        {/* 4. زر تحميل السجلات الأقدم */}
+                        {!loadOlderAttendance && (
+                            <button
+                                type="button"
+                                onClick={() => setLoadOlderAttendance(true)}
+                                className="px-2.5 sm:px-3 py-2 sm:py-2.5 rounded-xl bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 font-bold text-xs flex items-center justify-center gap-1.5 transition active:scale-95 cursor-pointer whitespace-nowrap"
+                                title="تحميل سجلات الأيام السابقة للدورة"
+                            >
+                                <Clock size={13} />
+                                <span>تحميل السجلات الأقدم</span>
+                            </button>
+                        )}
+
+                        {/* 5. زر تصفير الحضور والانصراف بالكامل */}
                         <button
                             type="button"
                             onClick={handleResetAllAttendance}
@@ -1921,17 +2711,21 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                         </td>
                                     </tr>
                                 ) : (
-                                    filteredEmployees.map((emp, index) => {
-                                        const isCurrentUser = emp.key === userIdentifier;
-                                        // Phase 3: Deduction details are visible ONLY to the penalized employee and the admin
+                                    visibleEmployees.map((emp, index) => {
+                                        const isCurrentUser = emp.key === userIdentifier || emp.username === user.username;
                                         const canViewPenalty = user.role === 'admin' || isCurrentUser;
+                                        const canOpenDetails = user.role === 'admin' || isCurrentUser;
                                         const hasQuarterDayDeduction = !!emp.isLate && canViewPenalty;
+                                        const leaveType = emp.dayLeave?.type;
+                                        const isAnnualOrCasual = leaveType === 'annual' || leaveType === 'casual';
+                                        const isUnpaidAbsence = leaveType === 'unpaid';
+                                        const isWeeklyOffOnly = !!emp.isWeeklyOff && !emp.dayLeave && !emp.checkInTime;
 
                                         return (
                                             <tr
                                                 key={emp.key}
                                                 className={`transition-colors hover:bg-white/5 ${
-                                                    isCurrentUser ? 'bg-blue-950/25' : ''
+                                                    isCurrentUser ? 'bg-blue-950/25' : isWeeklyOffOnly ? 'bg-sky-950/15' : ''
                                                 }`}
                                             >
                                                 <td className="p-1.5 sm:p-3.5 font-bold text-gray-400 font-mono text-center text-[10px] sm:text-xs">{index + 1}</td>
@@ -1942,16 +2736,36 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                                                 ? hasQuarterDayDeduction
                                                                     ? 'bg-red-600 text-white shadow-sm'
                                                                     : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' 
+                                                                : isWeeklyOffOnly
+                                                                ? 'bg-sky-500/20 text-sky-300 border border-sky-500/30'
+                                                                : emp.dayLeave
+                                                                ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30'
                                                                 : 'bg-gray-800 text-gray-400 border border-white/10'
                                                         }`}>
                                                             {(emp.name || emp.username || '?').charAt(0)}
                                                         </div>
                                                         <div className="min-w-0">
-                                                            <div className="font-bold text-white flex items-center gap-1">
-                                                                <span className="text-[11px] sm:text-xs truncate max-w-[70px] sm:max-w-none">{emp.name || emp.username || 'موظف'}</span>
+                                                            <div className="font-bold text-white flex items-center gap-1 flex-wrap">
+                                                                {canOpenDetails ? (
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => setSelectedEmployeeDetailRow(emp)}
+                                                                        className="text-[11px] sm:text-xs text-white hover:text-blue-300 underline decoration-blue-400/50 underline-offset-2 truncate max-w-[85px] sm:max-w-none cursor-pointer text-right font-bold"
+                                                                        title="اضغط لعرض تفاصيل البريك والخصومات والفروع"
+                                                                    >
+                                                                        {emp.name || emp.username || 'موظف'}
+                                                                    </button>
+                                                                ) : (
+                                                                    <span className="text-[11px] sm:text-xs truncate max-w-[85px] sm:max-w-none">{emp.name || emp.username || 'موظف'}</span>
+                                                                )}
                                                                 {isCurrentUser && (
                                                                     <span className="text-[8px] sm:text-[10px] bg-blue-600/30 text-blue-400 px-1 py-0.2 rounded border border-blue-500/30 font-bold shrink-0">
                                                                         أنت
+                                                                    </span>
+                                                                )}
+                                                                {emp.isWeeklyOff && (
+                                                                    <span className="text-[8px] sm:text-[10px] bg-sky-500/20 text-sky-300 px-1.5 py-0.5 rounded border border-sky-400/30 font-bold shrink-0">
+                                                                        إجازة أسبوعية
                                                                     </span>
                                                                 )}
                                                             </div>
@@ -1966,7 +2780,19 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                                     </div>
                                                 </td>
                                                 <td className="p-1.5 sm:p-3.5 text-center">
-                                                    {emp.checkInTime ? (
+                                                    {isAnnualOrCasual ? (
+                                                        <span className="px-2 py-0.5 rounded-lg text-[10px] sm:text-xs font-black bg-purple-500/20 text-purple-300 border border-purple-500/30 whitespace-nowrap">
+                                                            إجازة
+                                                        </span>
+                                                    ) : isUnpaidAbsence ? (
+                                                        <span className="px-2 py-0.5 rounded-lg text-[10px] sm:text-xs font-black bg-rose-500/20 text-rose-300 border border-rose-500/30 whitespace-nowrap">
+                                                            {user.role === 'admin' ? 'مخصوم من الراتب' : 'غيااااب'}
+                                                        </span>
+                                                    ) : isWeeklyOffOnly ? (
+                                                        <span className="px-2 py-0.5 rounded-lg text-[10px] sm:text-xs font-black bg-sky-500/20 text-sky-300 border border-sky-500/30 whitespace-nowrap">
+                                                            إجازة أسبوعية
+                                                        </span>
+                                                    ) : emp.checkInTime ? (
                                                         <div className={`inline-flex items-center justify-center gap-1 px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-md sm:rounded-lg font-mono font-bold text-[10px] sm:text-xs ${
                                                             hasQuarterDayDeduction 
                                                                 ? 'bg-red-600 text-white shadow-sm border border-red-500' 
@@ -1975,12 +2801,26 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                                             <Clock size={11} className="hidden sm:inline" />
                                                             <span>{emp.checkInTime}</span>
                                                         </div>
+                                                    ) : emp.dayLeave ? (
+                                                        <span className="px-2 py-0.5 rounded-lg text-[10px] sm:text-xs font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30 whitespace-nowrap">
+                                                            إجازة
+                                                        </span>
                                                     ) : (
                                                         <span className="text-gray-500 text-[10px] sm:text-xs italic">لم يسجل</span>
                                                     )}
                                                 </td>
                                                 <td className="p-1.5 sm:p-3.5 text-center">
-                                                    {emp.checkOutTime ? (
+                                                    {isAnnualOrCasual ? (
+                                                        <span className="px-2 py-0.5 rounded-lg text-[10px] sm:text-xs font-black bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 whitespace-nowrap">
+                                                            {leaveType === 'annual' ? 'سنوي' : 'عارضة'}
+                                                        </span>
+                                                    ) : isUnpaidAbsence ? (
+                                                        <span className="px-2 py-0.5 rounded-lg text-[10px] sm:text-xs font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30 whitespace-nowrap">
+                                                            {user.role === 'admin' ? 'غياب بإذن' : 'غيااااب'}
+                                                        </span>
+                                                    ) : isWeeklyOffOnly ? (
+                                                        <span className="text-sky-300/70 text-[10px] sm:text-xs">-</span>
+                                                    ) : emp.checkOutTime ? (
                                                         <div className="inline-flex items-center justify-center gap-1 px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-md sm:rounded-lg bg-rose-500/10 text-rose-300 border border-rose-500/20 font-mono font-bold text-[10px] sm:text-xs" dir="ltr">
                                                             <Clock size={11} className="hidden sm:inline" />
                                                             <span>{emp.checkOutTime}</span>
@@ -1992,10 +2832,33 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                                     )}
                                                 </td>
                                                 <td className="p-1.5 sm:p-3.5 text-center">
-                                                    {emp.checkOutTime ? (
+                                                    {isAnnualOrCasual ? (
                                                         <span className="px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-full text-[9px] sm:text-[10px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30 whitespace-nowrap">
-                                                            انصرف
+                                                            {leaveType === 'annual' ? 'سنوي' : 'عارضة'}
                                                         </span>
+                                                    ) : isUnpaidAbsence ? (
+                                                        <span className="px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-full text-[9px] sm:text-[10px] font-black bg-rose-600/25 text-rose-300 border border-rose-500/40 whitespace-nowrap">
+                                                            {user.role === 'admin' ? 'مخصوم من الراتب' : 'غيااااب'}
+                                                        </span>
+                                                    ) : isWeeklyOffOnly ? (
+                                                        <span className="px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-full text-[9px] sm:text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/30 whitespace-nowrap">
+                                                            إجازة أسبوعية
+                                                        </span>
+                                                    ) : emp.checkOutTime ? (
+                                                        hasQuarterDayDeduction ? (
+                                                            <div className="inline-flex flex-col sm:flex-row items-center gap-1">
+                                                                <span className="px-1.5 py-0.5 sm:px-2 sm:py-0.5 rounded-full text-[9px] sm:text-[10px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30 whitespace-nowrap">
+                                                                    انصرف
+                                                                </span>
+                                                                <span className="px-1.5 py-0.5 sm:px-2 sm:py-0.5 rounded-full text-[9px] sm:text-[10px] font-black bg-red-600 text-white border border-red-500 whitespace-nowrap">
+                                                                    ربع يوم
+                                                                </span>
+                                                            </div>
+                                                        ) : (
+                                                            <span className="px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-full text-[9px] sm:text-[10px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30 whitespace-nowrap">
+                                                                انصرف
+                                                            </span>
+                                                        )
                                                     ) : emp.checkInTime ? (
                                                         hasQuarterDayDeduction ? (
                                                             <span className="px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-full text-[9px] sm:text-[10px] font-black bg-red-600 text-white shadow-sm border border-red-500 whitespace-nowrap">
@@ -2035,6 +2898,17 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                             </tbody>
                         </table>
                     </div>
+                    {hasMoreEmployees && (
+                        <div ref={empLoadMoreRef} className="p-3 border-t border-white/10 flex justify-center bg-gray-900/80">
+                            <button
+                                type="button"
+                                onClick={() => setVisibleEmployeesCount(prev => prev + 30)}
+                                className="px-5 py-2 rounded-xl bg-blue-600/25 hover:bg-blue-600/40 text-blue-300 border border-blue-500/30 font-bold text-xs transition cursor-pointer"
+                            >
+                                عرض المزيد ({filteredEmployees.length - visibleEmployeesCount} متبقي)
+                            </button>
+                        </div>
+                    )}
                 </div>
 
                 {/* Printable Attendance Sheet for PDF Generation (Hidden from DOM display until print) */}
@@ -2068,7 +2942,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                             </tr>
                         </thead>
                         <tbody>
-                            {filteredEmployees.length === 0 ? (
+                            {isExportingAttendancePDF && (filteredEmployees.length === 0 ? (
                                 <tr>
                                     <td colSpan={7} style={{ padding: '25px', textAlign: 'center', color: '#6b7280', border: '1px solid #cbd5e1' }}>
                                         لا توجد تسجيلات حضور في هذا اليوم
@@ -2092,7 +2966,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                         </td>
                                     </tr>
                                 ))
-                            )}
+                            ))}
                         </tbody>
                     </table>
                 </div>
@@ -2971,7 +3845,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
             {/* ========================================================= */}
             {showActionModal && (
                 <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/80 backdrop-blur-md animate-in fade-in">
-                    <div className="w-full max-w-md bg-gray-900 text-white rounded-3xl border border-white/15 shadow-2xl overflow-hidden animate-in zoom-in-95 space-y-5 p-6">
+                    <div className="w-full max-w-md bg-gray-900 text-white rounded-3xl border border-white/15 shadow-2xl overflow-hidden animate-in zoom-in-95 space-y-5 p-6 max-h-[92vh] overflow-y-auto">
                         {/* Header */}
                         <div className="flex items-center justify-between pb-3 border-b border-white/10">
                             <div className="flex items-center gap-2.5">
@@ -2986,8 +3860,8 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                     <h3 className="font-black text-base sm:text-lg text-white">
                                         {actionModalMode === 'check_in' ? 'تسجيل الحضور والبريك' : 'تسجيل الانصراف'}
                                     </h3>
-                                    <p className="text-xs text-gray-400 font-bold">
-                                        {user.name || user.username}
+                                    <p className="text-xs text-emerald-300 font-bold">
+                                        أهلاً {getFirstName(user.name || user.username)}
                                     </p>
                                 </div>
                             </div>
@@ -3003,22 +3877,14 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                         </div>
 
                         {/* Live Digital Clock */}
-                        <div className="bg-gray-950/80 border border-white/10 p-4 rounded-2xl text-center space-y-1">
-                            <span className="text-[11px] text-gray-400 font-bold block">الوقت المعتمد للتسجيل لحظياً</span>
-                            <div className="text-3xl sm:text-4xl font-black font-mono text-emerald-400 tracking-wider">
-                                {liveTimeObj.time}
-                            </div>
-                            <div className="text-xs font-bold text-gray-300">
-                                {liveTimeObj.ampm} ({liveTimeObj.ampmArabic}) • {currentDayName} {todayDate}
-                            </div>
-                        </div>
+                        <LiveModalClock />
 
                         {/* Branch Dropdown */}
                         <div className="space-y-1.5 text-right">
                             <label className="text-xs font-bold text-gray-300 flex items-center justify-between">
                                 <span className="flex items-center gap-1.5">
                                     <Building2 size={15} className="text-blue-400" />
-                                    <span>اختر الفرع المسجل للحساب *</span>
+                                    <span>{actionModalMode === 'check_out' ? 'اختر فرع الانصراف (أي فرع مسجل) *' : 'اختر الفرع *'}</span>
                                 </span>
                                 {userRegisteredBranches.length > 0 && (
                                     <span className="text-[10px] text-gray-400 font-mono">
@@ -3041,6 +3907,14 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                     </option>
                                 ))}
                             </select>
+
+                            {isSelectedModalBranchUnregistered && (
+                                <div className="p-2.5 rounded-xl bg-rose-600/20 border border-rose-500/40 text-rose-300 text-xs font-black flex items-center gap-2 mt-1.5">
+                                    <MapPin size={15} className="text-rose-400 shrink-0" />
+                                    <span>انت خارج اطار الفرع (هذا الفرع غير مسجل له لوكيشن)</span>
+                                </div>
+                            )}
+
                             {branchSelectionError && (
                                 <p className="text-xs text-rose-400 font-bold flex items-center gap-1 mt-1">
                                     <AlertCircle size={14} />
@@ -3060,27 +3934,37 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                                         className="w-full py-3.5 px-4 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-black text-sm flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/30 active:scale-95 transition cursor-pointer disabled:opacity-50"
                                     >
                                         {isSubmitting ? <Loader2 className="animate-spin" size={18} /> : <LogIn size={18} />}
-                                        <span>تسجيل حضور</span>
+                                        <span>تسجيل حضور فقط</span>
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        disabled={isSubmitting}
+                                        onClick={() => executeAttendanceAction('break_out')}
+                                        className="w-full py-3 px-4 rounded-xl bg-amber-600/90 hover:bg-amber-600 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-amber-600/20 active:scale-95 transition cursor-pointer disabled:opacity-50"
+                                    >
+                                        <Coffee size={17} />
+                                        <span>خروج بريك</span>
                                     </button>
 
                                     <button
                                         type="button"
                                         disabled={isSubmitting}
                                         onClick={() => executeAttendanceAction('break_return')}
-                                        className="w-full py-3 px-4 rounded-xl bg-amber-600/90 hover:bg-amber-600 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-amber-600/20 active:scale-95 transition cursor-pointer disabled:opacity-50"
+                                        className="w-full py-3 px-4 rounded-xl bg-sky-600/90 hover:bg-sky-600 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-sky-600/20 active:scale-95 transition cursor-pointer disabled:opacity-50"
                                     >
                                         <Coffee size={17} />
-                                        <span>حضور بريك</span>
+                                        <span>رجوع بريك</span>
                                     </button>
 
                                     <button
                                         type="button"
-                                        disabled={isSubmitting || !myRecord?.checkInTime || !!myRecord?.checkOutTime}
-                                        onClick={() => executeAttendanceAction('check_out')}
-                                        className="w-full py-3 px-4 rounded-xl bg-rose-600/80 hover:bg-rose-600 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-md active:scale-95 transition cursor-pointer disabled:opacity-40"
+                                        disabled={isSubmitting}
+                                        onClick={() => executeAttendanceAction('extra_check_in')}
+                                        className="w-full py-3 px-4 rounded-xl bg-indigo-600/90 hover:bg-indigo-600 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-indigo-600/25 active:scale-95 transition cursor-pointer disabled:opacity-50"
                                     >
-                                        <LogOut size={16} />
-                                        <span>تسجيل انصراف</span>
+                                        <Building2 size={16} />
+                                        <span>تسجيل حضور اخر</span>
                                     </button>
                                 </>
                             ) : (
@@ -3110,16 +3994,267 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets }) => {
                 </div>
             )}
 
+            {/* ========================================================= */}
+            {/* Employee Daily Details Modal (Break + Penalties + Branches)*/}
+            {/* ========================================================= */}
+            {selectedEmployeeDetailRow && (user.role === 'admin' || selectedEmployeeDetailRow.key === userIdentifier || selectedEmployeeDetailRow.username === user.username) && (
+                <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-in fade-in">
+                    <div className="w-full max-w-lg bg-gray-900 text-white rounded-3xl border border-blue-500/30 shadow-2xl overflow-hidden animate-in zoom-in-95 flex flex-col max-h-[90vh]">
+                        <div className="p-4 sm:p-5 bg-gradient-to-r from-blue-950 via-gray-900 to-gray-900 border-b border-white/10 flex items-center justify-between gap-3">
+                            <div className="min-w-0">
+                                <h3 className="text-base sm:text-lg font-black text-white truncate">
+                                    تفاصيل حضور: {selectedEmployeeDetailRow.name}
+                                </h3>
+                                <p className="text-xs text-gray-400 font-mono mt-0.5">
+                                    تاريخ: {activeDayDate} • @{selectedEmployeeDetailRow.username || selectedEmployeeDetailRow.key}
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setSelectedEmployeeDetailRow(null)}
+                                className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white transition cursor-pointer"
+                            >
+                                <X size={18} />
+                            </button>
+                        </div>
+
+                        <div className="p-4 sm:p-5 space-y-4 overflow-y-auto text-xs">
+                            {/* الحضور الصباحي والخصم */}
+                            <div className="grid grid-cols-2 gap-2.5">
+                                <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/25">
+                                    <span className="text-[11px] text-emerald-300 font-bold block mb-1">الحضور الصباحي</span>
+                                    <span className="font-mono font-black text-sm text-white block" dir="ltr">
+                                        {selectedEmployeeDetailRow.checkInTime || '-'}
+                                    </span>
+                                    <span className="text-[11px] text-gray-300 block mt-0.5">{selectedEmployeeDetailRow.branch}</span>
+                                </div>
+                                <div className={`p-3 rounded-2xl border ${
+                                    selectedEmployeeDetailRow.isLate
+                                        ? 'bg-rose-500/15 border-rose-500/35'
+                                        : 'bg-white/5 border-white/10'
+                                }`}>
+                                    <span className="text-[11px] text-gray-300 font-bold block mb-1">التأخيرات والخصومات</span>
+                                    <span className={`font-black text-sm block ${selectedEmployeeDetailRow.isLate ? 'text-rose-300' : 'text-emerald-300'}`}>
+                                        {selectedEmployeeDetailRow.isLate
+                                            ? (selectedEmployeeDetailRow.delayPenalty || 'خصم ربع يوم')
+                                            : 'لا يوجد خصومات'}
+                                    </span>
+                                    {selectedEmployeeDetailRow.checkOutTime && (
+                                        <span className="text-[11px] text-purple-300 font-mono block mt-1" dir="ltr">
+                                            انصراف: {selectedEmployeeDetailRow.checkOutTime}
+                                        </span>
+                                    )}
+                                </div>
+                            </div>
+
+                            {selectedEmployeeDetailRow.isOutOfRange && (
+                                <div className="p-3 rounded-xl bg-rose-600/20 border border-rose-500/40 text-rose-200 font-black flex items-center gap-2">
+                                    <MapPin size={16} className="text-rose-400 shrink-0" />
+                                    <span>انت خارج اطار الفرع (غير مسجل اللوكيشن أو خارج النطاق)</span>
+                                </div>
+                            )}
+
+                            {/* مواعيد البريك بالتفصيل */}
+                            <div className="p-3.5 rounded-2xl bg-amber-500/10 border border-amber-500/25 space-y-2">
+                                <h4 className="font-black text-amber-300 flex items-center gap-1.5 text-xs sm:text-sm">
+                                    <Coffee size={15} />
+                                    <span>مواعيد البريك بالتفصيل</span>
+                                </h4>
+                                {Array.isArray(selectedEmployeeDetailRow.breaks) && selectedEmployeeDetailRow.breaks.length > 0 ? (
+                                    <div className="space-y-1.5">
+                                        {selectedEmployeeDetailRow.breaks.map((b: AttendanceBreakEntry, i: number) => (
+                                            <div key={i} className="flex items-center justify-between bg-black/30 px-3 py-2 rounded-xl border border-white/5">
+                                                <span className="text-amber-200 font-bold">
+                                                    خروج بريك: <strong className="font-mono text-white" dir="ltr">{b.outTime || '-'}</strong>
+                                                </span>
+                                                <span className="text-sky-200 font-bold">
+                                                    رجوع بريك: <strong className="font-mono text-white" dir="ltr">{b.returnTime || 'لم يرجع بعد'}</strong>
+                                                </span>
+                                            </div>
+                                        ))}
+                                    </div>
+                                ) : (selectedEmployeeDetailRow.breakOutTime || selectedEmployeeDetailRow.breakReturnTime) ? (
+                                    <div className="flex items-center justify-between bg-black/30 px-3 py-2 rounded-xl border border-white/5">
+                                        <span className="text-amber-200 font-bold">
+                                            خروج بريك: <strong className="font-mono text-white" dir="ltr">{selectedEmployeeDetailRow.breakOutTime || '-'}</strong>
+                                        </span>
+                                        <span className="text-sky-200 font-bold">
+                                            رجوع بريك: <strong className="font-mono text-white" dir="ltr">{selectedEmployeeDetailRow.breakReturnTime || '-'}</strong>
+                                        </span>
+                                    </div>
+                                ) : (
+                                    <p className="text-gray-400 text-[11px]">لم يتم تسجيل أي بريك في هذا اليوم.</p>
+                                )}
+                            </div>
+
+                            {/* تفاصيل الفروع المسجل بها حضور وأوقات دخولها */}
+                            <div className="p-3.5 rounded-2xl bg-blue-500/10 border border-blue-500/25 space-y-2">
+                                <h4 className="font-black text-blue-300 flex items-center gap-1.5 text-xs sm:text-sm">
+                                    <Building2 size={15} />
+                                    <span>تفاصيل الفروع وأوقات الدخول خلال اليوم</span>
+                                </h4>
+                                {(() => {
+                                    const visits: AttendanceBranchVisit[] = Array.isArray(selectedEmployeeDetailRow.branchVisits) && selectedEmployeeDetailRow.branchVisits.length > 0
+                                        ? selectedEmployeeDetailRow.branchVisits
+                                        : (selectedEmployeeDetailRow.checkInTime
+                                            ? [{ branchName: selectedEmployeeDetailRow.branch, time: selectedEmployeeDetailRow.checkInTime, timestamp: selectedEmployeeDetailRow.checkInTimestamp || 0, type: 'check_in', isOutOfRange: selectedEmployeeDetailRow.isOutOfRange }]
+                                            : []);
+                                    if (visits.length === 0) {
+                                        return <p className="text-gray-400 text-[11px]">لا توجد زيارات فروع مسجلة.</p>;
+                                    }
+                                    return (
+                                        <div className="space-y-1.5">
+                                            {visits.map((v, vIdx) => (
+                                                <div key={vIdx} className="flex items-center justify-between gap-2 bg-black/30 px-3 py-2 rounded-xl border border-white/5">
+                                                    <div className="min-w-0">
+                                                        <span className="font-bold text-white block truncate">{v.branchName}</span>
+                                                        <span className="text-[10px] text-gray-400">
+                                                            {v.type === 'extra_check_in' ? 'تسجيل حضور آخر' : v.type === 'check_out' ? 'تسجيل انصراف' : 'حضور أساسي'}
+                                                            {v.isOutOfRange ? ' • خارج إطار الفرع' : ''}
+                                                        </span>
+                                                    </div>
+                                                    <span className="font-mono font-bold text-emerald-300 shrink-0" dir="ltr">
+                                                        {v.time}
+                                                    </span>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    );
+                                })()}
+                            </div>
+                        </div>
+
+                        <div className="p-4 border-t border-white/10 bg-gray-950 flex justify-end">
+                            <button
+                                type="button"
+                                onClick={() => setSelectedEmployeeDetailRow(null)}
+                                className="px-5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold text-xs cursor-pointer"
+                            >
+                                إغلاق
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {/* ========================================================= */}
+            {/* Personal History Modal ("السجل" أعلى ملاحظة هامة للموظفين) */}
+            {/* ========================================================= */}
+            {showPersonalHistoryModal && (
+                <div className="fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-5 bg-black/85 backdrop-blur-md animate-in fade-in">
+                    <div className="w-full max-w-3xl bg-gray-900 text-white rounded-3xl border border-blue-500/30 shadow-2xl overflow-hidden flex flex-col max-h-[92vh] animate-in zoom-in-95">
+                        <div className="p-4 sm:p-5 bg-gradient-to-r from-blue-950 via-gray-900 to-gray-900 border-b border-white/10 flex items-center justify-between gap-3">
+                            <div>
+                                <h3 className="text-base sm:text-lg font-black text-white flex items-center gap-2">
+                                    <BookOpen size={18} className="text-blue-400" />
+                                    <span>سجل الحضور والانصراف الشخصي: {getFirstName(user.name || user.username)}</span>
+                                </h3>
+                                <p className="text-[11px] text-gray-400 mt-0.5 font-mono">
+                                    الدورة الحالية: من {personalCycleHistory.cycleStartStr} إلى {personalCycleHistory.cycleEndStr}
+                                </p>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setShowPersonalHistoryModal(false)}
+                                className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white transition cursor-pointer"
+                            >
+                                <X size={18} />
+                            </button>
+                        </div>
+
+                        {/* Top Summary Cards */}
+                        <div className="grid grid-cols-3 gap-2 p-3 sm:p-4 bg-gray-950/70 border-b border-white/10">
+                            <div className="p-2.5 sm:p-3 rounded-2xl bg-emerald-500/15 border border-emerald-500/30 text-center">
+                                <span className="text-[10px] sm:text-xs font-bold text-emerald-300 block">عدد أيام الحضور</span>
+                                <span className="text-xl sm:text-2xl font-black text-white font-mono mt-0.5 block">
+                                    {personalCycleHistory.presentDays}
+                                </span>
+                            </div>
+                            <div className="p-2.5 sm:p-3 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-center">
+                                <span className="text-[10px] sm:text-xs font-bold text-amber-300 block">أيام غير مسجل بها حضور</span>
+                                <span className="text-xl sm:text-2xl font-black text-white font-mono mt-0.5 block">
+                                    {personalCycleHistory.unrecordedDays}
+                                </span>
+                            </div>
+                            <div className="p-2.5 sm:p-3 rounded-2xl bg-rose-500/15 border border-rose-500/30 text-center">
+                                <span className="text-[10px] sm:text-xs font-bold text-rose-300 block">عدد الجزاءات</span>
+                                <span className="text-xl sm:text-2xl font-black text-white font-mono mt-0.5 block">
+                                    {personalCycleHistory.penaltiesCount}
+                                </span>
+                            </div>
+                        </div>
+
+                        {/* Daily Records Table */}
+                        <div className="p-3 sm:p-4 overflow-y-auto overflow-x-hidden flex-1">
+                            {personalCycleHistory.rows.length === 0 ? (
+                                <div className="p-8 text-center text-gray-400 text-xs font-bold">
+                                    لا توجد بيانات مسجلة في الدورة الحالية حتى الآن.
+                                </div>
+                            ) : (
+                                <table className="w-full text-right text-[11px] sm:text-xs border-collapse">
+                                    <thead>
+                                        <tr className="bg-gray-800/90 text-gray-300 border-b border-white/10">
+                                            <th className="p-2">اليوم</th>
+                                            <th className="p-2 text-center">التاريخ</th>
+                                            <th className="p-2 text-center">الحضور</th>
+                                            <th className="p-2 text-center">الانصراف</th>
+                                            <th className="p-2 text-center">الخصومات</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-white/5">
+                                        {personalCycleHistory.rows.map((r) => (
+                                            <tr key={r.date} className={r.isUnrecorded ? 'bg-amber-500/5' : ''}>
+                                                <td className="p-2 font-bold text-white">{r.dayName}</td>
+                                                <td className="p-2 text-center font-mono text-gray-300" dir="ltr">{r.date}</td>
+                                                <td className="p-2 text-center font-mono">
+                                                    <span className={r.isPresent ? 'text-emerald-300 font-bold' : r.isUnrecorded ? 'text-amber-300 font-bold' : 'text-sky-300 font-bold'}>
+                                                        {r.checkInTime}
+                                                    </span>
+                                                </td>
+                                                <td className="p-2 text-center font-mono text-purple-300">
+                                                    {r.checkOutTime || '-'}
+                                                </td>
+                                                <td className="p-2 text-center">
+                                                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap ${
+                                                        r.hasPenalty
+                                                            ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
+                                                            : 'bg-emerald-500/10 text-emerald-300'
+                                                    }`}>
+                                                        {r.penaltyText}
+                                                    </span>
+                                                </td>
+                                            </tr>
+                                        ))}
+                                    </tbody>
+                                </table>
+                            )}
+                        </div>
+
+                        <div className="p-3.5 sm:p-4 border-t border-white/10 bg-gray-950 flex justify-end">
+                            <button
+                                type="button"
+                                onClick={() => setShowPersonalHistoryModal(false)}
+                                className="px-5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold text-xs cursor-pointer"
+                            >
+                                إغلاق
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            )}
+
             {/* Phase 5: Records and Reports Modal */}
-            <AttendanceRecordsModal
-                isOpen={showRecordsModal}
-                onClose={() => setShowRecordsModal(false)}
-                user={user}
-                usersList={usersList}
-                markets={markets}
-            />
+            {showRecordsModal && (
+                <AttendanceRecordsModal
+                    isOpen={showRecordsModal}
+                    onClose={() => setShowRecordsModal(false)}
+                    user={user}
+                    usersList={usersList}
+                    markets={markets}
+                />
+            )}
         </div>
     );
 };
 
-export default Attendance;
+export default React.memo(Attendance);

@@ -10,8 +10,12 @@ import {
     ChevronLeft, ExternalLink, RefreshCw, LayoutGrid, List, Edit2
 } from 'lucide-react';
 import { exportToExcel } from '../utils';
-import jsPDF from 'jspdf';
-import html2canvas from 'html2canvas';
+import {
+    exportHtmlReportToPdf,
+    setPdfProgress,
+} from '../utils/pdfExport';
+import { appAlert, appConfirm } from '../utils/dialog';
+import { useModalBodyLock } from '../utils/modalLock';
 
 interface Props {
     user: User;
@@ -50,6 +54,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
 
     // View mode: 'grid' (2 cards per row on mobile) or 'list' (stacked rows with left arrow)
     const [directoryViewMode, setDirectoryViewMode] = useState<'grid' | 'list'>('grid');
+    const [visibleDirectoryCount, setVisibleDirectoryCount] = useState<number>(30);
     // Branch details modal for viewing and 1-tap copying
     const [activeDetailBranch, setActiveDetailBranch] = useState<string | null>(null);
     // Editing modal for updating branch names and numbers
@@ -61,6 +66,23 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
     const [isSavingEdit, setIsSavingEdit] = useState<boolean>(false);
 
     const printContainerRef = useRef<HTMLDivElement>(null);
+    const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+    useModalBodyLock(showAddBranchModal || Boolean(activeDetailBranch) || Boolean(editingBranchData));
+
+    useEffect(() => {
+        return () => {
+            if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+            if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+        };
+    }, []);
+
+    const showSaveToastMsg = (msg: string, ms = 3500) => {
+        setSaveToast(msg);
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+        toastTimerRef.current = setTimeout(() => setSaveToast(null), ms);
+    };
 
     const userIdentifier = user.key || user.username || 'unknown_user';
 
@@ -291,7 +313,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
     // Save contacts for selected branch
     const handleSaveContacts = async () => {
         if (!selectedBranch || !selectedBranch.trim()) {
-            alert('يرجى اختيار الفرع أولاً');
+            appAlert('يرجى اختيار الفرع أولاً');
             return;
         }
 
@@ -319,11 +341,10 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
             await set(ref(db, `branch_contacts/${key}`), record);
 
             // Show instant success notification
-            setSaveToast(`تم حفظ وتحديث أرقام فرع "${selectedBranch}" بنجاح لحظياً!`);
-            setTimeout(() => setSaveToast(null), 4000);
+            showSaveToastMsg(`تم حفظ وتحديث أرقام فرع "${selectedBranch}" بنجاح لحظياً!`, 4000);
         } catch (error) {
             console.error('Save branch contact error:', error);
-            alert('حدث خطأ أثناء حفظ البيانات، يرجى المحاولة مرة أخرى');
+            appAlert('حدث خطأ أثناء حفظ البيانات، يرجى المحاولة مرة أخرى');
         } finally {
             setIsSaving(false);
         }
@@ -333,7 +354,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
     const handleConfirmAddBranch = async () => {
         const trimmed = newBranchInput.trim();
         if (!trimmed) {
-            alert('يرجى إدخال اسم الفرع');
+            appAlert('يرجى إدخال اسم الفرع');
             return;
         }
 
@@ -361,11 +382,10 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
             setSelectedBranch(trimmed);
             setNewBranchInput('');
             setShowAddBranchModal(false);
-            setSaveToast(`تمت إضافة فرع "${trimmed}" وتحديده بنجاح!`);
-            setTimeout(() => setSaveToast(null), 3500);
+            showSaveToastMsg(`تمت إضافة فرع "${trimmed}" وتحديده بنجاح!`, 3500);
         } catch (error) {
             console.error('Error adding branch:', error);
-            alert('حدث خطأ أثناء إضافة الفرع');
+            appAlert('حدث خطأ أثناء إضافة الفرع');
         }
     };
 
@@ -374,7 +394,8 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
         if (!phone) return;
         navigator.clipboard.writeText(phone);
         setCopiedPhone(phone);
-        setTimeout(() => setCopiedPhone(null), 2000);
+        if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = setTimeout(() => setCopiedPhone(null), 2000);
     };
 
     // Export to Excel
@@ -420,7 +441,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
         });
 
         if (rows.length === 0) {
-            alert('لا توجد بيانات فروع متاحة للتصدير');
+            appAlert('لا توجد بيانات فروع متاحة للتصدير');
             return;
         }
 
@@ -430,55 +451,71 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
         );
     };
 
-    // Export to PDF with clean layout (prints distinct names/cards without messy page cuts)
+    // HTML-to-PDF Export for Branch Contacts Directory
     const handleExportPdf = async () => {
-        if (!printContainerRef.current) return;
+        const validBranches = employeeRegisteredBranches
+            .map(branch => {
+                const key = sanitizeKey(branch);
+                const data = branchContactsMap[key];
+                const validSups = (data?.supervisors || []).filter(s => (s.name || '').trim() || (s.phone || '').trim());
+                const validMans = (data?.managers || []).filter(m => (m.name || '').trim() || (m.phone || '').trim());
+                return { branch, validSups, validMans };
+            })
+            .filter(item => item.validSups.length > 0 || item.validMans.length > 0);
+
+        if (validBranches.length === 0) {
+            appAlert('لا توجد أرقام مشرفين أو مديرين مسجلة للتصدير');
+            return;
+        }
+
         setIsExportingPdf(true);
+        setPdfProgress(true, 'جاري تجهيز دليل أرقام الفروع...', 25);
 
         try {
-            const container = printContainerRef.current;
-            container.style.display = 'block';
-
-            // Allow DOM to render print container completely
-            await new Promise(r => setTimeout(r, 250));
-
-            const canvas = await html2canvas(container, {
-                scale: 2,
-                useCORS: true,
-                backgroundColor: '#111827',
-                windowWidth: 1000
+            const now = new Date();
+            const bodyRows = validBranches.map((item, idx) => {
+                const supLines = item.validSups.length > 0
+                    ? item.validSups.map(s => `${s.name || '-'}${s.phone ? ` (${s.phone})` : ''}`)
+                    : ['-'];
+                const manLines = item.validMans.length > 0
+                    ? item.validMans.map(m => `${m.name || '-'}${m.phone ? ` (${m.phone})` : ''}`)
+                    : ['-'];
+                return {
+                    cells: [
+                        { text: idx + 1, bold: true },
+                        { text: item.branch, bold: true, color: '#1e3a8a', align: 'right' as const },
+                        { lines: supLines, color: '#1d4ed8' },
+                        { lines: manLines, color: '#047857' },
+                    ],
+                };
             });
 
-            container.style.display = 'none';
-
-            const imgData = canvas.toDataURL('image/jpeg', 0.98);
-            const pdf = new jsPDF('p', 'mm', 'a4');
-            const pdfWidth = pdf.internal.pageSize.getWidth();
-            const pdfHeight = (canvas.height * pdfWidth) / canvas.width;
-            const pageHeight = pdf.internal.pageSize.getHeight();
-            let position = 0;
-
-            if (pdfHeight > pageHeight) {
-                let heightLeft = pdfHeight;
-                while (heightLeft > 0) {
-                    pdf.addImage(imgData, 'JPEG', 0, position, pdfWidth, pdfHeight);
-                    heightLeft -= pageHeight;
-                    position -= pageHeight;
-                    if (heightLeft > 0) pdf.addPage();
-                }
-            } else {
-                pdf.addImage(imgData, 'JPEG', 0, 0, pdfWidth, pdfHeight);
-            }
-
-            pdf.save(`دليل_ارقام_فروع_${user.name || user.username}_${new Date().toISOString().split('T')[0]}.pdf`);
+            await exportHtmlReportToPdf({
+                filename: `دليل_ارقام_فروع_${user.name || user.username}_${new Date().toISOString().split('T')[0]}.pdf`,
+                orientation: 'p',
+                reportLabel: 'دليل أرقام الفروع',
+                sections: [
+                    {
+                        title: 'دليل أرقام ومشرفي ومديري الفروع',
+                        subtitle: `المستخدم: ${user.name || user.username} | عدد الفروع المسجلة: ${validBranches.length}`,
+                        metaLeft: [
+                            `التاريخ: ${now.toLocaleDateString('ar-EG', { weekday: 'long', year: 'numeric', month: '2-digit', day: '2-digit' })}`,
+                            `الساعة: ${now.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}`,
+                        ],
+                        accentColor: '#1e3a8a',
+                        headerBg: '#1e293b',
+                        columnWidths: ['7%', '27%', '33%', '33%'],
+                        headRows: [['م', 'الفرع / الماركت', 'المشرفين', 'مديري الفرع']],
+                        bodyRows,
+                    },
+                ],
+            });
         } catch (error) {
             console.error('PDF export error:', error);
-            alert('حدث خطأ أثناء تصدير ملف PDF');
+            appAlert('حدث خطأ أثناء تصدير ملف PDF');
         } finally {
+            setPdfProgress(false);
             setIsExportingPdf(false);
-            if (printContainerRef.current) {
-                printContainerRef.current.style.display = 'none';
-            }
         }
     };
 
@@ -537,12 +574,11 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                 setManagers(validManagers.length > 0 ? validManagers : [{ id: 'man-1', name: '', phone: '' }]);
             }
 
-            setSaveToast(`تم تحديث أرقام فرع "${branchName}" بنجاح لحظياً!`);
-            setTimeout(() => setSaveToast(null), 3500);
+            showSaveToastMsg(`تم تحديث أرقام فرع "${branchName}" بنجاح لحظياً!`, 3500);
             setEditingBranchData(null);
         } catch (err) {
             console.error('Error saving edited branch:', err);
-            alert('حدث خطأ أثناء حفظ التعديلات');
+            appAlert('حدث خطأ أثناء حفظ التعديلات');
         } finally {
             setIsSavingEdit(false);
         }
@@ -551,7 +587,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
     // Delete Branch and its contact record
     const handleDeleteBranch = async (branchNameToDelete: string) => {
         if (!branchNameToDelete) return;
-        const confirmDelete = window.confirm(`هل أنت متأكد من حذف فرع "${branchNameToDelete}" وجميع أرقامه المسجلة؟`);
+        const confirmDelete = await appConfirm(`هل أنت متأكد من حذف فرع "${branchNameToDelete}" وجميع أرقامه المسجلة؟`);
         if (!confirmDelete) return;
 
         try {
@@ -600,8 +636,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
 
             Promise.all(writePromises).catch(err => console.error('Delete branch sync error:', err));
 
-            setSaveToast(`تم حذف فرع "${branchNameToDelete}" بنجاح!`);
-            setTimeout(() => setSaveToast(null), 3500);
+            showSaveToastMsg(`تم حذف فرع "${branchNameToDelete}" بنجاح!`, 3500);
 
             if (activeDetailBranch === branchNameToDelete) {
                 setActiveDetailBranch(null);
@@ -615,7 +650,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
             }
         } catch (err) {
             console.error('Delete branch error:', err);
-            alert('حدث خطأ أثناء حذف الفرع');
+            appAlert('حدث خطأ أثناء حذف الفرع');
         }
     };
 
@@ -633,6 +668,15 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
             return hasSup || hasMan;
         });
     }, [employeeRegisteredBranches, searchFilter, branchContactsMap]);
+
+    useEffect(() => {
+        setVisibleDirectoryCount(30);
+    }, [searchFilter, adminSelectedEmployee]);
+
+    const visibleDirectoryBranches = useMemo(
+        () => filteredDirectoryBranches.slice(0, visibleDirectoryCount),
+        [filteredDirectoryBranches, visibleDirectoryCount]
+    );
 
     return (
         <div className="space-y-6 pb-24 text-white">
@@ -1038,7 +1082,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                 ) : directoryViewMode === 'list' ? (
                     /* طريقة العرض الأخرى: الفروع أسفل بعض ويظهر اسم الفرع وبجانبه سهم على اليسار عند الضغط عليها يظهر بيانات الفرع وزر حذف أو تعديل */
                     <div className="space-y-2.5">
-                        {filteredDirectoryBranches.map(branchName => {
+                        {visibleDirectoryBranches.map(branchName => {
                             const key = sanitizeKey(branchName);
                             const rec = branchContactsMap[key];
                             const sups = rec?.supervisors || [];
@@ -1087,7 +1131,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                 ) : (
                     /* طريقة عرض الكروت: تظهر 2 فرع بجانب بعض في الهاتف مع جميع التفاصيل */
                     <div className="grid grid-cols-2 md:grid-cols-2 lg:grid-cols-3 gap-2 sm:gap-4">
-                        {filteredDirectoryBranches.map(branchName => {
+                        {visibleDirectoryBranches.map(branchName => {
                             const key = sanitizeKey(branchName);
                             const rec = branchContactsMap[key];
                             const sups = rec?.supervisors || [];
@@ -1227,6 +1271,18 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                 </div>
                             );
                         })}
+                    </div>
+                )}
+
+                {filteredDirectoryBranches.length > visibleDirectoryCount && (
+                    <div className="flex justify-center pt-3">
+                        <button
+                            type="button"
+                            onClick={() => setVisibleDirectoryCount(c => c + 30)}
+                            className="px-5 py-2.5 rounded-2xl bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/30 font-bold text-xs sm:text-sm transition cursor-pointer"
+                        >
+                            عرض المزيد ({filteredDirectoryBranches.length - visibleDirectoryCount} متبقي)
+                        </button>
                     </div>
                 )}
             </div>
@@ -1678,87 +1734,248 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                 </div>
             )}
 
-            {/* Hidden Offscreen Container for Clean PDF Generation with Pagination Isolation */}
-            <div 
-                ref={printContainerRef} 
-                style={{ display: 'none', width: '900px', backgroundColor: '#111827', color: '#ffffff', padding: '30px', direction: 'rtl', fontFamily: 'sans-serif' }}
-            >
-                {/* PDF Header */}
-                <div style={{ textAlign: 'center', borderBottom: '2px solid rgba(255,255,255,0.2)', paddingBottom: '20px', marginBottom: '25px' }}>
-                    <h1 style={{ fontSize: '24px', fontWeight: '900', color: '#60a5fa', margin: '0 0 10px 0' }}>
-                        دليل أرقام ومشرفي ومديري الفروع
-                    </h1>
-                    <p style={{ fontSize: '13px', color: '#cbd5e1', margin: 0 }}>
-                        المستخدم: {user.name || user.username} | التاريخ: {new Date().toLocaleDateString('ar-EG')}
-                    </p>
-                </div>
+            {/* Hidden Offscreen Container for Clean Portrait A4 PDF Generation with Margins & Compact Cells */}
+            <div style={{ position: 'absolute', left: '-9999px', top: '-9999px' }}>
+                <div ref={printContainerRef} style={{ display: 'none' }}>
+                    {(() => {
+                        const validBranches = employeeRegisteredBranches
+                            .map(branch => {
+                                const key = sanitizeKey(branch);
+                                const data = branchContactsMap[key];
+                                const validSups = (data?.supervisors || []).filter(s => (s.name || '').trim() || (s.phone || '').trim());
+                                const validMans = (data?.managers || []).filter(m => (m.name || '').trim() || (m.phone || '').trim());
+                                return { branch, validSups, validMans };
+                            })
+                            .filter(item => item.validSups.length > 0 || item.validMans.length > 0);
 
-                {/* PDF Cards - Each branch in its own distinct card with page break protection */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
-                    {employeeRegisteredBranches.map((branch, bIdx) => {
-                        const key = sanitizeKey(branch);
-                        const data = branchContactsMap[key];
-                        const sups = data?.supervisors || [];
-                        const mans = data?.managers || [];
+                        const pageWidthPx = 880;
+                        const fullPagePxHeight = Math.round(880 * (297 / 210));
+                        const firstPageBudget = fullPagePxHeight - 230;
+                        const nextPageBudget = fullPagePxHeight - 165;
 
-                        return (
-                            <div 
-                                key={`pdf-branch-${branch}-${bIdx}`}
-                                style={{ 
-                                    backgroundColor: '#1f2937', 
-                                    borderRadius: '16px', 
-                                    border: '1px solid rgba(255,255,255,0.15)', 
-                                    padding: '18px', 
-                                    pageBreakInside: 'avoid',
-                                    breakInside: 'avoid',
-                                    marginBottom: '15px'
+                        // 2-column compact row pairs to maximize readability & keep cells compact
+                        const pairs: Array<typeof validBranches> = [];
+                        for (let i = 0; i < validBranches.length; i += 2) {
+                            pairs.push(validBranches.slice(i, i + 2));
+                        }
+
+                        const pages: Array<typeof validBranches>[] = [];
+                        let curPageRows: Array<typeof validBranches> = [];
+                        let curHeight = 0;
+
+                        pairs.forEach(pair => {
+                            const maxContactsInPair = Math.max(
+                                ...pair.map(p => Math.max(p.validSups.length, p.validMans.length, 1))
+                            );
+                            const pairHeight = 52 + maxContactsInPair * 24;
+                            const budget = pages.length === 0 ? firstPageBudget : nextPageBudget;
+                            if (curPageRows.length > 0 && curHeight + pairHeight > budget) {
+                                pages.push(curPageRows);
+                                curPageRows = [pair];
+                                curHeight = pairHeight;
+                            } else {
+                                curPageRows.push(pair);
+                                curHeight += pairHeight;
+                            }
+                        });
+                        if (curPageRows.length > 0) pages.push(curPageRows);
+
+                        const totalPages = Math.max(1, pages.length);
+                        const now = new Date();
+                        const dateStr = now.toLocaleDateString('ar-EG', { weekday: 'long', year: 'numeric', month: '2-digit', day: '2-digit' });
+                        const timeStr = now.toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' });
+
+                        return pages.map((pagePairs, pIdx) => (
+                            <div
+                                key={`branch-pdf-page-${pIdx}`}
+                                className="branch-pdf-page"
+                                style={{
+                                    width: `${pageWidthPx}px`,
+                                    minHeight: `${fullPagePxHeight}px`,
+                                    backgroundColor: '#ffffff',
+                                    color: '#0f172a',
+                                    padding: '28px 34px',
+                                    direction: 'rtl',
+                                    fontFamily: 'Cairo, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif',
+                                    boxSizing: 'border-box',
+                                    display: 'flex',
+                                    flexDirection: 'column',
+                                    justifyContent: 'space-between',
+                                    marginBottom: '16px'
                                 }}
                             >
-                                <div style={{ borderBottom: '1px solid rgba(255,255,255,0.1)', paddingBottom: '10px', marginBottom: '12px' }}>
-                                    <h3 style={{ fontSize: '18px', fontWeight: 'bold', color: '#93c5fd', margin: 0 }}>
-                                        {branch}
-                                    </h3>
+                                <div>
+                                    {pIdx === 0 ? (
+                                        <div style={{
+                                            borderBottom: '2.5px solid #1e3a8a',
+                                            paddingBottom: '10px',
+                                            marginBottom: '14px',
+                                            display: 'flex',
+                                            justifyContent: 'space-between',
+                                            alignItems: 'center',
+                                            gap: '12px'
+                                        }}>
+                                            <div style={{ textAlign: 'right' }}>
+                                                <div style={{ fontSize: '20px', fontWeight: 900, color: '#1e3a8a' }}>
+                                                    شركة سوفت روز للتجارة الحديثة
+                                                </div>
+                                                <div style={{ fontSize: '15px', fontWeight: 800, color: '#0f172a', marginTop: '3px' }}>
+                                                    دليل أرقام ومشرفي ومديري الفروع
+                                                </div>
+                                                <div style={{ fontSize: '12px', fontWeight: 700, color: '#1d4ed8', marginTop: '2px' }}>
+                                                    المستخدم: {user.name || user.username} | عدد الفروع المسجلة: {validBranches.length}
+                                                </div>
+                                            </div>
+                                            <div style={{
+                                                textAlign: 'left',
+                                                fontSize: '11px',
+                                                fontWeight: 700,
+                                                color: '#334155',
+                                                backgroundColor: '#f8fafc',
+                                                border: '1.5px solid #cbd5e1',
+                                                borderRadius: '8px',
+                                                padding: '6px 12px',
+                                                lineHeight: '1.6',
+                                                flexShrink: 0
+                                            }}>
+                                                <div>التاريخ: {dateStr}</div>
+                                                <div>الساعة: {timeStr}</div>
+                                            </div>
+                                        </div>
+                                    ) : (
+                                        <div style={{
+                                            borderBottom: '2px solid #1e3a8a',
+                                            paddingBottom: '7px',
+                                            marginBottom: '12px',
+                                            display: 'flex',
+                                            justifyContent: 'space-between',
+                                            alignItems: 'center'
+                                        }}>
+                                            <div style={{ fontSize: '14px', fontWeight: 900, color: '#1e3a8a' }}>
+                                                تابع: دليل أرقام الفروع — {user.name || user.username}
+                                            </div>
+                                            <div style={{ fontSize: '11px', fontWeight: 700, color: '#475569' }}>
+                                                صفحة {pIdx + 1} من {totalPages}
+                                            </div>
+                                        </div>
+                                    )}
+
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+                                        {pagePairs.map((pair, pairIdx) => (
+                                            <div
+                                                key={`pair-${pIdx}-${pairIdx}`}
+                                                style={{
+                                                    display: 'grid',
+                                                    gridTemplateColumns: pair.length === 2 ? '1fr 1fr' : '1fr',
+                                                    gap: '10px',
+                                                    alignItems: 'stretch'
+                                                }}
+                                            >
+                                                {pair.map((item, cIdx) => {
+                                                    const hasSups = item.validSups.length > 0;
+                                                    const hasMans = item.validMans.length > 0;
+                                                    return (
+                                                        <div
+                                                            key={`b-${item.branch}-${cIdx}`}
+                                                            style={{
+                                                                backgroundColor: '#f8fafc',
+                                                                border: '1.5px solid #94a3b8',
+                                                                borderRadius: '8px',
+                                                                padding: '7px 9px',
+                                                                boxSizing: 'border-box'
+                                                            }}
+                                                        >
+                                                            <div style={{
+                                                                fontSize: '12.5px',
+                                                                fontWeight: 900,
+                                                                color: '#1e3a8a',
+                                                                borderBottom: '1px solid #cbd5e1',
+                                                                paddingBottom: '4px',
+                                                                marginBottom: '6px',
+                                                                textAlign: 'center'
+                                                            }}>
+                                                                {item.branch}
+                                                            </div>
+
+                                                            <div style={{
+                                                                display: 'grid',
+                                                                gridTemplateColumns: hasSups && hasMans ? '1fr 1fr' : '1fr',
+                                                                gap: '6px'
+                                                            }}>
+                                                                {hasSups && (
+                                                                    <div style={{
+                                                                        backgroundColor: '#eff6ff',
+                                                                        border: '1px solid #bfdbfe',
+                                                                        borderRadius: '6px',
+                                                                        padding: '5px 7px'
+                                                                    }}>
+                                                                        <div style={{ fontSize: '10.5px', fontWeight: 900, color: '#1d4ed8', marginBottom: '3px' }}>
+                                                                            المشرف
+                                                                        </div>
+                                                                        {item.validSups.map((s, idx) => (
+                                                                            <div key={idx} style={{ fontSize: '10.5px', fontWeight: 700, color: '#0f172a', lineHeight: '1.45', borderTop: idx > 0 ? '1px dashed #cbd5e1' : 'none', paddingTop: idx > 0 ? '2px' : 0, marginTop: idx > 0 ? '2px' : 0 }}>
+                                                                                <span>{s.name || '-'}</span>
+                                                                                {s.phone ? (
+                                                                                    <span style={{ display: 'block', direction: 'ltr', textAlign: 'right', fontFamily: 'monospace', fontWeight: 800, color: '#1e293b', fontSize: '10.5px' }}>
+                                                                                        {s.phone}
+                                                                                    </span>
+                                                                                ) : null}
+                                                                            </div>
+                                                                        ))}
+                                                                    </div>
+                                                                )}
+
+                                                                {hasMans && (
+                                                                    <div style={{
+                                                                        backgroundColor: '#ecfdf5',
+                                                                        border: '1px solid #a7f3d0',
+                                                                        borderRadius: '6px',
+                                                                        padding: '5px 7px'
+                                                                    }}>
+                                                                        <div style={{ fontSize: '10.5px', fontWeight: 900, color: '#047857', marginBottom: '3px' }}>
+                                                                            مدير الفرع
+                                                                        </div>
+                                                                        {item.validMans.map((m, idx) => (
+                                                                            <div key={idx} style={{ fontSize: '10.5px', fontWeight: 700, color: '#0f172a', lineHeight: '1.45', borderTop: idx > 0 ? '1px dashed #cbd5e1' : 'none', paddingTop: idx > 0 ? '2px' : 0, marginTop: idx > 0 ? '2px' : 0 }}>
+                                                                                <span>{m.name || '-'}</span>
+                                                                                {m.phone ? (
+                                                                                    <span style={{ display: 'block', direction: 'ltr', textAlign: 'right', fontFamily: 'monospace', fontWeight: 800, color: '#1e293b', fontSize: '10.5px' }}>
+                                                                                        {m.phone}
+                                                                                    </span>
+                                                                                ) : null}
+                                                                            </div>
+                                                                        ))}
+                                                                    </div>
+                                                                )}
+                                                            </div>
+                                                        </div>
+                                                    );
+                                                })}
+                                            </div>
+                                        ))}
+                                    </div>
                                 </div>
 
-                                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '15px' }}>
-                                    {/* المشرفين */}
-                                    <div style={{ backgroundColor: 'rgba(59, 130, 246, 0.08)', borderRadius: '12px', padding: '12px', border: '1px solid rgba(59, 130, 246, 0.2)' }}>
-                                        <div style={{ fontSize: '13px', fontWeight: 'bold', color: '#60a5fa', marginBottom: '8px' }}>
-                                            مشرفو الفرع:
-                                        </div>
-                                        {sups.length > 0 && sups.some(s => s.name || s.phone) ? (
-                                            sups.filter(s => s.name || s.phone).map((s, idx) => (
-                                                <div key={idx} style={{ fontSize: '12px', color: '#ffffff', marginBottom: '6px', paddingBottom: '4px', borderBottom: '1px dashed rgba(255,255,255,0.05)' }}>
-                                                    <span style={{ fontWeight: 'bold' }}>{s.name || 'بدون اسم'}</span>: <span style={{ direction: 'ltr', display: 'inline-block', fontFamily: 'monospace' }}>{s.phone || '-'}</span>
-                                                </div>
-                                            ))
-                                        ) : (
-                                            <span style={{ fontSize: '11px', color: '#94a3b8' }}>- لا يوجد -</span>
-                                        )}
-                                    </div>
-
-                                    {/* مديري الفرع */}
-                                    <div style={{ backgroundColor: 'rgba(16, 185, 129, 0.08)', borderRadius: '12px', padding: '12px', border: '1px solid rgba(16, 185, 129, 0.2)' }}>
-                                        <div style={{ fontSize: '13px', fontWeight: 'bold', color: '#34d399', marginBottom: '8px' }}>
-                                            مديرو الفرع:
-                                        </div>
-                                        {mans.length > 0 && mans.some(m => m.name || m.phone) ? (
-                                            mans.filter(m => m.name || m.phone).map((m, idx) => (
-                                                <div key={idx} style={{ fontSize: '12px', color: '#ffffff', marginBottom: '6px', paddingBottom: '4px', borderBottom: '1px dashed rgba(255,255,255,0.05)' }}>
-                                                    <span style={{ fontWeight: 'bold' }}>{m.name || 'بدون اسم'}</span>: <span style={{ direction: 'ltr', display: 'inline-block', fontFamily: 'monospace' }}>{m.phone || '-'}</span>
-                                                </div>
-                                            ))
-                                        ) : (
-                                            <span style={{ fontSize: '11px', color: '#94a3b8' }}>- لا يوجد -</span>
-                                        )}
-                                    </div>
+                                <div style={{
+                                    marginTop: '12px',
+                                    paddingTop: '7px',
+                                    borderTop: '1px solid #cbd5e1',
+                                    display: 'flex',
+                                    justifyContent: 'space-between',
+                                    alignItems: 'center',
+                                    fontSize: '10.5px',
+                                    fontWeight: 700,
+                                    color: '#64748b'
+                                }}>
+                                    <span>شركة سوفت روز للتجارة الحديثة — دليل أرقام الفروع</span>
+                                    <span>صفحة {pIdx + 1} من {totalPages}</span>
                                 </div>
                             </div>
-                        );
-                    })}
+                        ));
+                    })()}
                 </div>
             </div>
         </div>
     );
 };
-export default BranchNumbers;
+export default React.memo(BranchNumbers);
