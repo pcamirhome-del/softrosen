@@ -5,7 +5,7 @@ import { db } from '../firebase';
 import { ref, onValue, remove, update, set, push, query, orderByChild, startAt } from "firebase/database";
 import { User, SaleRecord, ProductItem, UserTarget, TargetHistory, LeaveRecord } from '../types';
 import { 
-    Trash2, Edit, FileSpreadsheet, Save, X, Calendar, User as UserIcon, TrendingUp, Star, Trophy, Download, Filter, Target, History, Copy, Search, Package, ShoppingBag, Calculator, ChevronDown, ChevronUp, Printer, ThumbsUp, ThumbsDown, MessageSquare, Send, Heart, Activity, Clock, Image as ImageIcon, Sparkles, Smartphone, Loader2, MapPin
+    Trash2, Edit, FileSpreadsheet, Save, X, Calendar, User as UserIcon, TrendingUp, Star, Trophy, Download, Filter, Target, History, Copy, Search, Package, ShoppingBag, Calculator, ChevronDown, ChevronUp, Printer, ThumbsUp, ThumbsDown, MessageSquare, Send, Heart, Activity, Clock, Image as ImageIcon, Sparkles, Smartphone, Loader2, MapPin, RotateCcw
 } from 'lucide-react';
 import { PRODUCTS_FACIAL, PRODUCTS_KITCHEN, PRODUCTS_TOILET, PRODUCTS_DOLPHIN, INITIAL_MARKETS } from '../constants';
 import { exportToCSV, exportToExcel } from '../utils';
@@ -29,7 +29,9 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
     const [sales, setSales] = useState<SaleRecord[]>([]);
     const [allCompanySales, setAllCompanySales] = useState<SaleRecord[]>([]);
     const [usersList, setUsersList] = useState<User[]>([]);
-    const [loadOlderSales, setLoadOlderSales] = useState<boolean>(false);
+    const [loadOlderSales, setLoadOlderSales] = useState<boolean>(true);
+    const [deletedSales, setDeletedSales] = useState<(SaleRecord & { deletedAt?: number; deletedBy?: string })[]>([]);
+    const [showDeletedSalesModal, setShowDeletedSalesModal] = useState<boolean>(false);
 
     const [commentText, setCommentText] = useState<{[key: string]: string}>({});
     const [commentSender, setCommentSender] = useState<{[key: string]: string}>({});
@@ -696,9 +698,26 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
             }
         });
 
+        let unsubDeleted = () => {};
+        if (user.role === 'admin') {
+            unsubDeleted = onCachedValue(ref(db, 'deleted_sales'), 'deleted_sales', snap => {
+                if (snap.exists()) {
+                    const raw = snap.val() || {};
+                    const list = Object.keys(raw).map(k => ({ id: k, ...raw[k] }));
+                    list.sort((a: any, b: any) => (b.deletedAt || b.timestamp || 0) - (a.deletedAt || a.timestamp || 0));
+                    setDeletedSales(list);
+                } else {
+                    setDeletedSales([]);
+                }
+            });
+        } else {
+            setDeletedSales([]);
+        }
+
         return () => {
             unsubTargets();
             unsubHistory();
+            unsubDeleted();
         };
     }, [user]);
 
@@ -1144,10 +1163,19 @@ const normalizeName = (name: string) => {
         const currentMonth = `${now.getFullYear()}-${now.getMonth() + 1}`;
 
         setTargetsList(prev => prev.map(t => t.userId === targetEmployeeKey ? { ...t, finalTarget: currentActiveTarget, lastResetMonth: currentMonth } : t));
-
-        update(ref(db, `targets/${targetEmployeeKey}`), { 
+        optimisticMergeChild('targets', targetEmployeeKey, {
             finalTarget: currentActiveTarget,
             lastResetMonth: currentMonth
+        });
+
+        enqueueOrExecuteWrite({
+            type: 'update',
+            path: `targets/${targetEmployeeKey}`,
+            payload: {
+                finalTarget: currentActiveTarget,
+                lastResetMonth: currentMonth
+            },
+            createdAt: Date.now()
         }).catch(err => console.error("Error updating active target:", err));
 
         if (employee) {
@@ -1195,8 +1223,14 @@ const normalizeName = (name: string) => {
             return exists ? prev.map(t => t.userId === targetEmployeeKey ? targetData : t) : [...prev, targetData];
         });
         setShowTargetModal(false);
+        upsertCachedChild('targets', targetEmployeeKey, targetData);
 
-        set(ref(db, `targets/${targetEmployeeKey}`), targetData).catch(err => console.error("Error saving target:", err));
+        enqueueOrExecuteWrite({
+            type: 'set',
+            path: `targets/${targetEmployeeKey}`,
+            payload: targetData,
+            createdAt: Date.now()
+        }).catch(err => console.error("Error saving target:", err));
 
         push(ref(db, `notifications/${targetEmployeeKey}`), {
             message: `تم اعتماد تارجت شهر ${currentMonth} بقيمة ${(Number(finalTarget) || 0).toLocaleString()} ج.م لفرع ${targetMarket}`,
@@ -1406,27 +1440,56 @@ const normalizeName = (name: string) => {
             .reduce((sum, s) => sum + (Number(s.total) || 0), 0);
     };
 
+    const normalizeMonthKey = (m?: string): string => {
+        if (!m) return '';
+        const clean = String(m).trim();
+        const match = clean.match(/^(\d{4})-(\d{1,2})$/);
+        if (!match) return clean;
+        return `${match[1]}-${match[2].padStart(2, '0')}`;
+    };
+
     const pastMonthsList = useMemo(() => {
         const now = new Date();
-        const currentMonthKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+        const currentYear = now.getFullYear();
+        const currentMonthNum = now.getMonth() + 1;
+        const currentMonthKey = `${currentYear}-${String(currentMonthNum).padStart(2, '0')}`;
         const monthsSet = new Set<string>();
-        sales.forEach(s => {
+
+        // 1. جميع الشهور السابقة من بداية السنة الحالية وحتى الشهر السابق للشهر الحالي
+        for (let m = 1; m < currentMonthNum; m++) {
+            monthsSet.add(`${currentYear}-${String(m).padStart(2, '0')}`);
+        }
+
+        // 2. جميع الشهور المسجل بها مبيعات فعلية (بما فيها أي شهور أقدم)
+        const sourceSales = (user.role === 'admin' || user.canViewAllSales) && allCompanySales.length > 0
+            ? allCompanySales
+            : sales;
+        sourceSales.forEach(s => {
             const iso = getSaleISODate(s);
+            let mKey = '';
             if (iso && iso.length >= 7) {
-                const mKey = iso.slice(0, 7);
-                if (mKey !== currentMonthKey) {
-                    monthsSet.add(mKey);
-                }
-            } else {
+                mKey = normalizeMonthKey(iso.slice(0, 7));
+            } else if (s.timestamp) {
                 const date = new Date(s.timestamp);
-                const mKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
-                if (mKey !== currentMonthKey) {
-                    monthsSet.add(mKey);
+                if (!isNaN(date.getTime())) {
+                    mKey = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
                 }
             }
+            if (mKey && /^\d{4}-\d{2}$/.test(mKey) && mKey < currentMonthKey) {
+                monthsSet.add(mKey);
+            }
         });
-        return Array.from(monthsSet).sort((a,b) => b.localeCompare(a));
-    }, [sales]);
+
+        // 3. جميع الشهور المحفوظة في أرشيف التارجت
+        archiveData.forEach(h => {
+            const mKey = normalizeMonthKey(h.month);
+            if (mKey && /^\d{4}-\d{2}$/.test(mKey) && mKey < currentMonthKey) {
+                monthsSet.add(mKey);
+            }
+        });
+
+        return Array.from(monthsSet).sort((a, b) => b.localeCompare(a));
+    }, [sales, allCompanySales, archiveData, user.role, user.canViewAllSales]);
 
     const renderTargetsList = () => {
         const now = new Date();
@@ -1621,9 +1684,13 @@ const normalizeName = (name: string) => {
     };
 
     const getPastMonthTargetsData = (mKey: string) => {
-        const [yStr, mStr] = mKey.split('-');
+        const normalizedMKey = normalizeMonthKey(mKey);
+        const [yStr, mStr] = normalizedMKey.split('-');
         const year = parseInt(yStr, 10);
         const month = parseInt(mStr, 10) - 1; // Month index (0-11)
+        const sourceSales = (user.role === 'admin' || user.canViewAllSales) && allCompanySales.length > 0
+            ? allCompanySales
+            : sales;
         
         const exactNames = findExactEmployeeNames();
         const targetNames = [exactNames.omnia, exactNames.toqa, exactNames.mena].filter(Boolean);
@@ -1642,7 +1709,7 @@ const normalizeName = (name: string) => {
         });
 
         archiveData.forEach(h => {
-            if (h.month === mKey && !(h as any).isDeleted && h.employeeName && typeof h.employeeName === 'string' && h.employeeName.trim().length > 0) {
+            if (normalizeMonthKey(h.month) === normalizedMKey && !(h as any).isDeleted && h.employeeName && typeof h.employeeName === 'string' && h.employeeName.trim().length > 0) {
                 const name = h.employeeName.trim();
                 let market = '';
                 const existing = candidates.get(name);
@@ -1653,7 +1720,7 @@ const normalizeName = (name: string) => {
                     if (foundTarget && foundTarget.market) {
                         market = foundTarget.market;
                     } else {
-                        const foundSale = sales.find(s => s.employeeName?.trim() === name);
+                        const foundSale = sourceSales.find(s => s.employeeName?.trim() === name);
                         market = foundSale ? foundSale.market : 'غير محدد';
                     }
                 }
@@ -1666,7 +1733,7 @@ const normalizeName = (name: string) => {
         });
 
         // تضمين أي موظف تم تسجيل مبيعات له في هذا الشهر المحدد (بما في ذلك يوم 31 في الأشهر ذات الـ 31 يوماً)
-        sales.forEach(s => {
+        sourceSales.forEach(s => {
             if (isSaleInTargetMonth(s, year, month) && s.employeeName && typeof s.employeeName === 'string' && s.employeeName.trim().length > 0) {
                 const name = s.employeeName.trim();
                 if (!candidates.has(name)) {
@@ -1679,7 +1746,7 @@ const normalizeName = (name: string) => {
             }
         });
 
-        if (mKey === "2026-06") {
+        if (normalizedMKey === "2026-06") {
             targetNames.forEach(empName => {
                 if (empName && typeof empName === 'string' && empName.trim().length > 0 && !candidates.has(empName.trim())) {
                     const name = empName.trim();
@@ -1687,7 +1754,7 @@ const normalizeName = (name: string) => {
                     const t = targetsList.find(tg => tg.employeeName === name);
                     let market = t ? t.market : '';
                     if (!market) {
-                        const foundSale = sales.find(s => s.employeeName === name);
+                        const foundSale = sourceSales.find(s => s.employeeName === name);
                         market = foundSale ? foundSale.market : 'غير محدد';
                     }
                     candidates.set(name, {
@@ -1704,7 +1771,15 @@ const normalizeName = (name: string) => {
                 return null;
             }
 
-            const historical = archiveData.find(a => (a.userId === c.userId || a.employeeName?.trim() === c.employeeName.trim()) && a.month === mKey);
+            const matchingHist = archiveData.filter(a =>
+                (a.userId === c.userId || a.employeeName?.trim() === c.employeeName.trim()) &&
+                normalizeMonthKey(a.month) === normalizedMKey
+            );
+            const historical =
+                matchingHist.find(a => a.month === normalizedMKey && !(a as any).isDeleted && (Number(a.targetAmount) || 0) > 0) ||
+                matchingHist.find(a => !(a as any).isDeleted && (Number(a.targetAmount) || 0) > 0) ||
+                matchingHist.find(a => a.month === normalizedMKey) ||
+                matchingHist[0];
             
             let targetAmount = 0;
             if (historical) {
@@ -1716,13 +1791,13 @@ const normalizeName = (name: string) => {
             }
 
             let achievedAmount = computeAchieved(c.employeeName, year, month, c.userId);
-            const employeeSales = sales.filter(s => {
+            const employeeSales = sourceSales.filter(s => {
                 const nameMatches = s.employeeName?.trim().toLowerCase() === c.employeeName?.trim().toLowerCase();
                 const userMatches = c.userId && s.username && (s.username.replace(/[.#$/\[\]]/g, "_") === c.userId || s.username === c.userId);
                 return (nameMatches || userMatches) && isSaleInTargetMonth(s, year, month);
             });
             const activeMarkets = Array.from(new Set(employeeSales.map(s => s.market).filter(Boolean))).sort().join('، ');
-            if (mKey === "2026-06" && targetNames.includes(c.employeeName)) {
+            if (normalizedMKey === "2026-06" && targetNames.includes(c.employeeName)) {
                 achievedAmount = computeAchieved(c.employeeName, 2026, 5, c.userId); // June
             }
 
@@ -4849,7 +4924,8 @@ const normalizeName = (name: string) => {
         showIncentiveModal ||
         showIncentiveLogModal ||
         showUserIncentiveModal ||
-        showUserRouteModal
+        showUserRouteModal ||
+        showDeletedSalesModal
     );
 
     useModalBodyLock(isAnySalesModalOpen);
@@ -4890,7 +4966,7 @@ const normalizeName = (name: string) => {
                     </div>
                 </div>
                 {user.role === 'admin' && (
-                    <div className="grid grid-cols-3 gap-1.5 sm:flex sm:items-center sm:gap-2 w-full sm:w-auto">
+                    <div className="grid grid-cols-4 gap-1.5 sm:flex sm:items-center sm:gap-2 w-full sm:w-auto">
                         <button 
                             onClick={handleExportFilteredExcel}
                             className="w-full bg-emerald-600 hover:bg-emerald-500 text-white px-1.5 sm:px-4 py-2 sm:py-2.5 rounded-xl flex items-center justify-center gap-1 font-bold shadow-lg transition active:scale-95 text-[11px] sm:text-sm cursor-pointer whitespace-nowrap min-w-0"
@@ -4990,6 +5066,21 @@ const normalizeName = (name: string) => {
                                 </div>
                             )}
                         </div>
+
+                        <button
+                            type="button"
+                            onClick={() => setShowDeletedSalesModal(true)}
+                            className="relative w-full sm:w-auto bg-rose-700/85 hover:bg-rose-600 text-white px-1.5 sm:px-3.5 py-2 sm:py-2.5 rounded-xl flex items-center justify-center gap-1 font-bold shadow-lg transition active:scale-95 text-[11px] sm:text-sm cursor-pointer whitespace-nowrap min-w-0"
+                            title="سلة محذوفات المبيعات واسترجاع المبيعات المحذوفة"
+                        >
+                            <RotateCcw size={14} className="shrink-0" />
+                            <span className="truncate">المحذوفات</span>
+                            {deletedSales.length > 0 && (
+                                <span className="bg-white text-rose-700 text-[9px] font-black px-1.5 py-0.2 rounded-full leading-tight shrink-0">
+                                    {deletedSales.length}
+                                </span>
+                            )}
+                        </button>
                     </div>
                 )}
             </div>
@@ -5318,11 +5409,25 @@ const normalizeName = (name: string) => {
                                         <Edit size={16}/> تعديل
                                     </button>
                                     <button onClick={async () => {
-                                        if (await appConfirm("هل أنت متأكد من حذف هذه العملية؟")) {
+                                        if (await appConfirm("هل أنت متأكد من حذف هذه العملية؟ سيتم نقلها إلى سلة المحذوفات لإمكانية استرجاعها لاحقاً.")) {
                                             const sid = sale.id!;
+                                            const { id: _ignoreId, ...saleBody } = sale as any;
+                                            const deletedPayload = JSON.parse(JSON.stringify({
+                                                ...saleBody,
+                                                deletedAt: Date.now(),
+                                                deletedBy: user.name || user.username || 'admin'
+                                            }));
                                             setSales(prev => prev.filter(s => s.id !== sid));
                                             setAllCompanySales(prev => prev.filter(s => s.id !== sid));
+                                            upsertCachedChild('deleted_sales', sid, deletedPayload);
+                                            removeCachedChild('sales', sid);
                                             removeCachedChild('sales_recent', sid);
+                                            enqueueOrExecuteWrite({
+                                                type: 'set',
+                                                path: `deleted_sales/${sid}`,
+                                                payload: deletedPayload,
+                                                createdAt: Date.now()
+                                            }).catch(() => {});
                                             enqueueOrExecuteWrite({
                                                 type: 'remove',
                                                 path: `sales/${sid}`,
@@ -6020,7 +6125,7 @@ const normalizeName = (name: string) => {
                                     const achieved = computeAchieved(t.employeeName, year, month, t.userId);
                                     let pastTarget = t.finalTarget;
                                     // Try to fetch historical target if available
-                                    const historical = archiveData.find(a => a.userId === t.userId && a.month === mKey);
+                                    const historical = archiveData.find(a => a.userId === t.userId && normalizeMonthKey(a.month) === normalizeMonthKey(mKey));
                                     if (historical) {
                                         if ((historical as any).isDeleted) return null;
                                         pastTarget = historical.targetAmount;
@@ -8660,6 +8765,139 @@ const normalizeName = (name: string) => {
                                 </div>
                             ));
                         })()}
+                    </div>
+                </div>
+            )}
+
+            {showDeletedSalesModal && user.role === 'admin' && (
+                <div className="fixed inset-0 z-[9999] bg-black/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
+                    <div className="bg-gray-900 border border-rose-500/30 w-full max-w-2xl rounded-3xl p-4 sm:p-6 shadow-2xl flex flex-col max-h-[90vh] my-auto overflow-hidden">
+                        <div className="flex justify-between items-center pb-3 border-b border-white/10 shrink-0">
+                            <div className="flex items-center gap-2 min-w-0">
+                                <div className="p-2 rounded-xl bg-rose-500/20 text-rose-400 border border-rose-500/30 shrink-0">
+                                    <RotateCcw size={20} />
+                                </div>
+                                <div className="min-w-0">
+                                    <h3 className="font-bold text-base sm:text-lg text-white truncate">سلة محذوفات سجل المبيعات</h3>
+                                    <p className="text-[11px] text-gray-400 truncate">استرجاع المبيعات المحذوفة إلى سجل المبيعات لحظياً</p>
+                                </div>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setShowDeletedSalesModal(false)}
+                                className="text-white/50 hover:text-white p-1 rounded-lg transition shrink-0 cursor-pointer"
+                            >
+                                <X size={20} />
+                            </button>
+                        </div>
+
+                        {deletedSales.length > 0 && (
+                            <div className="py-3 flex justify-end shrink-0 border-b border-white/5">
+                                <button
+                                    type="button"
+                                    onClick={async () => {
+                                        if (!(await appConfirm(`هل تريد استرجاع جميع المبيعات المحذوفة (${deletedSales.length}) إلى السجل؟`))) return;
+                                        for (const item of deletedSales) {
+                                            const sid = item.id;
+                                            if (!sid) continue;
+                                            const { id: _id, deletedAt: _da, deletedBy: _db, ...restoredSale } = item as any;
+                                            upsertCachedChild('sales', sid, restoredSale);
+                                            upsertCachedChild('sales_recent', sid, restoredSale);
+                                            removeCachedChild('deleted_sales', sid);
+                                            await enqueueOrExecuteWrite({
+                                                type: 'set',
+                                                path: `sales/${sid}`,
+                                                payload: restoredSale,
+                                                createdAt: Date.now()
+                                            });
+                                            await enqueueOrExecuteWrite({
+                                                type: 'remove',
+                                                path: `deleted_sales/${sid}`,
+                                                createdAt: Date.now()
+                                            });
+                                        }
+                                        appAlert('تم استرجاع جميع المبيعات المحذوفة بنجاح');
+                                    }}
+                                    className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-2 rounded-xl font-bold text-xs sm:text-sm flex items-center gap-1.5 shadow transition active:scale-95 cursor-pointer"
+                                >
+                                    <RotateCcw size={15} />
+                                    <span>استرجاع الكل ({deletedSales.length})</span>
+                                </button>
+                            </div>
+                        )}
+
+                        <div className="flex-1 overflow-y-auto custom-scrollbar py-3 space-y-3">
+                            {deletedSales.length === 0 ? (
+                                <div className="text-center py-12 text-gray-400 text-sm font-bold">
+                                    لا توجد مبيعات محذوفة في سلة المحذوفات حالياً
+                                </div>
+                            ) : (
+                                deletedSales.map((item) => (
+                                    <div key={item.id} className="bg-black/35 border border-white/10 rounded-2xl p-3.5 space-y-2">
+                                        <div className="flex items-start justify-between gap-2">
+                                            <div className="min-w-0">
+                                                <div className="font-bold text-blue-400 text-sm truncate">{item.market || 'فرع غير محدد'}</div>
+                                                <div className="text-xs text-gray-300 font-semibold mt-0.5">
+                                                    {item.employeeName} — {item.date} — الإجمالي: <span className="text-emerald-400 font-black">{(Number(item.total) || 0).toLocaleString()} ج.م</span>
+                                                </div>
+                                                {item.deletedAt && (
+                                                    <div className="text-[10px] text-rose-300/80 mt-0.5">
+                                                        حُذفت بواسطة {item.deletedBy || 'الإدارة'} في {new Date(item.deletedAt).toLocaleString('ar-EG')}
+                                                    </div>
+                                                )}
+                                            </div>
+                                            <div className="flex items-center gap-1.5 shrink-0">
+                                                <button
+                                                    type="button"
+                                                    onClick={async () => {
+                                                        const sid = item.id;
+                                                        if (!sid) return;
+                                                        const { id: _id, deletedAt: _da, deletedBy: _db, ...restoredSale } = item as any;
+                                                        upsertCachedChild('sales', sid, restoredSale);
+                                                        upsertCachedChild('sales_recent', sid, restoredSale);
+                                                        removeCachedChild('deleted_sales', sid);
+                                                        await enqueueOrExecuteWrite({
+                                                            type: 'set',
+                                                            path: `sales/${sid}`,
+                                                            payload: restoredSale,
+                                                            createdAt: Date.now()
+                                                        });
+                                                        await enqueueOrExecuteWrite({
+                                                            type: 'remove',
+                                                            path: `deleted_sales/${sid}`,
+                                                            createdAt: Date.now()
+                                                        });
+                                                        appAlert('تم استرجاع عملية البيع بنجاح');
+                                                    }}
+                                                    className="bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1.5 rounded-xl font-bold text-xs flex items-center gap-1 transition cursor-pointer"
+                                                >
+                                                    <RotateCcw size={13} />
+                                                    <span>استرجاع</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={async () => {
+                                                        if (!(await appConfirm('هل تريد حذف هذه العملية نهائياً؟ لن يمكن استرجاعها بعد ذلك.'))) return;
+                                                        const sid = item.id;
+                                                        if (!sid) return;
+                                                        removeCachedChild('deleted_sales', sid);
+                                                        await enqueueOrExecuteWrite({
+                                                            type: 'remove',
+                                                            path: `deleted_sales/${sid}`,
+                                                            createdAt: Date.now()
+                                                        });
+                                                    }}
+                                                    className="bg-red-600/20 hover:bg-red-600 text-red-400 hover:text-white p-1.5 rounded-xl border border-red-500/30 transition cursor-pointer"
+                                                    title="حذف نهائي"
+                                                >
+                                                    <Trash2 size={14} />
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </div>
+                                ))
+                            )}
+                        </div>
                     </div>
                 </div>
             )}

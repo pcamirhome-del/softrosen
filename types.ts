@@ -146,9 +146,10 @@ export interface LeaveRecord {
     employeeName: string;
     date: string;
     days: number;
-    type: 'annual' | 'casual' | 'sick' | 'exams' | 'unpaid' | 'custom' | 'penalty' | 'official';
+    type: 'annual' | 'casual' | 'sick' | 'exams' | 'unpaid' | 'custom' | 'penalty' | 'official' | 'summer';
     customLabel?: string;
     timestamp: number;
+    deductSource?: 'annual' | 'casual';
     deductedFromAnnual?: number;
     deductedFromCasual?: number;
     deductedFromUnpaid?: number;

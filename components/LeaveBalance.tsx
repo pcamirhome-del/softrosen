@@ -98,16 +98,23 @@ const EmployeeLeaveCard: React.FC<EmployeeLeaveCardProps> = React.memo(({
             if (hMs >= pStartMs && hMs <= pEndMs) {
                 monthRecs.push(h);
                 const d = Number(h.days) || 0;
-                if (h.type === 'annual') mAnnual += d;
-                else if (h.type === 'casual') mCasual += d;
-                else if (h.type === 'official') mOfficial += d;
+                const hasExplicitDeduction = h.deductedFromAnnual != null || h.deductedFromCasual != null || h.deductedFromUnpaid != null;
+                if (hasExplicitDeduction) {
+                    mAnnual += Number(h.deductedFromAnnual) || 0;
+                    mCasual += Number(h.deductedFromCasual) || 0;
+                    mUnpaid += Number(h.deductedFromUnpaid) || 0;
+                } else {
+                    if (h.type === 'annual') mAnnual += d;
+                    else if (h.type === 'casual') mCasual += d;
+                    else if (h.type === 'unpaid') mUnpaid += d;
+                }
+                if (h.type === 'official') mOfficial += d;
                 else if (h.type === 'sick') mSick += d;
                 else if (h.type === 'exams') mExams += d;
-                else if (h.type === 'unpaid') mUnpaid += d;
                 else if (h.type === 'penalty') mPenalty += d;
                 else if (h.type === 'summer') mSummer += d;
                 else if (h.type === 'custom') mCustom += d;
-                if (h.type !== 'official') mTotal += d;
+                if (h.type !== 'official' && h.type !== 'penalty') mTotal += d;
             }
             void yStartMs;
             void yEndMs;
@@ -411,6 +418,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
     const [editDays, setEditDays] = useState(1);
     const [editType, setEditType] = useState<'annual' | 'casual' | 'sick' | 'exams' | 'unpaid' | 'custom' | 'penalty' | 'official' | 'summer'>('annual');
     const [editLabel, setEditLabel] = useState('');
+    const [editDeductSource, setEditDeductSource] = useState<'annual' | 'casual'>('annual');
     
     const [selectedEmployeeForExport, setSelectedEmployeeForExport] = useState<string>('all');
     const [exportStartDate, setExportStartDate] = useState<string>('');
@@ -429,7 +437,8 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
     const [selectedUser, setSelectedUser] = useState('');
     const [leaveDate, setLeaveDate] = useState('');
     const [leaveDays, setLeaveDays] = useState(1);
-    const [leaveType, setLeaveType] = useState<'annual' | 'casual' | 'sick' | 'exams' | 'unpaid'>('annual');
+    const [leaveType, setLeaveType] = useState<'annual' | 'casual' | 'sick' | 'exams' | 'unpaid' | 'custom' | 'penalty' | 'official' | 'summer'>('annual');
+    const [leaveDeductSource, setLeaveDeductSource] = useState<'annual' | 'casual'>('annual');
     const [historyUserView, setHistoryUserView] = useState<{userId: string, name: string} | null>(null);
     const [customLeaveName, setCustomLeaveName] = useState('');
     const [officialOccasion, setOfficialOccasion] = useState('');
@@ -648,7 +657,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         }
         if (rec.type === 'penalty') {
             return {
-                badge: 'خصم جزاء',
+                badge: 'لا يخصم من الرصيد',
                 bg: '#ffe4e6',
                 color: '#be123c'
             };
@@ -915,6 +924,15 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         setEditDays(rec.days);
         setEditType(rec.type as any);
         setEditLabel(rec.customLabel || '');
+        if (
+            rec.deductSource === 'casual' ||
+            ((Number(rec.deductedFromCasual) || 0) > 0 && !(Number(rec.deductedFromAnnual) || 0)) ||
+            (rec.type === 'casual' && !(Number(rec.deductedFromAnnual) || 0))
+        ) {
+            setEditDeductSource('casual');
+        } else {
+            setEditDeductSource('annual');
+        }
     }, []);
 
     const handleSaveEditRecord = async () => {
@@ -972,39 +990,14 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         const isAfterJuly1 = (leaveDateObj.getMonth() > 5) || (leaveDateObj.getMonth() === 6 && leaveDateObj.getDate() >= 1);
 
         if (editType === 'official') {
-            // Official leaves are not deducted from any balance
-        } else if (editType === 'sick' || editType === 'exams' || editType === 'summer') {
-            if (availAnnual >= days) {
-                cur.annual = availAnnual - days;
-                deductedFromAnnual = days;
-            } else if (availAnnual > 0 && availAnnual < days) {
-                deductedFromAnnual = availAnnual;
-                cur.annual = 0;
-                const rem = days - availAnnual;
-                if (availCasual >= rem) {
-                    cur.casual = availCasual - rem;
-                    deductedFromCasual = rem;
-                } else {
-                    deductedFromCasual = availCasual;
-                    cur.casual = 0;
-                    const unpaidPart = rem - availCasual;
-                    cur.unpaid = Number(cur.unpaid || 0) + unpaidPart;
-                    deductedFromUnpaid = unpaidPart;
-                }
-            } else {
-                if (availCasual >= days) {
-                    cur.casual = availCasual - days;
-                    deductedFromCasual = days;
-                } else {
-                    deductedFromCasual = availCasual;
-                    cur.casual = 0;
-                    const unpaidPart = days - availCasual;
-                    cur.unpaid = Number(cur.unpaid || 0) + unpaidPart;
-                    deductedFromUnpaid = unpaidPart;
-                }
-            }
-        } else if (editType === 'casual') {
-            if (isAfterJuly1) {
+            // Official leaves are never deducted from any balance
+        } else if (editType === 'annual' || editType === 'casual' || editType === 'sick' || editType === 'exams' || editType === 'summer' || editType === 'custom') {
+            const chosenSource: 'annual' | 'casual' =
+                (editType === 'annual' || editType === 'casual' || editType === 'sick' || editType === 'exams')
+                    ? editDeductSource
+                    : 'annual';
+
+            if (chosenSource === 'casual') {
                 if (availCasual >= days) {
                     cur.casual = availCasual - days;
                     deductedFromCasual = days;
@@ -1038,53 +1031,34 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                     }
                 }
             } else {
-                if (availCasual >= days) {
-                    cur.casual = availCasual - days;
-                    deductedFromCasual = days;
-                } else {
-                    deductedFromCasual = availCasual;
-                    cur.casual = 0;
-                    const rem = days - availCasual;
-                    if (availAnnual >= rem) {
-                        cur.annual = availAnnual - rem;
-                        deductedFromAnnual = rem;
+                if (availAnnual >= days) {
+                    cur.annual = availAnnual - days;
+                    deductedFromAnnual = days;
+                } else if (availAnnual > 0 && availAnnual < days) {
+                    deductedFromAnnual = availAnnual;
+                    cur.annual = 0;
+                    const rem = days - availAnnual;
+                    if (availCasual >= rem) {
+                        cur.casual = availCasual - rem;
+                        deductedFromCasual = rem;
                     } else {
-                        deductedFromAnnual = availAnnual;
-                        cur.annual = 0;
-                        const unpaidPart = rem - availAnnual;
+                        deductedFromCasual = availCasual;
+                        cur.casual = 0;
+                        const unpaidPart = rem - availCasual;
                         cur.unpaid = Number(cur.unpaid || 0) + unpaidPart;
                         deductedFromUnpaid = unpaidPart;
                     }
-                }
-            }
-        } else if (editType === 'annual' || editType === 'custom') {
-            if (availAnnual >= days) {
-                cur.annual = availAnnual - days;
-                deductedFromAnnual = days;
-            } else if (availAnnual > 0 && availAnnual < days) {
-                deductedFromAnnual = availAnnual;
-                cur.annual = 0;
-                const rem = days - availAnnual;
-                if (availCasual >= rem) {
-                    cur.casual = availCasual - rem;
-                    deductedFromCasual = rem;
                 } else {
-                    deductedFromCasual = availCasual;
-                    cur.casual = 0;
-                    const unpaidPart = rem - availCasual;
-                    cur.unpaid = Number(cur.unpaid || 0) + unpaidPart;
-                    deductedFromUnpaid = unpaidPart;
-                }
-            } else {
-                if (availCasual >= days) {
-                    cur.casual = availCasual - days;
-                    deductedFromCasual = days;
-                } else {
-                    deductedFromCasual = availCasual;
-                    cur.casual = 0;
-                    const unpaidPart = days - availCasual;
-                    cur.unpaid = Number(cur.unpaid || 0) + unpaidPart;
-                    deductedFromUnpaid = unpaidPart;
+                    if (availCasual >= days) {
+                        cur.casual = availCasual - days;
+                        deductedFromCasual = days;
+                    } else {
+                        deductedFromCasual = availCasual;
+                        cur.casual = 0;
+                        const unpaidPart = days - availCasual;
+                        cur.unpaid = Number(cur.unpaid || 0) + unpaidPart;
+                        deductedFromUnpaid = unpaidPart;
+                    }
                 }
             }
         } else if (editType === 'unpaid') {
@@ -1093,6 +1067,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         } else if (editType === 'penalty') {
             cur.penalty = Number((cur as any).penalty || 0) + days;
         }
+        void isAfterJuly1;
 
         const updatedRecordData: any = {
             date: editDate,
@@ -1101,6 +1076,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
             deductedFromAnnual,
             deductedFromCasual,
             deductedFromUnpaid,
+            deductSource: (editType === 'annual' || editType === 'casual' || editType === 'sick' || editType === 'exams') ? editDeductSource : null,
             timestamp: new Date(editDate).getTime()
         };
         if (editType === 'custom' || editType === 'official') {
@@ -1222,8 +1198,10 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         const targetUser = usersList.find(u => u.key === selectedUser);
         if (!targetUser) return;
 
-        const isDuplicate = allHistory.some(r => r.userId === selectedUser && r.date === leaveDate);
-        if (isDuplicate) return appAlert("تم تسجيل هذا اليوم مسبقاً لهذا الموظف");
+        const isDuplicate = allHistory.some(
+            r => r.userId === selectedUser && r.date === leaveDate && (leaveType === 'penalty' ? r.type === 'penalty' : r.type !== 'penalty')
+        );
+        if (isDuplicate) return appAlert(leaveType === 'penalty' ? "تم تسجيل جزاء في هذا اليوم مسبقاً لهذا الموظف" : "تم تسجيل هذا اليوم مسبقاً لهذا الموظف");
 
         const initialCur: any = balances[selectedUser]
             ? { ...balances[selectedUser] }
@@ -1243,55 +1221,20 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
 
         const leaveDateObj = new Date(leaveDate);
         const isAfterJuly1 = (leaveDateObj.getMonth() > 5) || (leaveDateObj.getMonth() === 6 && leaveDateObj.getDate() >= 1);
+        void isAfterJuly1;
 
-        // 1. في حالة تسجيل إجازة مرضي أو امتحانات أو مصيف: تخصم مباشرة من السنوي، وإن لم يتوفر تخصم من العارضة
-        if (leaveType === 'sick' || leaveType === 'exams' || leaveType === 'summer') {
-            if (availAnnual >= days) {
-                cur.annual = availAnnual - days;
-                deductedFromAnnual = days;
-                alertMessage = `تم تسجيل إجازة (${typeLabels[leaveType]}) وخصم ${days} يوم من رصيد السنوي المتبقي.`;
-            } else if (availAnnual > 0 && availAnnual < days) {
-                deductedFromAnnual = availAnnual;
-                cur.annual = 0;
-                const rem = days - availAnnual;
-                if (availCasual >= rem) {
-                    cur.casual = availCasual - rem;
-                    deductedFromCasual = rem;
-                    alertMessage = `تم خصم ${availAnnual} يوم من السنوي و ${rem} يوم من رصيد العارضة لعدم كفاية رصيد السنوي.`;
-                } else {
-                    deductedFromCasual = availCasual;
-                    cur.casual = 0;
-                    const unpaidPart = rem - availCasual;
-                    cur.unpaid = Number(cur.unpaid || 0) + unpaidPart;
-                    deductedFromUnpaid = unpaidPart;
-                    alertMessage = `تنبيه: تم استنفاذ رصيد السنوي والعارضة! تم خصم ${availAnnual > 0 ? `${availAnnual} يوم سنوي و ` : ''}${availCasual > 0 ? `${availCasual} يوم عارضة و ` : ''}${unpaidPart} يوم كـ غياب بأذن (تخصم من الراتب).`;
-                }
-                shouldSendInAppNotif = true;
-            } else {
-                // لا يوجد رصيد سنوي إطلاقاً
+        // 1. إجازة امتحانات أو مرضي أو سنوي أو عارضة أو مصيف أو مخصصة: تخصم من السنوي أو العارضة حسب المختار وقت التسجيل
+        if (leaveType === 'sick' || leaveType === 'exams' || leaveType === 'annual' || leaveType === 'casual' || leaveType === 'summer' || leaveType === 'custom') {
+            const chosenSource: 'annual' | 'casual' =
+                (leaveType === 'sick' || leaveType === 'exams' || leaveType === 'annual' || leaveType === 'casual')
+                    ? leaveDeductSource
+                    : 'annual';
+
+            if (chosenSource === 'casual') {
                 if (availCasual >= days) {
                     cur.casual = availCasual - days;
                     deductedFromCasual = days;
-                    alertMessage = `تم خصم ${days} يوم من رصيد العارضة لعدم توفر رصيد سنوي.`;
-                    shouldSendInAppNotif = true;
-                } else {
-                    deductedFromCasual = availCasual;
-                    cur.casual = 0;
-                    const unpaidPart = days - availCasual;
-                    cur.unpaid = Number(cur.unpaid || 0) + unpaidPart;
-                    deductedFromUnpaid = unpaidPart;
-                    alertMessage = `تنبيه: تم استنفاذ رصيد السنوي والعارضة! تم خصم ${availCasual > 0 ? `${availCasual} يوم عارضة و ` : ''}${unpaidPart} يوم كـ غياب بأذن (تخصم من الراتب).`;
-                    shouldSendInAppNotif = true;
-                }
-            }
-        } 
-        // 2. إجازة عارضة: بعد 1 يوليو في حال استنفاذ العارضة تخصم من السنوي مع إشعار، وإن نفد كلاهما تظهر في غياب بإذن
-        else if (leaveType === 'casual') {
-            if (isAfterJuly1) {
-                if (availCasual >= days) {
-                    cur.casual = availCasual - days;
-                    deductedFromCasual = days;
-                    alertMessage = `تم تسجيل إجازة عارضة وخصم ${days} يوم من رصيد العارضة.`;
+                    alertMessage = `تم تسجيل إجازة (${typeLabels[leaveType] || customLeaveName.trim()}) وخصم ${days} يوم من رصيد العارضة المتبقي.`;
                 } else if (availCasual > 0 && availCasual < days) {
                     deductedFromCasual = availCasual;
                     cur.casual = 0;
@@ -1299,109 +1242,84 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                     if (availAnnual >= rem) {
                         cur.annual = availAnnual - rem;
                         deductedFromAnnual = rem;
-                        alertMessage = `تنبيه (بعد 1 يوليو): تم استنفاذ رصيد العارضة، وتم خصم ${rem} يوم من رصيد السنوي للموظف.`;
+                        alertMessage = `تم خصم ${availCasual} يوم من العارضة و ${rem} يوم من رصيد السنوي لعدم كفاية رصيد العارضة.`;
                     } else {
                         deductedFromAnnual = availAnnual;
                         cur.annual = 0;
                         const unpaidPart = rem - availAnnual;
                         cur.unpaid = Number(cur.unpaid || 0) + unpaidPart;
                         deductedFromUnpaid = unpaidPart;
-                        alertMessage = `تنبيه: تم استنفاذ رصيد العارضة والسنوي بالكامل، تم تسجيل ${unpaidPart} يوم كـ غياب بأذن (تخصم من الراتب).`;
+                        alertMessage = `تنبيه: تم استنفاذ رصيد العارضة والسنوي! تم خصم ${availCasual > 0 ? `${availCasual} يوم عارضة و ` : ''}${availAnnual > 0 ? `${availAnnual} يوم سنوي و ` : ''}${unpaidPart} يوم كـ غياب بأذن (تخصم من الراتب).`;
                     }
                     shouldSendInAppNotif = true;
                 } else {
-                    // رصيد العارضة 0 بعد 1 يوليو
                     if (availAnnual >= days) {
                         cur.annual = availAnnual - days;
                         deductedFromAnnual = days;
-                        alertMessage = `تنبيه (بعد 1 يوليو): تم استنفاذ رصيد العارضة بالكامل، وتم خصم ${days} يوم من رصيد السنوي للموظف.`;
+                        alertMessage = `تم استنفاذ رصيد العارضة، وتم خصم ${days} يوم من رصيد السنوي المتبقي.`;
                     } else if (availAnnual > 0 && availAnnual < days) {
                         deductedFromAnnual = availAnnual;
                         cur.annual = 0;
                         const unpaidPart = days - availAnnual;
                         cur.unpaid = Number(cur.unpaid || 0) + unpaidPart;
                         deductedFromUnpaid = unpaidPart;
-                        alertMessage = `تنبيه: رصيد العارضة مستنفذ وتم خصم ${availAnnual} يوم من السنوي، وتسجيل ${unpaidPart} يوم كـ غياب بأذن (تخصم من الراتب).`;
+                        alertMessage = `تنبيه: رصيد العارضة منتهي، تم خصم ${availAnnual} يوم من السنوي وتسجيل ${unpaidPart} يوم كـ غياب بأذن (تخصم من الراتب).`;
                     } else {
                         cur.unpaid = Number(cur.unpaid || 0) + days;
                         deductedFromUnpaid = days;
-                        alertMessage = `تنبيه: تم استنفاذ رصيد العارضة والسنوي بالكامل، تم تسجيل الإجازة كـ غياب بأذن (تخصم من الراتب).`;
+                        alertMessage = `تنبيه: تم استنفاذ رصيد العارضة والسنوي بالكامل، تم تسجيل ${days} يوم كـ غياب بأذن (تخصم من الراتب).`;
                     }
                     shouldSendInAppNotif = true;
                 }
             } else {
-                // قبل 1 يوليو
-                if (availCasual >= days) {
-                    cur.casual = availCasual - days;
-                    deductedFromCasual = days;
-                } else {
-                    deductedFromCasual = availCasual;
-                    cur.casual = 0;
-                    const rem = days - availCasual;
-                    if (availAnnual >= rem) {
-                        cur.annual = availAnnual - rem;
-                        deductedFromAnnual = rem;
-                        alertMessage = `تم استنفاذ رصيد العارضة، وتم خصم المتبقي (${rem} يوم) من رصيد السنوي.`;
+                if (availAnnual >= days) {
+                    cur.annual = availAnnual - days;
+                    deductedFromAnnual = days;
+                    alertMessage = `تم تسجيل إجازة (${typeLabels[leaveType] || customLeaveName.trim()}) وخصم ${days} يوم من رصيد السنوي المتبقي.`;
+                } else if (availAnnual > 0 && availAnnual < days) {
+                    deductedFromAnnual = availAnnual;
+                    cur.annual = 0;
+                    const rem = days - availAnnual;
+                    if (availCasual >= rem) {
+                        cur.casual = availCasual - rem;
+                        deductedFromCasual = rem;
+                        alertMessage = `تم خصم ${availAnnual} يوم من السنوي و ${rem} يوم من رصيد العارضة لعدم كفاية رصيد السنوي.`;
                     } else {
-                        deductedFromAnnual = availAnnual;
-                        cur.annual = 0;
-                        const unpaidPart = rem - availAnnual;
+                        deductedFromCasual = availCasual;
+                        cur.casual = 0;
+                        const unpaidPart = rem - availCasual;
                         cur.unpaid = Number(cur.unpaid || 0) + unpaidPart;
                         deductedFromUnpaid = unpaidPart;
-                        alertMessage = `تم استنفاذ رصيد العارضة والسنوي بالكامل، تم تسجيل ${unpaidPart} يوم كـ غياب بأذن (تخصم من الراتب).`;
+                        alertMessage = `تنبيه: تم استنفاذ رصيد السنوي والعارضة! تم خصم ${availAnnual > 0 ? `${availAnnual} يوم سنوي و ` : ''}${availCasual > 0 ? `${availCasual} يوم عارضة و ` : ''}${unpaidPart} يوم كـ غياب بأذن (تخصم من الراتب).`;
+                    }
+                    shouldSendInAppNotif = true;
+                } else {
+                    if (availCasual >= days) {
+                        cur.casual = availCasual - days;
+                        deductedFromCasual = days;
+                        alertMessage = `رصيد السنوي منتهي، تم خصم ${days} يوم من رصيد العارضة المتبقي.`;
+                    } else {
+                        deductedFromCasual = availCasual;
+                        cur.casual = 0;
+                        const unpaidPart = days - availCasual;
+                        cur.unpaid = Number(cur.unpaid || 0) + unpaidPart;
+                        deductedFromUnpaid = unpaidPart;
+                        alertMessage = `تنبيه: تم استنفاذ رصيد السنوي والعارضة! تم خصم ${availCasual > 0 ? `${availCasual} يوم عارضة و ` : ''}${unpaidPart} يوم كـ غياب بأذن (تخصم من الراتب).`;
                     }
                     shouldSendInAppNotif = true;
                 }
             }
         }
-        // 3. إجازة سنوية أو مخصصة
-        else if (leaveType === 'annual' || leaveType === 'custom') {
-            if (availAnnual >= days) {
-                cur.annual = availAnnual - days;
-                deductedFromAnnual = days;
-            } else if (availAnnual > 0 && availAnnual < days) {
-                deductedFromAnnual = availAnnual;
-                cur.annual = 0;
-                const rem = days - availAnnual;
-                if (availCasual >= rem) {
-                    cur.casual = availCasual - rem;
-                    deductedFromCasual = rem;
-                    alertMessage = `تم استنفاذ رصيد السنوي، وتم خصم ${rem} يوم من رصيد العارضة.`;
-                } else {
-                    deductedFromCasual = availCasual;
-                    cur.casual = 0;
-                    const unpaidPart = rem - availCasual;
-                    cur.unpaid = Number(cur.unpaid || 0) + unpaidPart;
-                    deductedFromUnpaid = unpaidPart;
-                    alertMessage = `تم استنفاذ رصيد السنوي والعارضة، تم تسجيل ${unpaidPart} يوم كـ غياب بأذن (تخصم من الراتب).`;
-                }
-                shouldSendInAppNotif = true;
-            } else {
-                if (availCasual >= days) {
-                    cur.casual = availCasual - days;
-                    deductedFromCasual = days;
-                    alertMessage = `رصيد السنوي منتهي، تم خصم ${days} يوم من رصيد العارضة.`;
-                } else {
-                    deductedFromCasual = availCasual;
-                    cur.casual = 0;
-                    const unpaidPart = days - availCasual;
-                    cur.unpaid = Number(cur.unpaid || 0) + unpaidPart;
-                    deductedFromUnpaid = unpaidPart;
-                    alertMessage = `رصيد السنوي والعارضة منتهيان، تم تسجيل ${unpaidPart} يوم كـ غياب بأذن (تخصم من الراتب).`;
-                }
-                shouldSendInAppNotif = true;
-            }
-        }
-        // 4. غياب بإذن (تخصم من الراتب)
+        // 2. غياب بإذن (تخصم من الراتب)
         else if (leaveType === 'unpaid') {
             cur.unpaid = Number(cur.unpaid || 0) + days;
             deductedFromUnpaid = days;
             alertMessage = `تم تسجيل ${days} يوم كـ غياب بأذن (تخصم من الراتب).`;
         }
-        // 5. جزاء
+        // 3. جزاء: لا يخصم من رصيد السنوي أو العارضة، ويُكتب في الملاحظات وقت تصدير الحضور والانصراف
         else if (leaveType === 'penalty') {
             cur.penalty = Number((cur as any).penalty || 0) + days;
-            alertMessage = `تم تسجيل جزاء ${days} يوم بنجاح.`;
+            alertMessage = `تم تسجيل جزاء ${days} يوم بنجاح (بدون خصم من رصيد السنوي أو العارضة، ويظهر في الملاحظات وقت تصدير الحضور والانصراف).`;
         }
         
         const newLeaveData: any = {
@@ -1415,6 +1333,9 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
             deductedFromUnpaid,
             timestamp: new Date(leaveDate).getTime()
         };
+        if (effectiveType === 'annual' || effectiveType === 'casual' || effectiveType === 'sick' || effectiveType === 'exams') {
+            newLeaveData.deductSource = leaveDeductSource;
+        }
         if (effectiveType === 'custom') {
             newLeaveData.customLabel = customLeaveName.trim();
         }
@@ -1550,10 +1471,32 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
             aoa.push(["اليوم", "التاريخ", "الحضور", "الانصراف", "ملاحظات"]);
 
             const userHistory = allHistory.filter(h => h.userId === u.key);
-            const leaveDaysMap = new Map();
+            const leaveDaysMap = new Map<string, any>();
+            const penaltyDaysMap = new Map<string, any[]>();
+            const normalizeExportDateKey = (rawDate: any) => {
+                const s = String(rawDate || '').trim();
+                const ymd = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+                if (ymd) return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
+                const d = new Date(s);
+                if (!isNaN(d.getTime())) {
+                    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+                }
+                return '';
+            };
+
             userHistory.forEach(record => {
-                const rDate = new Date(record.date);
-                const rDays = Math.ceil(record.days);
+                if (record.type === 'penalty') {
+                    const pKey = normalizeExportDateKey(record.date);
+                    if (pKey) {
+                        const existing = penaltyDaysMap.get(pKey) || [];
+                        existing.push(record);
+                        penaltyDaysMap.set(pKey, existing);
+                    }
+                    return;
+                }
+                const baseKey = normalizeExportDateKey(record.date);
+                const rDate = baseKey ? new Date(`${baseKey}T12:00:00`) : new Date(record.date);
+                const rDays = Math.ceil(Number(record.days) || 1);
                 for (let i = 0; i < rDays; i++) {
                     const d = new Date(rDate);
                     d.setDate(d.getDate() + i);
@@ -1604,10 +1547,6 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                         attIn = generateRandomIn();
                         attOut = generateRandomOut(u.name);
                         notes = "يوم إضافي";
-                    } else if (type === 'penalty') {
-                        attIn = "غياب";
-                        attOut = "بإذن";
-                        notes = `جزاء خصم ${leaveRecord.days} يوم`;
                     } else if (type === 'unpaid') {
                         attIn = "غياب";
                         attOut = "بإذن";
@@ -1616,19 +1555,43 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                         attIn = "إجازة";
                         attOut = "سنوي";
                         notes = "إجازة مصيف";
+                    } else if (type === 'sick' || type === 'exams') {
+                        const dedUnpaidOnly = Boolean(
+                            leaveRecord.deductedFromUnpaid &&
+                            Number(leaveRecord.deductedFromUnpaid) > 0 &&
+                            !leaveRecord.deductedFromAnnual &&
+                            !leaveRecord.deductedFromCasual
+                        );
+                        if (dedUnpaidOnly) {
+                            attIn = "غياب";
+                            attOut = "بإذن";
+                            notes = "تخصم من الراتب";
+                        } else {
+                            attIn = "إجازة";
+                            attOut = typeLabels[type] || type;
+                            if (leaveRecord.deductedFromCasual && !leaveRecord.deductedFromAnnual) {
+                                notes = `إجازة ${typeLabels[type]} (خصم عارضة)`;
+                            } else if (leaveRecord.deductedFromAnnual) {
+                                notes = `إجازة ${typeLabels[type]} (خصم سنوي)`;
+                            }
+                        }
                     } else if (type === 'casual') {
                         monthlyLeaveCount[monthKey]++;
-                        // Check if casual balance is exhausted and annual is exhausted
                         let isSalaryDeduction = false;
-                        if (monthlyLeaveCount[monthKey] > 2) {
-                            isSalaryDeduction = true; // Exceeded monthly casual limit
+                        if (
+                            leaveRecord.deductedFromUnpaid &&
+                            Number(leaveRecord.deductedFromUnpaid) > 0 &&
+                            !leaveRecord.deductedFromCasual &&
+                            !leaveRecord.deductedFromAnnual
+                        ) {
+                            isSalaryDeduction = true;
+                        } else if (monthlyLeaveCount[monthKey] > 2 && !leaveRecord.deductedFromCasual && !leaveRecord.deductedFromAnnual) {
+                            isSalaryDeduction = true;
                         }
                         
-                        // User requested: "وفي حاله انهاء رصيد العارضه وانتهاء رصيد السنوي يتم ظهور في خانه الملاحظات في الاكسيل تخصم من الراتب"
-                        // Since we just have the current balance, we can check it
                         const casualBal = Number(uBalance.casual || 0);
                         const annualBal = Number(uBalance.annual || 0);
-                        if (casualBal <= 0 && annualBal <= 0) {
+                        if (casualBal <= 0 && annualBal <= 0 && !leaveRecord.deductedFromCasual && !leaveRecord.deductedFromAnnual) {
                             isSalaryDeduction = true;
                         }
 
@@ -1639,18 +1602,30 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                         } else {
                             attIn = "إجازة";
                             attOut = typeLabels[type] || "عارضة";
-                            if (monthlyLeaveCount[monthKey] > 2 && annualBal > 0) {
+                            if (leaveRecord.deductedFromAnnual && !leaveRecord.deductedFromCasual) {
+                                notes = "تخصم من السنوي";
+                            } else if (monthlyLeaveCount[monthKey] > 2 && annualBal > 0) {
                                 notes = "تخصم من السنوي لتخطي العارضة";
-                            } else if (casualBal <= 0 && annualBal > 0) {
+                            } else if (casualBal <= 0 && annualBal > 0 && !leaveRecord.deductedFromCasual) {
                                 notes = "تخصم من السنوي لانتهاء العارضة";
                             }
                         }
                     } else if (type === 'annual' || type === 'custom') {
                         const annualBal = Number(uBalance.annual || 0);
-                        if (annualBal <= 0) {
+                        const dedUnpaidOnly = Boolean(
+                            leaveRecord.deductedFromUnpaid &&
+                            Number(leaveRecord.deductedFromUnpaid) > 0 &&
+                            !leaveRecord.deductedFromAnnual &&
+                            !leaveRecord.deductedFromCasual
+                        );
+                        if (dedUnpaidOnly || (annualBal <= 0 && Number(uBalance.casual || 0) <= 0 && !leaveRecord.deductedFromAnnual && !leaveRecord.deductedFromCasual)) {
                             attIn = "غياب";
                             attOut = "بإذن";
                             notes = "تخصم من الراتب لانتهاء السنوي";
+                        } else if (leaveRecord.deductedFromCasual && !leaveRecord.deductedFromAnnual) {
+                            attIn = "إجازة";
+                            attOut = "عارضة";
+                            notes = "إجازة عارضة";
                         } else {
                             attIn = "إجازة";
                             attOut = typeLabels[type] || leaveRecord.customLabel || "سنوي";
@@ -1662,6 +1637,15 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                 } else {
                     attIn = generateRandomIn();
                     attOut = generateRandomOut(u.name);
+                }
+
+                // كتابة الجزاء في عمود الملاحظات أمام اليوم المختار فقط بدون تغيير حالة الحضور أو الرصيد
+                const dayPenalties = penaltyDaysMap.get(dateStr);
+                if (dayPenalties && dayPenalties.length > 0) {
+                    const penaltyText = dayPenalties
+                        .map(p => `جزاء خصم ${p.days} يوم${p.notes ? ` (${p.notes})` : ''}`)
+                        .join(' | ');
+                    notes = notes ? `${notes} | ${penaltyText}` : penaltyText;
                 }
 
                 const formattedExportDate = `${dayNum}/${m}/${y}`;
@@ -1792,8 +1776,30 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
 
             const userHistory = allHistory.filter(h => h.userId === u.key);
             const leaveDaysMap = new Map<string, any>();
+            const penaltyDaysMap = new Map<string, any[]>();
+            const normalizeExportDateKey = (rawDate: any) => {
+                const s = String(rawDate || '').trim();
+                const ymd = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
+                if (ymd) return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
+                const d = new Date(s);
+                if (!isNaN(d.getTime())) {
+                    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+                }
+                return '';
+            };
+
             userHistory.forEach(record => {
-                const rDate = new Date(record.date);
+                if (record.type === 'penalty') {
+                    const pKey = normalizeExportDateKey(record.date);
+                    if (pKey) {
+                        const existing = penaltyDaysMap.get(pKey) || [];
+                        existing.push(record);
+                        penaltyDaysMap.set(pKey, existing);
+                    }
+                    return;
+                }
+                const baseKey = normalizeExportDateKey(record.date);
+                const rDate = baseKey ? new Date(`${baseKey}T12:00:00`) : new Date(record.date);
                 const rDays = Math.ceil(Number(record.days) || 1);
                 for (let i = 0; i < rDays; i++) {
                     const d = new Date(rDate);
@@ -1854,11 +1860,6 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                         attOut = generateRandomOut(`${u.name || ''} ${u.role || ''}`);
                         notes = "يوم إضافي";
                         rowType = 'normal';
-                    } else if (type === 'penalty') {
-                        attIn = "غياب";
-                        attOut = "بإذن";
-                        notes = `جزاء خصم ${leaveRecord.days} يوم`;
-                        rowType = 'normal';
                     } else if (type === 'unpaid') {
                         attIn = "غياب";
                         attOut = "بإذن";
@@ -1869,6 +1870,29 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                         attOut = "سنوي";
                         notes = "اجازة سنوي";
                         rowType = 'annual';
+                    } else if (type === 'sick' || type === 'exams') {
+                        const isExhaustedUnpaid = Boolean(
+                            leaveRecord.deductedFromUnpaid &&
+                            Number(leaveRecord.deductedFromUnpaid) > 0 &&
+                            !leaveRecord.deductedFromAnnual &&
+                            !leaveRecord.deductedFromCasual
+                        );
+                        if (isExhaustedUnpaid) {
+                            attIn = "غياب";
+                            attOut = "بإذن";
+                            notes = "تخصم من الراتب";
+                            rowType = 'unpaid';
+                        } else if (leaveRecord.deductedFromCasual && !leaveRecord.deductedFromAnnual) {
+                            attIn = "إجازة";
+                            attOut = typeLabels[type] || type;
+                            notes = `إجازة ${typeLabels[type]} (خصم عارضة)`;
+                            rowType = 'casual';
+                        } else {
+                            attIn = "إجازة";
+                            attOut = typeLabels[type] || type;
+                            notes = `إجازة ${typeLabels[type]} (خصم سنوي)`;
+                            rowType = 'annual';
+                        }
                     } else if (type === 'casual') {
                         monthlyLeaveCount[monthKey]++;
                         const casualBal = Number(uBalance.casual || 0);
@@ -1882,6 +1906,11 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                             attOut = "بإذن";
                             notes = "تخصم من الراتب";
                             rowType = 'unpaid';
+                        } else if (leaveRecord.deductedFromAnnual && !leaveRecord.deductedFromCasual) {
+                            attIn = "إجازة";
+                            attOut = "سنوي";
+                            notes = "تخصم من السنوي";
+                            rowType = 'annual';
                         } else {
                             attIn = "إجازة";
                             attOut = "عارضة";
@@ -1899,6 +1928,11 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                             attOut = "بإذن";
                             notes = "تخصم من الراتب";
                             rowType = 'unpaid';
+                        } else if (leaveRecord.deductedFromCasual && !leaveRecord.deductedFromAnnual) {
+                            attIn = "إجازة";
+                            attOut = "عارضة";
+                            notes = "اجازة عارضة";
+                            rowType = 'casual';
                         } else {
                             attIn = "إجازة";
                             attOut = type === 'annual' ? "سنوي" : (leaveRecord.customLabel || "سنوي");
@@ -1916,6 +1950,15 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                     attOut = generateRandomOut(`${u.name || ''} ${u.role || ''}`);
                     notes = "";
                     rowType = 'normal';
+                }
+
+                // كتابة الجزاء في عمود الملاحظات أمام اليوم المختار فقط بدون تغيير حالة الحضور أو الرصيد
+                const dayPenalties = penaltyDaysMap.get(dateStrKey);
+                if (dayPenalties && dayPenalties.length > 0) {
+                    const penaltyText = dayPenalties
+                        .map(p => `جزاء خصم ${p.days} يوم${p.notes ? ` (${p.notes})` : ''}`)
+                        .join(' | ');
+                    notes = notes ? `${notes} | ${penaltyText}` : penaltyText;
                 }
 
                 allRows.push({
@@ -2301,11 +2344,11 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
 
             const totalAnnualTaken = userAllRecords
                 .filter(r => r.type === 'annual' || (r.deductedFromAnnual && r.deductedFromAnnual > 0))
-                .reduce((sum, r) => sum + (Number(r.deductedFromAnnual || r.days) || 0), 0);
+                .reduce((sum, r) => sum + (Number(r.deductedFromAnnual != null ? r.deductedFromAnnual : r.days) || 0), 0);
 
             const totalCasualTaken = userAllRecords
                 .filter(r => r.type === 'casual' || (r.deductedFromCasual && r.deductedFromCasual > 0))
-                .reduce((sum, r) => sum + (Number(r.deductedFromCasual || r.days) || 0), 0);
+                .reduce((sum, r) => sum + (Number(r.deductedFromCasual != null ? r.deductedFromCasual : r.days) || 0), 0);
 
             const totalSickTaken = userAllRecords
                 .filter(r => r.type === 'sick')
@@ -3744,13 +3787,19 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
 
                             userAllRecords.forEach(r => {
                                 const days = Number(r.days) || 1;
-                                if (r.type === 'annual' || (r.deductedFromAnnual && r.deductedFromAnnual > 0)) {
-                                    annualCount += r.deductedFromAnnual || days;
-                                } else if (r.type === 'casual' || (r.deductedFromCasual && r.deductedFromCasual > 0)) {
-                                    casualCount += r.deductedFromCasual || days;
-                                } else if (r.type === 'unpaid' || (r.deductedFromUnpaid && r.deductedFromUnpaid > 0) || r.title?.includes('إذن') || r.title?.includes('أذن') || r.title?.includes('اذن')) {
-                                    unpaidCount += r.deductedFromUnpaid || days;
-                                } else if (r.type === 'official') {
+                                const hasExplicitDeduction = r.deductedFromAnnual != null || r.deductedFromCasual != null || r.deductedFromUnpaid != null;
+                                if (hasExplicitDeduction) {
+                                    annualCount += Number(r.deductedFromAnnual) || 0;
+                                    casualCount += Number(r.deductedFromCasual) || 0;
+                                    unpaidCount += Number(r.deductedFromUnpaid) || 0;
+                                } else if (r.type === 'annual') {
+                                    annualCount += days;
+                                } else if (r.type === 'casual') {
+                                    casualCount += days;
+                                } else if (r.type === 'unpaid' || r.title?.includes('إذن') || r.title?.includes('أذن') || r.title?.includes('اذن')) {
+                                    unpaidCount += days;
+                                }
+                                if (r.type === 'official') {
                                     officialCount += days;
                                 } else if (r.type === 'penalty') {
                                     penaltyCount += days;
@@ -4098,6 +4147,8 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                                             onChange={e => {
                                                 const val = e.target.value as any;
                                                 setLeaveType(val);
+                                                if (val === 'casual') setLeaveDeductSource('casual');
+                                                else if (val === 'annual' || val === 'sick' || val === 'exams') setLeaveDeductSource('annual');
                                                 if (val === 'official' && leaveDays < 1) setLeaveDays(1);
                                                 if (val !== 'penalty' && val !== 'official' && leaveDays < 0.5) setLeaveDays(0.5);
                                             }}
@@ -4113,6 +4164,28 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                                     </div>
                                 </div>
                             </div>
+
+                            {(leaveType === 'annual' || leaveType === 'casual' || leaveType === 'sick' || leaveType === 'exams') && (
+                                <div className="p-3 bg-blue-500/10 border border-blue-500/20 rounded-2xl space-y-2">
+                                    <span className="block text-xs font-bold text-blue-300">الخصم من رصيد:</span>
+                                    <div className="grid grid-cols-2 gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={() => setLeaveDeductSource('annual')}
+                                            className={`min-h-[44px] py-2 px-3 text-xs sm:text-sm font-bold rounded-xl transition border text-center cursor-pointer ${leaveDeductSource === 'annual' ? 'bg-emerald-600 text-white border-emerald-400 shadow-md' : 'bg-gray-800 text-gray-200 border-white/10 hover:bg-gray-700'}`}
+                                        >
+                                            رصيد السنوي
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => setLeaveDeductSource('casual')}
+                                            className={`min-h-[44px] py-2 px-3 text-xs sm:text-sm font-bold rounded-xl transition border text-center cursor-pointer ${leaveDeductSource === 'casual' ? 'bg-amber-600 text-white border-amber-400 shadow-md' : 'bg-gray-800 text-gray-200 border-white/10 hover:bg-gray-700'}`}
+                                        >
+                                            رصيد العارضة
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
 
                             {leaveType === 'penalty' && (
                                 <div className="p-3 bg-rose-500/10 border border-rose-500/20 rounded-2xl space-y-2">
@@ -4140,6 +4213,9 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                                             يوم
                                         </button>
                                     </div>
+                                    <p className="text-[11px] text-rose-200/80 font-bold leading-relaxed">
+                                        الجزاء لا يخصم من رصيد السنوي أو العارضة، ويُكتب في الملاحظات أمام اليوم المختار عند تصدير الحضور والانصراف.
+                                    </p>
                                 </div>
                             )}
                             
@@ -4195,7 +4271,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                     })
                     .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
                 const totalMonthDaysCount = empMonthRecords
-                    .filter(r => r.type !== 'official')
+                    .filter(r => r.type !== 'official' && r.type !== 'penalty')
                     .reduce((sum, r) => sum + (Number(r.days) || 0), 0);
 
                 return (
@@ -4377,6 +4453,8 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                                         onChange={e => {
                                             const val = e.target.value as any;
                                             setEditType(val);
+                                            if (val === 'casual') setEditDeductSource('casual');
+                                            else if (val === 'annual' || val === 'sick' || val === 'exams') setEditDeductSource('annual');
                                             if (val === 'official' && editDays < 1) setEditDays(1);
                                             if (val !== 'penalty' && val !== 'official' && editDays < 0.5) setEditDays(0.5);
                                         }}
@@ -4385,6 +4463,28 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                                     </select>
                                 </div>
                             </div>
+
+                            {(editType === 'annual' || editType === 'casual' || editType === 'sick' || editType === 'exams') && (
+                                <div className="p-3 bg-blue-500/10 border border-blue-500/20 rounded-2xl space-y-2">
+                                    <span className="block text-xs font-bold text-blue-300">الخصم من رصيد:</span>
+                                    <div className="grid grid-cols-2 gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={() => setEditDeductSource('annual')}
+                                            className={`min-h-[44px] py-2 px-3 text-xs sm:text-sm font-bold rounded-xl transition border text-center cursor-pointer ${editDeductSource === 'annual' ? 'bg-emerald-600 text-white border-emerald-400 shadow-md' : 'bg-gray-800 text-gray-200 border-white/10 hover:bg-gray-700'}`}
+                                        >
+                                            رصيد السنوي
+                                        </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => setEditDeductSource('casual')}
+                                            className={`min-h-[44px] py-2 px-3 text-xs sm:text-sm font-bold rounded-xl transition border text-center cursor-pointer ${editDeductSource === 'casual' ? 'bg-amber-600 text-white border-amber-400 shadow-md' : 'bg-gray-800 text-gray-200 border-white/10 hover:bg-gray-700'}`}
+                                        >
+                                            رصيد العارضة
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
 
                             {editType === 'penalty' && (
                                 <div className="p-3 bg-rose-500/10 border border-rose-500/20 rounded-2xl space-y-2">
@@ -5502,11 +5602,11 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
 
                         const totalAnnualTaken = userAllRecords
                             .filter(r => r.type === 'annual' || (r.deductedFromAnnual && r.deductedFromAnnual > 0))
-                            .reduce((sum, r) => sum + (Number(r.deductedFromAnnual || r.days) || 0), 0);
+                            .reduce((sum, r) => sum + (Number(r.deductedFromAnnual != null ? r.deductedFromAnnual : r.days) || 0), 0);
 
                         const totalCasualTaken = userAllRecords
                             .filter(r => r.type === 'casual' || (r.deductedFromCasual && r.deductedFromCasual > 0))
-                            .reduce((sum, r) => sum + (Number(r.deductedFromCasual || r.days) || 0), 0);
+                            .reduce((sum, r) => sum + (Number(r.deductedFromCasual != null ? r.deductedFromCasual : r.days) || 0), 0);
 
                         const totalSickTaken = userAllRecords
                             .filter(r => r.type === 'sick')
@@ -5522,14 +5622,14 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
 
                         const totalUnpaidTaken = userAllRecords
                             .filter(r => r.type === 'unpaid' || (r.deductedFromUnpaid && r.deductedFromUnpaid > 0))
-                            .reduce((sum, r) => sum + (Number(r.days) || 0), 0);
+                            .reduce((sum, r) => sum + (Number(r.deductedFromUnpaid != null ? r.deductedFromUnpaid : r.days) || 0), 0);
 
                         const totalPenaltyTaken = userAllRecords
                             .filter(r => r.type === 'penalty')
                             .reduce((sum, r) => sum + (Number(r.days) || 0), 0) || Number((userBal as any).penalty || 0);
 
                         const totalConsumedDays = userAllRecords
-                            .filter(r => r.type !== 'official')
+                            .filter(r => r.type !== 'official' && r.type !== 'penalty')
                             .reduce((s, r) => s + (Number(r.days) || 0), 0);
 
                         const remainingAnnual = userBal.annual ?? 21;

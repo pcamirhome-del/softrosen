@@ -7,6 +7,7 @@ import {
     ref,
     runTransaction,
     goOnline,
+    goOffline,
     DatabaseReference,
     DataSnapshot,
     Query
@@ -192,23 +193,35 @@ export const computeQuickSignature = (data: any): string => {
             Number(val.createdAt) ||
             0;
         if (ts > 0) {
+            const itemsDigest = Array.isArray(val.items)
+                ? val.items.reduce((acc: number, it: any, idx: number) => (acc + ((idx + 1) * ((Number(it?.qty) || 0) * 7 + (Number(it?.price) || 0) * 11))) >>> 0, 0)
+                : 0;
+            const commentsDigest = Array.isArray(val.comments)
+                ? val.comments.reduce((acc: number, c: any) => (acc ^ (Number(c?.editedAt || c?.timestamp) >>> 0) ^ (c?.isLiked ? 1 : 0)) >>> 0, 0)
+                : 0;
             const extra =
                 (Number(val.total) || 0) +
                 (Number(val.achieved) || 0) +
-                (Array.isArray(val.items) ? val.items.length * 13 : 0) +
+                (Number(val.finalTarget) || 0) +
+                (Number(val.targetAmount) || 0) +
+                itemsDigest +
+                commentsDigest +
                 (Array.isArray(val.likes) ? val.likes.length * 17 : (val.likes ? Object.keys(val.likes).length * 17 : 0)) +
                 (Array.isArray(val.dislikes) ? val.dislikes.length * 19 : (val.dislikes ? Object.keys(val.dislikes).length * 19 : 0)) +
                 (Array.isArray(val.comments) ? val.comments.length * 23 : (val.comments ? Object.keys(val.comments).length * 23 : 0)) +
                 (Array.isArray(val.breaks) ? val.breaks.length * 29 : 0) +
                 (Array.isArray(val.branchVisits) ? val.branchVisits.length * 31 : 0);
-            return ((ts >>> 0) ^ (Math.round(extra) >>> 0) ^ (hashString(String(val.status || val.name || "")) & 0xffff)) >>> 0;
+            const labelHash = hashString(`${val.status || ""}|${val.name || ""}|${val.market || ""}|${val.lastResetMonth || ""}`);
+            return ((ts >>> 0) ^ (Math.round(extra) >>> 0) ^ (labelHash & 0xffff)) >>> 0;
         }
         const subKeys = Object.keys(val);
         let acc = subKeys.length * 101;
         for (let i = 0; i < subKeys.length; i++) {
             const sk = subKeys[i];
             const sv = val[sk];
-            const subTs = sv && typeof sv === "object" ? (Number(sv.updatedAt) || Number(sv.timestamp) || Number(sv.checkOutTimestamp) || Number(sv.checkInTimestamp) || 0) : 0;
+            const subTs = sv && typeof sv === "object"
+                ? (Number(sv.updatedAt) || Number(sv.timestamp) || Number(sv.checkOutTimestamp) || Number(sv.checkInTimestamp) || 0)
+                : hashString(String(sv ?? ""));
             acc = (acc ^ (hashString(sk) + (subTs >>> 0))) >>> 0;
         }
         return acc;
@@ -759,6 +772,23 @@ export const upsertCachedChild = (cacheKey: string, childKey: string, childValue
         }
 
         emitToSubscribers(key, createFakeSnapshot(baseObj, key), false);
+
+        if (key === "targets") {
+            const perUserKey = `targets_${childKey}`;
+            if (memoryCache.has(perUserKey) || activeSubscribers.has(perUserKey)) {
+                memoryCache.set(perUserKey, childValue);
+                memorySignatures.set(perUserKey, computeQuickSignature(childValue));
+                scheduleDevicePersistence(perUserKey, childValue);
+                if (syncChannel) {
+                    try {
+                        syncChannel.postMessage({ key: perUserKey, data: childValue, refKey: childKey });
+                    } catch {
+                        /* ignore */
+                    }
+                }
+                emitToSubscribers(perUserKey, createFakeSnapshot(childValue, childKey), false);
+            }
+        }
     });
 };
 
@@ -768,23 +798,41 @@ export const removeCachedChild = (cacheKey: string, childKey: string) => {
     const targets = resolveMirrorCacheKeys(cacheKey);
     targets.forEach((key) => {
         const current = memoryCache.get(key);
-        if (!current || typeof current !== "object" || !(childKey in current)) return;
-        const baseObj = { ...current };
-        delete baseObj[childKey];
+        if (current && typeof current === "object" && childKey in current) {
+            const baseObj = { ...current };
+            delete baseObj[childKey];
 
-        memoryCache.set(key, baseObj);
-        memorySignatures.set(key, computeQuickSignature(baseObj));
-        scheduleDevicePersistence(key, baseObj);
+            memoryCache.set(key, baseObj);
+            memorySignatures.set(key, computeQuickSignature(baseObj));
+            scheduleDevicePersistence(key, baseObj);
 
-        if (syncChannel) {
-            try {
-                syncChannel.postMessage({ key, data: baseObj, refKey: key });
-            } catch {
-                /* ignore */
+            if (syncChannel) {
+                try {
+                    syncChannel.postMessage({ key, data: baseObj, refKey: key });
+                } catch {
+                    /* ignore */
+                }
             }
+
+            emitToSubscribers(key, createFakeSnapshot(baseObj, key), false);
         }
 
-        emitToSubscribers(key, createFakeSnapshot(baseObj, key), false);
+        if (key === "targets") {
+            const perUserKey = `targets_${childKey}`;
+            if (memoryCache.has(perUserKey) || activeSubscribers.has(perUserKey)) {
+                memoryCache.set(perUserKey, null);
+                memorySignatures.set(perUserKey, "empty");
+                scheduleDevicePersistence(perUserKey, null);
+                if (syncChannel) {
+                    try {
+                        syncChannel.postMessage({ key: perUserKey, data: null, refKey: childKey });
+                    } catch {
+                        /* ignore */
+                    }
+                }
+                emitToSubscribers(perUserKey, createFakeSnapshot(null, childKey), false);
+            }
+        }
     });
 };
 
@@ -797,7 +845,8 @@ export const optimisticMergeChild = (cacheKey: string, childKey: string, partial
         const current = memoryCache.get(key);
         const baseObj = current && typeof current === "object" ? { ...current } : {};
         const existingChild = baseObj[childKey] && typeof baseObj[childKey] === "object" ? baseObj[childKey] : {};
-        baseObj[childKey] = { ...existingChild, ...partialValue };
+        const mergedChild = { ...existingChild, ...partialValue };
+        baseObj[childKey] = mergedChild;
 
         memoryCache.set(key, baseObj);
         memorySignatures.set(key, computeQuickSignature(baseObj));
@@ -812,6 +861,27 @@ export const optimisticMergeChild = (cacheKey: string, childKey: string, partial
         }
 
         emitToSubscribers(key, createFakeSnapshot(baseObj, key), false);
+
+        if (key === "targets") {
+            const perUserKey = `targets_${childKey}`;
+            if (memoryCache.has(perUserKey) || activeSubscribers.has(perUserKey)) {
+                const existingSingle = memoryCache.get(perUserKey);
+                const mergedSingle = existingSingle && typeof existingSingle === "object"
+                    ? { ...existingSingle, ...partialValue }
+                    : mergedChild;
+                memoryCache.set(perUserKey, mergedSingle);
+                memorySignatures.set(perUserKey, computeQuickSignature(mergedSingle));
+                scheduleDevicePersistence(perUserKey, mergedSingle);
+                if (syncChannel) {
+                    try {
+                        syncChannel.postMessage({ key: perUserKey, data: mergedSingle, refKey: childKey });
+                    } catch {
+                        /* ignore */
+                    }
+                }
+                emitToSubscribers(perUserKey, createFakeSnapshot(mergedSingle, childKey), false);
+            }
+        }
     });
 };
 
@@ -841,13 +911,33 @@ if (syncChannel) {
 }
 
 let lastWakeRefresh = 0;
-export const refreshAllActiveListeners = () => {
+let lastHiddenAt = 0;
+let lastSocketCycleAt = 0;
+
+export const refreshAllActiveListeners = (forceReconnect = false) => {
     const now = Date.now();
-    if (now - lastWakeRefresh < 1000) return;
+    if (!forceReconnect && now - lastWakeRefresh < 1000) return;
     lastWakeRefresh = now;
 
+    const wasSuspended = lastHiddenAt > 0 && (now - lastHiddenAt > 20_000);
+    if (wasSuspended) {
+        lastHiddenAt = 0;
+    }
+
     try {
-        goOnline(db);
+        if ((forceReconnect || wasSuspended) && navigator.onLine && now - lastSocketCycleAt > 15_000) {
+            lastSocketCycleAt = now;
+            goOffline(db);
+            setTimeout(() => {
+                try {
+                    goOnline(db);
+                } catch {
+                    /* ignore */
+                }
+            }, 60);
+        } else {
+            goOnline(db);
+        }
     } catch {
         /* ignore */
     }
@@ -877,13 +967,15 @@ const cleanupStaleDateListeners = () => {
 };
 
 if (typeof window !== "undefined") {
-    window.addEventListener("online", refreshAllActiveListeners);
-    window.addEventListener("focus", refreshAllActiveListeners);
-    window.addEventListener("pageshow", refreshAllActiveListeners);
+    window.addEventListener("online", () => refreshAllActiveListeners(true));
+    window.addEventListener("focus", () => refreshAllActiveListeners(false));
+    window.addEventListener("pageshow", (e: PageTransitionEvent) => refreshAllActiveListeners(Boolean(e?.persisted)));
     document.addEventListener("visibilitychange", () => {
-        if (document.visibilityState === "visible") {
+        if (document.visibilityState === "hidden") {
+            lastHiddenAt = Date.now();
+        } else if (document.visibilityState === "visible") {
             cleanupStaleDateListeners();
-            refreshAllActiveListeners();
+            refreshAllActiveListeners(false);
         }
     });
     // Check once every 5 minutes for 01:00 AM stale day listener cleanup (zero network traffic)

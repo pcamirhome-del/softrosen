@@ -331,14 +331,44 @@ const App: React.FC = () => {
       }
     };
 
-    const handleUpdateFound = () => {
-      if (!swReg || !swReg.installing) return;
+    const attachInstallingWatcher = (worker: ServiceWorker | null) => {
+      if (!worker) return;
       sawUpdateFound = true;
+      if (trackedInstallingWorker === worker) return;
       if (trackedInstallingWorker) {
         trackedInstallingWorker.removeEventListener('statechange', handleInstallingStateChange);
       }
-      trackedInstallingWorker = swReg.installing;
+      trackedInstallingWorker = worker;
       trackedInstallingWorker.addEventListener('statechange', handleInstallingStateChange);
+      if (worker.state === 'installed' && navigator.serviceWorker.controller) {
+        worker.postMessage({ type: 'SKIP_WAITING' });
+      }
+    };
+
+    const handleUpdateFound = () => {
+      if (!swReg || !swReg.installing) return;
+      attachInstallingWatcher(swReg.installing);
+    };
+
+    const checkEntryScriptHashFallback = async () => {
+      // Lightweight fallback ONLY when no active Service Worker controller handles updates
+      if (navigator.serviceWorker.controller || !navigator.onLine || hasReloadedForUpdateRef.current) return;
+      try {
+        const currentScript = Array.from(document.querySelectorAll('script[type="module"][src]'))
+          .map((s) => s.getAttribute('src') || '')
+          .find((src) => src.includes('/assets/') || src.includes('index'));
+        if (!currentScript) return;
+        const res = await fetch(`/?_v=${Date.now()}`, { cache: 'no-store' });
+        if (!res.ok) return;
+        const html = await res.text();
+        const match = html.match(/<script[^>]*type=["']module["'][^>]*src=["']([^"']+)["']/i);
+        const latestScript = match?.[1] || '';
+        if (latestScript && latestScript !== currentScript) {
+          handleControllerChange();
+        }
+      } catch {
+        // Non-fatal
+      }
     };
 
     const triggerUpdateCheck = (force = false) => {
@@ -346,7 +376,29 @@ const App: React.FC = () => {
       const now = Date.now();
       if (!force && now - lastUpdateCheckAt < 4000) return;
       lastUpdateCheckAt = now;
-      swReg.update().catch(() => {});
+
+      if (swReg.waiting && navigator.serviceWorker.controller) {
+        sawUpdateFound = true;
+        swReg.waiting.postMessage({ type: 'SKIP_WAITING' });
+        return;
+      }
+      if (swReg.installing) {
+        attachInstallingWatcher(swReg.installing);
+      }
+
+      swReg.update()
+        .then(() => {
+          if (isDisposed || !swReg) return;
+          if (swReg.waiting && navigator.serviceWorker.controller) {
+            sawUpdateFound = true;
+            swReg.waiting.postMessage({ type: 'SKIP_WAITING' });
+          } else if (swReg.installing) {
+            attachInstallingWatcher(swReg.installing);
+          } else if (!navigator.serviceWorker.controller) {
+            void checkEntryScriptHashFallback();
+          }
+        })
+        .catch(() => {});
     };
 
     const handleVisibilityChange = () => {
@@ -359,13 +411,18 @@ const App: React.FC = () => {
       triggerUpdateCheck(false);
     };
 
+    const handlePageShow = (e: PageTransitionEvent) => {
+      triggerUpdateCheck(Boolean(e?.persisted));
+    };
+
     const handleOnlineCheck = () => {
-      triggerUpdateCheck(false);
+      triggerUpdateCheck(true);
     };
 
     navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange);
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('focus', handleWindowFocus);
+    window.addEventListener('pageshow', handlePageShow);
     window.addEventListener('online', handleOnlineCheck);
 
     navigator.serviceWorker
@@ -373,13 +430,20 @@ const App: React.FC = () => {
       .then((reg) => {
         if (isDisposed) return;
         swReg = reg;
-        if (reg.waiting) {
+        if (reg.waiting && navigator.serviceWorker.controller) {
           sawUpdateFound = true;
           reg.waiting.postMessage({ type: 'SKIP_WAITING' });
         }
+        if (reg.installing) {
+          attachInstallingWatcher(reg.installing);
+        }
         reg.addEventListener('updatefound', handleUpdateFound);
         triggerUpdateCheck(true);
-        updateInterval = setInterval(() => triggerUpdateCheck(false), 60000);
+        updateInterval = setInterval(() => {
+          if (document.visibilityState === 'visible') {
+            triggerUpdateCheck(false);
+          }
+        }, 15000);
       })
       .catch(() => {});
 
@@ -388,6 +452,7 @@ const App: React.FC = () => {
       navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('focus', handleWindowFocus);
+      window.removeEventListener('pageshow', handlePageShow);
       window.removeEventListener('online', handleOnlineCheck);
       if (swReg) {
         swReg.removeEventListener('updatefound', handleUpdateFound);
@@ -650,13 +715,30 @@ const App: React.FC = () => {
           const permsChanged = JSON.stringify(prev.permissions) !== JSON.stringify(updatedData.permissions);
           const roleChanged = prev.role !== updatedData.role;
           const nameChanged = prev.name !== updatedData.name;
+          const usernameChanged = prev.username !== updatedData.username;
+          const marketChanged = (prev as any).market !== (updatedData as any).market;
+          const branchesChanged = JSON.stringify((prev as any).branches) !== JSON.stringify((updatedData as any).branches);
+          const canViewAllChanged = Boolean(prev.canViewAllSales) !== Boolean(updatedData.canViewAllSales);
+          const archivedChanged = Boolean(prev.isArchived) !== Boolean(updatedData.isArchived);
           const bottomOrderChanged = JSON.stringify(prev.bottomBarOrder) !== JSON.stringify(updatedData.bottomBarOrder);
           const bottomHiddenChanged = JSON.stringify(prev.bottomBarHidden) !== JSON.stringify(updatedData.bottomBarHidden);
           const deviceChanged =
             prev.boundDeviceId !== updatedData.boundDeviceId ||
             prev.boundDeviceInfo !== updatedData.boundDeviceInfo ||
             prev.boundHardwareSignature !== updatedData.boundHardwareSignature;
-          if (permsChanged || roleChanged || nameChanged || bottomOrderChanged || bottomHiddenChanged || deviceChanged) {
+          if (
+            permsChanged ||
+            roleChanged ||
+            nameChanged ||
+            usernameChanged ||
+            marketChanged ||
+            branchesChanged ||
+            canViewAllChanged ||
+            archivedChanged ||
+            bottomOrderChanged ||
+            bottomHiddenChanged ||
+            deviceChanged
+          ) {
             try {
               localStorage.setItem('soft_rose_user', JSON.stringify(updatedData));
             } catch (e) {}

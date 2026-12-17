@@ -436,6 +436,7 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
             leaveType?: string;
             leaveLabel?: string;
             leaveNotes?: string;
+            exportPenaltyNotes?: string;
             autoAbsent?: boolean;
             note?: string;
         };
@@ -472,8 +473,11 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
             };
         });
 
-        // 2. Overlay leaves for this date
-        dayLeaves.forEach((leave) => {
+        // 2. Overlay non-penalty leaves for this date (penalties do not alter leave status or balances)
+        const nonPenaltyLeaves = dayLeaves.filter((l) => l.type !== 'penalty');
+        const penaltyLeaves = dayLeaves.filter((l) => l.type === 'penalty');
+
+        nonPenaltyLeaves.forEach((leave) => {
             const targetKey = leave.userId;
             const empUser = targetKey ? usersByKeyMap.get(targetKey) : undefined;
             const key = targetKey || empUser?.key || empUser?.username || 'unknown';
@@ -486,7 +490,7 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                 unpaid: 'إجازة بدون مرتب (غياب)',
                 official: 'إجازة رسمية',
                 custom: leave.customLabel || 'إجازة خاصة',
-                penalty: 'جزاء إداري'
+                summer: 'إجازة مصيف'
             };
 
             const leaveLabel = typeLabelMap[leave.type] || leave.customLabel || 'إجازة مسجلة';
@@ -495,7 +499,7 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                 recordsMap[key].leaveType = leave.type;
                 recordsMap[key].leaveLabel = leaveLabel;
                 recordsMap[key].leaveNotes = leave.notes || '';
-                if (leave.type === 'official' || leave.type === 'annual' || leave.type === 'casual' || leave.type === 'sick') {
+                if (leave.type === 'official' || leave.type === 'annual' || leave.type === 'casual' || leave.type === 'sick' || leave.type === 'exams' || leave.type === 'summer') {
                     recordsMap[key].status = 'leave';
                 }
             } else {
@@ -548,6 +552,48 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                     }
                 });
         }
+
+        // 4. Attach penalty notes strictly for export in الملاحظات on the chosen date
+        penaltyLeaves.forEach((pLeave) => {
+            const targetKey = pLeave.userId;
+            const empUser = targetKey ? usersByKeyMap.get(targetKey) : undefined;
+            const key = targetKey || empUser?.key || empUser?.username || 'unknown';
+            const pText = `جزاء خصم ${pLeave.days} يوم${pLeave.customLabel ? ` - ${pLeave.customLabel}` : ''}${pLeave.notes ? ` (${pLeave.notes})` : ''}`;
+            const existingRec =
+                recordsMap[key] ||
+                (empUser?.username ? recordsMap[empUser.username] : undefined) ||
+                Object.values(recordsMap).find(
+                    (rec) =>
+                        rec.userId === targetKey ||
+                        (empUser?.username && rec.username === empUser.username) ||
+                        (pLeave.employeeName && rec.employeeName.trim().toLowerCase() === pLeave.employeeName.trim().toLowerCase())
+                );
+
+            if (existingRec) {
+                existingRec.exportPenaltyNotes = existingRec.exportPenaltyNotes
+                    ? `${existingRec.exportPenaltyNotes} | ${pText}`
+                    : pText;
+            } else {
+                recordsMap[key] = {
+                    userId: targetKey,
+                    username: empUser?.username || targetKey,
+                    employeeName: pLeave.employeeName || empUser?.name || targetKey,
+                    branchName: (empUser?.assignedMarkets && empUser.assignedMarkets[0]) || 'الفرع الرئيسي',
+                    date: dateStr,
+                    checkInTime: null,
+                    checkOutTime: null,
+                    visitTime: null,
+                    branchVisits: [],
+                    status: 'absent',
+                    isLate: false,
+                    penaltyAmount: 0,
+                    penaltyNote: '',
+                    autoAbsent: false,
+                    note: 'لم يسجل حضور',
+                    exportPenaltyNotes: pText
+                };
+            }
+        });
 
         let list: ConsolidatedRecord[] = Object.values(recordsMap);
 
@@ -838,6 +884,7 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
             penaltyNote: string;
             leaveLabel?: string;
             leaveNotes?: string;
+            exportPenaltyNotes?: string;
             note?: string;
         }[] = [];
 
@@ -882,11 +929,16 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                     (r.employeeName && r.employeeName.trim().toLowerCase() === empName.trim().toLowerCase())
                 );
 
-                const leaveRec = dayLeaves.find((l) =>
+                const matchesTargetLeave = (l: LeaveRecord) =>
                     l.userId === empKey ||
                     l.userId === empUsername ||
-                    (l.employeeName && l.employeeName.trim().toLowerCase() === empName.trim().toLowerCase())
-                );
+                    (l.employeeName && l.employeeName.trim().toLowerCase() === empName.trim().toLowerCase());
+
+                const leaveRec = dayLeaves.find((l) => l.type !== 'penalty' && matchesTargetLeave(l));
+                const penaltyRecs = dayLeaves.filter((l) => l.type === 'penalty' && matchesTargetLeave(l));
+                const exportPenaltyNotes = penaltyRecs.length > 0
+                    ? penaltyRecs.map((p) => `جزاء خصم ${p.days} يوم${p.customLabel ? ` - ${p.customLabel}` : ''}${p.notes ? ` (${p.notes})` : ''}`).join(' | ')
+                    : '';
 
                 if (attRec && (attRec.checkInTime || (Array.isArray(attRec.branchVisits) && attRec.branchVisits.length > 0))) {
                     const isLate = !!attRec.isLate;
@@ -916,6 +968,7 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                                     isAbsent: false,
                                     penaltyAmount: attRec.penaltyAmount || (isLate ? 0.25 : 0),
                                     penaltyNote: attRec.delayPenalty || attRec.note || (isLate ? 'خصم ربع يوم (تأخير)' : 'لا يوجد تأخير'),
+                                    exportPenaltyNotes,
                                     note: attRec.note || ''
                                 });
                             });
@@ -940,6 +993,7 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                             isAbsent: false,
                             penaltyAmount: attRec.penaltyAmount || (isLate ? 0.25 : 0),
                             penaltyNote: attRec.delayPenalty || attRec.note || (isLate ? 'خصم ربع يوم (تأخير)' : 'لا يوجد تأخير'),
+                            exportPenaltyNotes,
                             note: attRec.note || ''
                         });
                     }
@@ -952,7 +1006,7 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                         unpaid: 'إجازة بدون مرتب',
                         official: 'إجازة رسمية',
                         custom: leaveRec.customLabel || 'إجازة خاصة',
-                        penalty: 'جزاء إداري'
+                        summer: 'إجازة مصيف'
                     };
                     const label = typeLabelMap[leaveRec.type] || leaveRec.customLabel || 'إجازة مسجلة';
                     list.push({
@@ -974,7 +1028,8 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                         penaltyAmount: 0,
                         penaltyNote: '',
                         leaveLabel: label,
-                        leaveNotes: leaveRec.notes || ''
+                        leaveNotes: leaveRec.notes || '',
+                        exportPenaltyNotes
                     });
                 } else if (attRec && attRec.status === 'absent') {
                     list.push({
@@ -995,7 +1050,30 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                         isAbsent: true,
                         penaltyAmount: attRec.penaltyAmount || 1,
                         penaltyNote: attRec.penaltyNote || 'يوم غياب كامل',
+                        exportPenaltyNotes,
                         note: attRec.note || 'لم يسجل حضور'
+                    });
+                } else if (exportPenaltyNotes) {
+                    list.push({
+                        dayIndex: counter++,
+                        date: d,
+                        dayName,
+                        userId: empKey,
+                        username: empUsername,
+                        employeeName: empName,
+                        branchName: defaultBranch,
+                        checkInTime: null,
+                        checkOutTime: null,
+                        visitTime: null,
+                        branchVisits: [],
+                        status: 'absent',
+                        statusLabel: 'غياب',
+                        isLate: false,
+                        isAbsent: true,
+                        penaltyAmount: 0,
+                        penaltyNote: '',
+                        exportPenaltyNotes,
+                        note: 'لم يسجل حضور'
                     });
                 }
             });
@@ -1122,7 +1200,7 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                             { text: r.checkOutTime || '-', dir: 'ltr' as const },
                             { text: statusText, bold: true, color: statusColor },
                             { text: r.isLate ? (r.penaltyNote || 'خصم ربع يوم') : '-', bold: Boolean(r.isLate), color: r.isLate ? '#be123c' : '#4b5563' },
-                            { text: r.leaveNotes || r.note || '-', align: 'right' as const },
+                            { text: [r.leaveNotes || r.note, r.exportPenaltyNotes].filter(Boolean).join(' | ') || '-', align: 'right' as const },
                         ],
                     };
                 });
@@ -1174,7 +1252,7 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                             { text: r.checkOutTime || '-', dir: 'ltr' as const },
                             { text: statusText, bold: true, color: statusColor },
                             { text: r.isLate ? (r.penaltyNote || 'خصم ربع يوم') : '-', bold: Boolean(r.isLate), color: r.isLate ? '#be123c' : '#4b5563' },
-                            { text: r.leaveNotes || r.note || '-', align: 'right' as const },
+                            { text: [r.leaveNotes || r.note, r.exportPenaltyNotes].filter(Boolean).join(' | ') || '-', align: 'right' as const },
                         ],
                     };
                 });
@@ -2527,7 +2605,7 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                                     {r.isLate ? (r.penaltyNote || 'خصم ربع يوم') : '-'}
                                 </td>
                                 <td style={{ padding: '8px', border: '1px solid #e5e7eb', color: '#4b5563' }}>
-                                    {r.leaveNotes || r.note || '-'}
+                                    {[r.leaveNotes || r.note, r.exportPenaltyNotes].filter(Boolean).join(' | ') || '-'}
                                 </td>
                             </tr>
                         ))}
@@ -2676,7 +2754,7 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                                         {r.isLate ? (r.penaltyNote || 'خصم ربع يوم') : '-'}
                                     </td>
                                     <td style={{ padding: '8px', border: '1px solid #e5e7eb', color: '#4b5563' }}>
-                                        {r.leaveNotes || r.note || '-'}
+                                        {[r.leaveNotes || r.note, r.exportPenaltyNotes].filter(Boolean).join(' | ') || '-'}
                                     </td>
                                 </tr>
                             ))}
