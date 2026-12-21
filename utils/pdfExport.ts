@@ -134,6 +134,8 @@ export interface PdfHtmlSection {
   accentColor?: string;
   signatureLabels?: string[];
   emptyMessage?: string;
+  fillPage?: boolean;
+  forceSinglePage?: boolean;
 }
 
 export interface ExportHtmlPdfOptions {
@@ -143,6 +145,7 @@ export interface ExportHtmlPdfOptions {
   sections: PdfHtmlSection[];
   scale?: number;
   jpegQuality?: number;
+  compactMargins?: boolean;
 }
 
 const FONT_STACK =
@@ -195,7 +198,7 @@ const buildCellHtml = (
   const whiteSpaceStyle = cell.nowrap ? 'white-space: nowrap;' : 'word-break: break-word; overflow-wrap: break-word;';
   const bgStyle = bg ? `background-color: ${bg};` : '';
 
-  return `<${tag}${colSpanAttr}${rowSpanAttr} style="border: 1px solid ${borderColor}; padding: ${defaultPadding}; text-align: ${align}; vertical-align: middle; font-weight: ${weight}; color: ${color}; ${bgStyle} ${fontSizeStyle} ${whiteSpaceStyle} ${dirStyle} line-height: 1.45;">${renderCellContentHtml(cell)}</${tag}>`;
+  return `<${tag}${colSpanAttr}${rowSpanAttr} style="border: 1px solid ${borderColor}; padding: ${defaultPadding}; text-align: ${align}; vertical-align: middle; font-weight: ${weight}; color: ${color}; ${bgStyle} ${fontSizeStyle} ${whiteSpaceStyle} ${dirStyle} line-height: 1.65; overflow: visible;">${renderCellContentHtml(cell)}</${tag}>`;
 };
 
 const buildSectionHeaderHtml = (section: PdfHtmlSection, isContinuation: boolean, pageInSection?: string): string => {
@@ -203,7 +206,7 @@ const buildSectionHeaderHtml = (section: PdfHtmlSection, isContinuation: boolean
   if (isContinuation) {
     return `
       <div style="border-bottom: 2px solid ${accent}; padding-bottom: 7px; margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center;">
-        <div style="font-size: 14px; font-weight: 800; color: ${accent};">${escapeHtml(section.title ? `تابع: ${section.title}` : 'شركة سوفت روز للتجارة الحديثة')}</div>
+        <div style="font-size: 14px; font-weight: 800; color: ${accent};">${escapeHtml(section.title ? `تابع: ${section.title}` : 'شركة سوفت روز انترناشيونال')}</div>
         ${pageInSection ? `<div style="font-size: 11px; font-weight: 700; color: #475569;">${escapeHtml(pageInSection)}</div>` : ''}
       </div>
     `;
@@ -215,7 +218,7 @@ const buildSectionHeaderHtml = (section: PdfHtmlSection, isContinuation: boolean
   return `
     <div style="border-bottom: 3px solid ${accent}; padding-bottom: ${section.compactHeader ? '8px' : '11px'}; margin-bottom: ${section.compactHeader ? '10px' : '13px'}; display: flex; justify-content: space-between; align-items: flex-start; gap: 14px;">
       <div style="text-align: right; flex: 1; min-width: 0;">
-        <div style="font-size: ${section.compactHeader ? '16px' : '19px'}; font-weight: 900; color: ${accent}; line-height: 1.35;">شركة سوفت روز للتجارة الحديثة</div>
+        <div style="font-size: ${section.compactHeader ? '16px' : '19px'}; font-weight: 900; color: ${accent}; line-height: 1.35;">شركة سوفت روز انترناشيونال</div>
         ${section.title ? `<div style="font-size: ${section.compactHeader ? '14px' : '16px'}; font-weight: 800; color: #0f172a; margin-top: 3px; line-height: 1.4;">${escapeHtml(section.title)}</div>` : ''}
         ${section.subtitle ? `<div style="font-size: 12px; font-weight: 700; color: #1d4ed8; margin-top: 3px; line-height: 1.45;">${escapeHtml(section.subtitle)}</div>` : ''}
         ${
@@ -282,11 +285,11 @@ export const exportHtmlReportToPdf = async (options: ExportHtmlPdfOptions): Prom
     orientation === 'l'
       ? Math.round(pageWidthPx * (210 / 297))
       : Math.round(pageWidthPx * (297 / 210));
-  const padY = orientation === 'l' ? 20 : 26;
-  const padX = orientation === 'l' ? 26 : 30;
+  const padY = options.compactMargins ? 10 : (orientation === 'l' ? 20 : 26);
+  const padX = options.compactMargins ? 10 : (orientation === 'l' ? 26 : 30);
   const contentWidthPx = pageWidthPx - padX * 2;
-  // Reserve padding + footer (~36px) + slight safety margin
-  const maxBodyHeightPx = pageHeightPx - padY * 2 - 42;
+  // Reserve padding + footer + slight safety margin
+  const maxBodyHeightPx = pageHeightPx - padY * 2 - (options.compactMargins ? 28 : 42);
 
   const measureHost = document.createElement('div');
   measureHost.style.position = 'fixed';
@@ -330,6 +333,10 @@ export const exportHtmlReportToPdf = async (options: ExportHtmlPdfOptions): Prom
       tfootHtml: string;
       afterHtml: string;
       tableFontSize: string;
+      fillPage?: boolean;
+      forceSinglePage?: boolean;
+      targetRowHeightPx?: number;
+      clampPageHeight?: boolean;
     }
 
     const preparedPages: PreparedPage[] = [];
@@ -417,12 +424,58 @@ export const exportHtmlReportToPdf = async (options: ExportHtmlPdfOptions): Prom
       let isFirstInSection = true;
       let usedH = firstHdrH + cardsH + theadH + 14;
 
+      if (sec.forceSinglePage) {
+        currentRows = [...rowHtmls];
+        const totalNaturalH =
+          firstHdrH +
+          cardsH +
+          theadH +
+          tfootH +
+          afterH +
+          rowEls.reduce((sum, el) => sum + (el?.offsetHeight || 28), 0) +
+          8;
+
+        const fitsOnePage = totalNaturalH <= maxBodyHeightPx;
+        let singleRowHeightPx: number | undefined;
+        if (sec.fillPage && fitsOnePage && currentRows.length > 0) {
+          const overheadH = firstHdrH + cardsH + theadH + tfootH + afterH + 8;
+          const availH = Math.max(0, maxBodyHeightPx - overheadH);
+          const candH = Math.floor(availH / currentRows.length);
+          if (candH > 0) singleRowHeightPx = candH;
+        }
+
+        preparedPages.push({
+          sectionIndex: sIdx,
+          isContinuation: false,
+          headerHtml: firstHeaderHtml,
+          cardsHtml,
+          colgroupHtml,
+          theadHtml,
+          rowsHtml: currentRows,
+          tfootHtml,
+          afterHtml,
+          tableFontSize,
+          fillPage: sec.fillPage,
+          forceSinglePage: true,
+          targetRowHeightPx: singleRowHeightPx,
+          clampPageHeight: sec.fillPage && fitsOnePage,
+        });
+        continue;
+      }
+
       for (let i = 0; i < rowHtmls.length; i++) {
         const rH = rowEls[i]?.offsetHeight || 30;
         const isLastRow = i === rowHtmls.length - 1;
         const extraTail = isLastRow ? tfootH + afterH : 0;
 
         if (currentRows.length > 0 && usedH + rH > maxBodyHeightPx) {
+          let splitRowHeightPx: number | undefined;
+          if (sec.fillPage && currentRows.length > 0) {
+            const splitOverheadH = (isFirstInSection ? firstHdrH + cardsH : contHdrH) + theadH + 8;
+            const availSplitH = Math.max(0, maxBodyHeightPx - splitOverheadH);
+            const candSplitH = Math.floor(availSplitH / currentRows.length);
+            if (candSplitH > 0) splitRowHeightPx = candSplitH;
+          }
           preparedPages.push({
             sectionIndex: sIdx,
             isContinuation: !isFirstInSection,
@@ -434,6 +487,9 @@ export const exportHtmlReportToPdf = async (options: ExportHtmlPdfOptions): Prom
             tfootHtml: '',
             afterHtml: '',
             tableFontSize,
+            fillPage: sec.fillPage,
+            targetRowHeightPx: splitRowHeightPx,
+            clampPageHeight: sec.fillPage,
           });
           isFirstInSection = false;
           currentRows = [rowHtmls[i]];
@@ -457,10 +513,20 @@ export const exportHtmlReportToPdf = async (options: ExportHtmlPdfOptions): Prom
             tfootHtml: '',
             afterHtml: '',
             tableFontSize,
+            fillPage: sec.fillPage,
+            clampPageHeight: sec.fillPage,
           });
           isFirstInSection = false;
           currentRows = [poppedLast];
         }
+      }
+
+      let finalRowHeightPx: number | undefined;
+      if (sec.fillPage && currentRows.length > 0) {
+        const finalOverheadH = (isFirstInSection ? firstHdrH + cardsH : contHdrH) + theadH + tfootH + afterH + 8;
+        const availFinalH = Math.max(0, maxBodyHeightPx - finalOverheadH);
+        const candFinalH = Math.floor(availFinalH / currentRows.length);
+        if (candFinalH > 0) finalRowHeightPx = candFinalH;
       }
 
       preparedPages.push({
@@ -474,6 +540,9 @@ export const exportHtmlReportToPdf = async (options: ExportHtmlPdfOptions): Prom
         tfootHtml,
         afterHtml,
         tableFontSize,
+        fillPage: sec.fillPage,
+        targetRowHeightPx: finalRowHeightPx,
+        clampPageHeight: sec.fillPage,
       });
     }
 
@@ -483,31 +552,41 @@ export const exportHtmlReportToPdf = async (options: ExportHtmlPdfOptions): Prom
 
     const totalPages = preparedPages.length;
     const footerRightText = options.reportLabel
-      ? `شركة سوفت روز للتجارة الحديثة — ${options.reportLabel}`
-      : 'شركة سوفت روز للتجارة الحديثة';
+      ? `شركة سوفت روز انترناشيونال — ${options.reportLabel}`
+      : 'شركة سوفت روز انترناشيونال';
 
     renderHost.innerHTML = preparedPages
       .map(
-        (p, pageIdx) => `
-        <div class="sr-pdf-page" style="width: ${pageWidthPx}px; min-height: ${pageHeightPx}px; background-color: #ffffff; color: #0f172a; padding: ${padY}px ${padX}px; direction: rtl; font-family: ${FONT_STACK}; box-sizing: border-box; display: flex; flex-direction: column; justify-content: space-between; margin-bottom: 12px;">
+        (p, pageIdx) => {
+          const stretchedRows =
+            p.fillPage && p.targetRowHeightPx
+              ? p.rowsHtml.map((rHtml) =>
+                  rHtml.replace('<tr style="', `<tr style="height: ${p.targetRowHeightPx}px; `)
+                )
+              : p.rowsHtml;
+          const footerTopMargin = options.compactMargins ? '6px' : '12px';
+          const footerPadTop = options.compactMargins ? '5px' : '7px';
+          return `
+        <div class="sr-pdf-page" style="width: ${pageWidthPx}px; min-height: ${pageHeightPx}px; ${p.clampPageHeight ? `height: ${pageHeightPx}px;` : ''} background-color: #ffffff; color: #0f172a; padding: ${padY}px ${padX}px; direction: rtl; font-family: ${FONT_STACK}; box-sizing: border-box; display: flex; flex-direction: column; justify-content: space-between; margin-bottom: 12px;">
           <div>
             ${p.headerHtml}
             ${p.cardsHtml}
             <table style="width: 100%; border-collapse: collapse; table-layout: fixed; font-size: ${p.tableFontSize}; color: #0f172a;">
               ${p.colgroupHtml}
               ${p.theadHtml}
-              <tbody>${p.rowsHtml.join('')}</tbody>
+              <tbody>${stretchedRows.join('')}</tbody>
               ${p.tfootHtml}
             </table>
             ${p.afterHtml}
           </div>
-          <div style="margin-top: 12px; padding-top: 7px; border-top: 1px solid #cbd5e1; display: flex; justify-content: space-between; align-items: center; font-size: 11px; font-weight: 700; color: #64748b;">
+          <div style="margin-top: ${footerTopMargin}; padding-top: ${footerPadTop}; border-top: 1px solid #cbd5e1; display: flex; justify-content: space-between; align-items: center; font-size: 11px; font-weight: 700; color: #64748b;">
             <span>${escapeHtml(footerRightText)}</span>
             <span>Developed by Amir Lamay</span>
             <span>صفحة ${pageIdx + 1} من ${totalPages}</span>
           </div>
         </div>
-      `
+      `;
+        }
       )
       .join('');
 

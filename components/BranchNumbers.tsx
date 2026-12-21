@@ -1817,7 +1817,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                         }}>
                                             <div style={{ textAlign: 'right' }}>
                                                 <div style={{ fontSize: '20px', fontWeight: 900, color: '#1e3a8a' }}>
-                                                    شركة سوفت روز للتجارة الحديثة
+                                                    شركة سوفت روز انترناشيونال
                                                 </div>
                                                 <div style={{ fontSize: '15px', fontWeight: 800, color: '#0f172a', marginTop: '3px' }}>
                                                     دليل أرقام ومشرفي ومديري الفروع
@@ -1967,7 +1967,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                     fontWeight: 700,
                                     color: '#64748b'
                                 }}>
-                                    <span>شركة سوفت روز للتجارة الحديثة — دليل أرقام الفروع</span>
+                                    <span>شركة سوفت روز انترناشيونال — دليل أرقام الفروع</span>
                                     <span>صفحة {pIdx + 1} من {totalPages}</span>
                                 </div>
                             </div>

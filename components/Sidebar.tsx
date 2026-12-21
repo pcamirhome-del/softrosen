@@ -8,8 +8,9 @@ import {
     ShoppingCart, FileText, PackagePlus, ClipboardList, 
     TrendingUp, BarChart2, Settings as SettingsIcon, CalendarOff,
     Users, Circle, BookOpen, MessageSquareQuote, UserCheck,
-    Move, Save, ChevronUp, ChevronDown, GripVertical, PhoneCall, X
+    Move, Save, ChevronUp, ChevronDown, GripVertical, PhoneCall, X, Sparkles
 } from 'lucide-react';
+import { CURRENT_APP_VERSION } from '../data/appUpdates';
 import { appAlert } from '../utils/dialog';
 
 interface SidebarProps {
@@ -89,6 +90,7 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, co
         { id: 'attendance', label: 'الحضور والانصراف', icon: UserCheck, permissionKey: 'showAttendance' },
         { id: 'branchNumbers', label: 'أرقام الفروع', icon: PhoneCall, permissionKey: 'showBranchNumbers' },
         { id: 'employees', label: 'الموظفين', icon: Users, permissionKey: 'showEmployees' },
+        { id: 'updates', label: 'التحديثات', icon: Sparkles, permissionKey: 'showUpdates' },
         { id: 'settings', label: 'الإعدادات', icon: SettingsIcon, permissionKey: 'showSettings' },
     ];
 
@@ -210,13 +212,30 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, co
         });
     }, [user.role, usersLoaded, statusMap, registeredUsersMap]);
 
+    const effectiveItemsOrder = useMemo(() => {
+        if (!itemsOrder || itemsOrder.length === 0) {
+            return defaultItems.map(i => i.id);
+        }
+        if (itemsOrder.includes('updates')) {
+            return itemsOrder;
+        }
+        const nextOrder = [...itemsOrder];
+        const settingsIdx = nextOrder.indexOf('settings');
+        if (settingsIdx !== -1) {
+            nextOrder.splice(settingsIdx, 0, 'updates');
+        } else {
+            nextOrder.push('updates');
+        }
+        return nextOrder;
+    }, [itemsOrder]);
+
     const sortedAllItems = useMemo(() => [...defaultItems].sort((a, b) => {
-        const posA = itemsOrder.indexOf(a.id);
-        const posB = itemsOrder.indexOf(b.id);
+        const posA = effectiveItemsOrder.indexOf(a.id);
+        const posB = effectiveItemsOrder.indexOf(b.id);
         const effectiveA = posA === -1 ? 999 : posA;
         const effectiveB = posB === -1 ? 999 : posB;
         return effectiveA - effectiveB;
-    }), [itemsOrder]);
+    }), [effectiveItemsOrder]);
 
     const menuItems = useMemo(() => sortedAllItems.filter(item => {
         if (user.role === 'admin') return true;
@@ -476,7 +495,7 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, co
                 </div>
                 <div className="text-[9px] px-4 opacity-40 font-bold uppercase tracking-widest flex justify-between items-center text-blue-200">
                     <span>Soft Rose System</span>
-                    <span>v1.5.0</span>
+                    <span dir="ltr">{CURRENT_APP_VERSION}</span>
                 </div>
             </div>
         </aside>

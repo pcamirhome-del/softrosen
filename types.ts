@@ -63,6 +63,7 @@ export interface UserPermissions {
     showAttendance?: boolean;
     showBranchNumbers?: boolean;
     showEmployees?: boolean;
+    showUpdates?: boolean;
     showSettings?: boolean;
     [key: string]: boolean | undefined;
 }

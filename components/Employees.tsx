@@ -14,6 +14,7 @@ import {
 } from '../utils/pdfExport';
 import { appAlert, appConfirm } from '../utils/dialog';
 import { useModalBodyLock } from '../utils/modalLock';
+import MultiSelectDropdown from './MultiSelectDropdown';
 
 interface Props {
     user: User;
@@ -23,7 +24,7 @@ interface Props {
 const Employees: React.FC<Props> = ({ user }) => {
     const [usersList, setUsersList] = useState<User[]>([]);
     const [profiles, setProfiles] = useState<EmployeeProfile[]>([]);
-    const [selectedNameFilter, setSelectedNameFilter] = useState('');
+    const [selectedNameFilter, setSelectedNameFilter] = useState<string[]>([]);
     const [visibleProfilesCount, setVisibleProfilesCount] = useState<number>(30);
 
     // Selection for PDF printing
@@ -224,8 +225,8 @@ const Employees: React.FC<Props> = ({ user }) => {
 
     // Filter profiles based on selected dropdown name
     const filteredProfiles = profiles.filter(p => {
-        if (!selectedNameFilter) return true;
-        return p.fullName?.trim() === selectedNameFilter;
+        if (selectedNameFilter.length === 0) return true;
+        return selectedNameFilter.includes(p.fullName?.trim() || '');
     });
 
     useEffect(() => {
@@ -356,16 +357,13 @@ const Employees: React.FC<Props> = ({ user }) => {
                 <div className="flex items-center gap-1.5 sm:gap-2.5 w-full md:w-auto">
                     {/* قائمة منسدلة للبحث بالاسم */}
                     <div className="relative flex-1 min-w-[100px] sm:w-56">
-                        <select
-                            value={selectedNameFilter}
-                            onChange={e => setSelectedNameFilter(e.target.value)}
-                            className="w-full bg-gray-800/95 text-white border border-white/15 rounded-xl sm:rounded-2xl px-2 sm:px-3 py-2 sm:py-2.5 text-[10px] sm:text-xs font-bold focus:outline-none focus:border-blue-500 transition shadow-inner cursor-pointer truncate"
-                        >
-                            <option value="">جميع الموظفين ({registeredNamesWithData.length})</option>
-                            {registeredNamesWithData.map(name => (
-                                <option key={name} value={name}>{name}</option>
-                            ))}
-                        </select>
+                        <MultiSelectDropdown
+                            options={registeredNamesWithData}
+                            selected={selectedNameFilter}
+                            onChange={setSelectedNameFilter}
+                            allLabel={`جميع الموظفين (${registeredNamesWithData.length})`}
+                            buttonClassName="w-full min-h-[44px] bg-gray-800/95 text-white border border-white/15 rounded-xl sm:rounded-2xl px-2.5 sm:px-3 py-2 text-base sm:text-xs font-bold focus:outline-none focus:border-blue-500 transition shadow-inner cursor-pointer flex items-center justify-between gap-2"
+                        />
                     </div>
 
                     {/* Add Employee Button */}
@@ -429,7 +427,7 @@ const Employees: React.FC<Props> = ({ user }) => {
 
                 {filteredProfiles.length === 0 ? (
                     <div className="bg-gray-900/60 border border-white/10 rounded-2xl p-8 text-center text-gray-400 text-xs italic">
-                        {selectedNameFilter ? 'لا توجد بيانات لهذا الموظف' : 'لم يتم تسجيل أي بيانات موظفين بعد، اضغط على زر "أضف موظف" للبدء'}
+                        {selectedNameFilter.length > 0 ? 'لا توجد بيانات لهذا الموظف' : 'لم يتم تسجيل أي بيانات موظفين بعد، اضغط على زر "أضف موظف" للبدء'}
                     </div>
                 ) : (
                     visibleProfiles.map((emp, index) => {
@@ -680,7 +678,7 @@ const Employees: React.FC<Props> = ({ user }) => {
                             {filteredProfiles.length === 0 ? (
                                 <tr>
                                     <td colSpan={8} className="p-12 text-center text-gray-500 italic">
-                                        {selectedNameFilter ? 'لا توجد بيانات لهذا الموظف' : 'لم يتم تسجيل أي بيانات موظفين بعد، اضغط على زر "أضف موظف" للبدء'}
+                                        {selectedNameFilter.length > 0 ? 'لا توجد بيانات لهذا الموظف' : 'لم يتم تسجيل أي بيانات موظفين بعد، اضغط على زر "أضف موظف" للبدء'}
                                     </td>
                                 </tr>
                             ) : (

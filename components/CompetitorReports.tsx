@@ -13,6 +13,7 @@ import {
 import { useModalBodyLock } from '../utils/modalLock';
 import { appAlert, appConfirm } from '../utils/dialog';
 import { Trash2, Edit, Save, X, FileSpreadsheet, User as UserIcon, Calendar, Building, Scale, Search, Filter, Plus, Receipt, Printer, Clock, ChevronDown, ChevronUp, Check, Store, FileText, Loader2 } from 'lucide-react';
+import MultiSelectDropdown from './MultiSelectDropdown';
 
 interface Props {
     user: User;
@@ -25,10 +26,11 @@ interface Props {
 const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [], openComparisonTrigger }) => {
     const [data, setData] = useState<CompetitorPrice[]>([]);
     const [competitorProductsDB, setCompetitorProductsDB] = useState<any>({});
-    const [selectedMarket, setSelectedMarket] = useState('');
-    const [selectedCompany, setSelectedCompany] = useState('');
+    const [selectedMarket, setSelectedMarket] = useState<string[]>([]);
+    const [selectedCompany, setSelectedCompany] = useState<string[]>([]);
     const [editingReport, setEditingReport] = useState<CompetitorPrice | null>(null);
     const [customCompanies, setCustomCompanies] = useState<string[]>([]);
+    const [usersList, setUsersList] = useState<User[]>([]);
     const [loadOlderReports, setLoadOlderReports] = useState<boolean>(false);
     const syncedReportHashRef = useRef<Set<string>>(new Set());
     const saturdayLockInFlightRef = useRef<Set<string>>(new Set());
@@ -44,7 +46,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
         }
     }, [openComparisonTrigger]);
     const [showComparisonDataModal, setShowComparisonDataModal] = useState(false);
-    const [compMarket, setCompMarket] = useState('all');
+    const [compMarket, setCompMarket] = useState<string[]>([]);
     const [compCompany, setCompCompany] = useState(COMPANIES[0]);
     const [compSelectedProducts, setCompSelectedProducts] = useState<string[] | 'all'>('all');
     const [showCompProductDropdown, setShowCompProductDropdown] = useState(false);
@@ -52,7 +54,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
     // أسعار من المبيعات
     const [salesList, setSalesList] = useState<any[]>([]);
     const [showSalesPricesModal, setShowSalesPricesModal] = useState(false);
-    const [salesPriceBranch, setSalesPriceBranch] = useState('all');
+    const [salesPriceBranch, setSalesPriceBranch] = useState<string[]>([]);
     const [salesPricePeriod, setSalesPricePeriod] = useState('week');
     const [salesPriceSelectedItems, setSalesPriceSelectedItems] = useState<string[] | 'all'>('all');
     const [showSalesItemsDropdown, setShowSalesItemsDropdown] = useState(false);
@@ -140,8 +142,54 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                 setCustomCompanies([]);
             }
         });
-        return () => { unsub(); unsubProducts(); };
+        const unsubUsers = onCachedValue(ref(db, 'users'), 'users', snap => {
+            if (snap.exists()) {
+                const val = snap.val();
+                const list = Object.keys(val).map(k => ({ key: k, ...val[k] })) as User[];
+                setUsersList(list);
+            } else {
+                setUsersList([]);
+            }
+        });
+        return () => { unsub(); unsubProducts(); unsubUsers(); };
     }, []);
+
+    // مجموعة معرّفات حسابات الأدمن للتمييز بين تسجيلات الأدمن وتسجيلات الحسابات المسجلة
+    const adminIdentifiersSet = useMemo(() => {
+        const set = new Set<string>(['admin', 'الادمن', 'الأدمن', 'administrator']);
+        usersList.forEach(u => {
+            if (u.role === 'admin') {
+                if (u.name && u.name.trim()) set.add(u.name.trim().toLowerCase());
+                if (u.username && u.username.trim()) set.add(u.username.trim().toLowerCase());
+            }
+        });
+        return set;
+    }, [usersList]);
+
+    const isAdminName = (rawName?: string): boolean => {
+        const n = (rawName || '').trim().toLowerCase();
+        if (!n) return false;
+        return adminIdentifiersSet.has(n);
+    };
+
+    // استخراج التوقيت الزمني للتسجيل بدقة (مللي ثانية)
+    const getRecordTimestamp = (rec: CompetitorPrice): number => {
+        if (rec.timestamp && !isNaN(Number(rec.timestamp)) && Number(rec.timestamp) > 0) {
+            return Number(rec.timestamp);
+        }
+        const raw = (rec.date || '').replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d))).trim();
+        if (!raw) return 0;
+        const isoMatch = raw.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
+        if (isoMatch) {
+            return new Date(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3])).getTime();
+        }
+        const dmyMatch = raw.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+        if (dmyMatch) {
+            return new Date(Number(dmyMatch[3]), Number(dmyMatch[2]) - 1, Number(dmyMatch[1])).getTime();
+        }
+        const parsed = Date.parse(raw);
+        return isNaN(parsed) ? 0 : parsed;
+    };
 
     const allCompanies = useMemo(() => Array.from(new Set([...COMPANIES, ...customCompanies])), [customCompanies]);
 
@@ -197,11 +245,21 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
         return () => { unsubSales(); };
     }, [loadOlderReports]);
 
-    // خريطة أحدث أسعار مبيعات منتجات سوفت روز لكل ماركت من سجل المبيعات
+    // خريطة أحدث أسعار مبيعات منتجات سوفت روز لكل ماركت من سجل المبيعات (ضمن آخر شهرين فقط مع أولوية تسجيلات الحسابات المسجلة على الأدمن)
     const latestSoftRoseSalesByMarket = useMemo(() => {
+        const twoMonthsAgo = new Date();
+        twoMonthsAgo.setMonth(twoMonthsAgo.getMonth() - 2);
+        const twoMonthsCutoff = twoMonthsAgo.getTime();
+
         const map: Record<string, Record<string, { price: number; date: string; timestamp: number }>> = {};
-        const sortedSales = [...salesList].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-        sortedSales.forEach(s => {
+        const recentSales = [...salesList]
+            .filter(s => {
+                const ts = Number(s.timestamp) || (s.date ? Date.parse(s.date) : 0);
+                return ts >= twoMonthsCutoff;
+            })
+            .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+
+        const applySale = (s: any) => {
             if (!s.market || typeof s.market !== 'string') return;
             const m = s.market.trim();
             if (!map[m]) map[m] = {};
@@ -216,9 +274,15 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                     };
                 }
             });
-        });
+        };
+
+        // أولاً: أحدث أسعار مسجلة من الحسابات العادية (غير الأدمن)
+        recentSales.filter(s => !isAdminName(s.employeeName) && !isAdminName(s.username)).forEach(applySale);
+        // ثانياً: استكمال أي صنف لم يُسجّل إلا عبر الأدمن (ضمن آخر شهرين فقط)
+        recentSales.filter(s => isAdminName(s.employeeName) || isAdminName(s.username)).forEach(applySale);
+
         return map;
-    }, [salesList]);
+    }, [salesList, adminIdentifiersSet]);
 
     // في تقارير أسعار المنافسين: في حالة تسجيل موظف سعر غير متوافق مع المسجل في سجل المبيعات يتم تغييره أوتوماتيكياً
     // وفي حالة عدم وجود منتج في شركة سوفت روز في تقارير أسعار المنافسين يتم تحديثه لحظياً وإضافته (مقيد للأدمن + Transaction)
@@ -328,8 +392,8 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
 
     const filtered = useMemo(() => {
         return data.filter(d => 
-            (!selectedMarket || d.market === selectedMarket) &&
-            (!selectedCompany || d.company === selectedCompany)
+            (selectedMarket.length === 0 || selectedMarket.includes(d.market)) &&
+            (selectedCompany.length === 0 || selectedCompany.includes(d.company))
         ).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
     }, [data, selectedMarket, selectedCompany]);
 
@@ -437,7 +501,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
         return null;
     };
 
-    // منطق مقارنة الأسعار: استخراج أحدث سعر لكل منتج في كل ماركت
+    // منطق مقارنة الأسعار: استخراج أحدث سعر لكل منتج في كل ماركت (ضمن آخر شهرين مع أولوية الحسابات المسجلة على الأدمن)
     const comparisonResults = useMemo(() => {
         const results: { market: string; product: string; price: number; date: string; timestamp: number }[] = [];
         const seenMarketProduct = new Set<string>();
@@ -448,40 +512,50 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
         if (targetNormsSet !== null && targetNormsSet.size === 0) {
             return results;
         }
-        
-        // ترتيب البيانات من الأحدث للأقدم لمعالجة أحدث سعر أولاً مع ضمان وجود التايم ستامب
-        const sortedData = [...data].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
 
-        sortedData.forEach(record => {
-            if (record.company === compCompany) {
-                if (compMarket === 'all' || record.market === compMarket) {
-                    (record.items || []).forEach(item => {
-                        if (!item || !item.name) return;
-                        const itemNorm = canonicalProductKey(item.name);
-                        const isWeightItem = detectWeightCategory(item.name) !== null;
-                        // إخفاء منتجات Soft Rose الإنجليزية غير الخاصة بالأوزان
-                        if (compCompany === 'Soft Rose' && !isWeightItem && /[a-zA-Z]/.test(item.name) && !/[\u0600-\u06FF]/.test(item.name)) return;
-                        if (targetNormsSet === null || targetNormsSet.has(itemNorm)) {
-                            const dedupKey = `${(record.market || '').trim()}__${itemNorm}`;
-                            if (!seenMarketProduct.has(dedupKey)) {
-                                seenMarketProduct.add(dedupKey);
-                                results.push({
-                                    market: record.market,
-                                    product: item.name.trim(),
-                                    price: item.price,
-                                    date: record.date,
-                                    timestamp: record.timestamp
-                                });
-                            }
-                        }
-                    });
+        const twoMonthsAgo = new Date();
+        twoMonthsAgo.setMonth(twoMonthsAgo.getMonth() - 2);
+        const twoMonthsCutoff = twoMonthsAgo.getTime();
+        
+        // ترتيب البيانات من الأحدث للأقدم ضمن آخر شهرين فقط
+        const sortedData = [...data]
+            .filter(r => getRecordTimestamp(r) >= twoMonthsCutoff)
+            .sort((a, b) => getRecordTimestamp(b) - getRecordTimestamp(a));
+
+        const processRecord = (record: CompetitorPrice) => {
+            if (record.company !== compCompany) return;
+            if (compMarket.length > 0 && !compMarket.includes(record.market)) return;
+            (record.items || []).forEach(item => {
+                if (!item || !item.name) return;
+                if (item.price === undefined || item.price === null || String(item.price).trim() === '') return;
+                const itemNorm = canonicalProductKey(item.name);
+                const isWeightItem = detectWeightCategory(item.name) !== null;
+                // إخفاء منتجات Soft Rose الإنجليزية غير الخاصة بالأوزان
+                if (compCompany === 'Soft Rose' && !isWeightItem && /[a-zA-Z]/.test(item.name) && !/[\u0600-\u06FF]/.test(item.name)) return;
+                if (targetNormsSet === null || targetNormsSet.has(itemNorm)) {
+                    const dedupKey = `${(record.market || '').trim()}__${itemNorm}`;
+                    if (!seenMarketProduct.has(dedupKey)) {
+                        seenMarketProduct.add(dedupKey);
+                        results.push({
+                            market: record.market,
+                            product: item.name.trim(),
+                            price: item.price,
+                            date: record.date,
+                            timestamp: getRecordTimestamp(record)
+                        });
+                    }
                 }
-            }
-        });
+            });
+        };
+
+        // أولوية أولى: أحدث أسعار مسجلة من الحسابات المسجلة (غير الأدمن)
+        sortedData.filter(r => !isAdminName(r.employeeName)).forEach(processRecord);
+        // أولوية ثانية: أي صنف لم يُسجّل إلا عبر الأدمن ضمن آخر شهرين
+        sortedData.filter(r => isAdminName(r.employeeName)).forEach(processRecord);
 
         // Sort the final results by timestamp (newest first)
         return results.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-    }, [data, compCompany, compMarket, compSelectedProducts]);
+    }, [data, compCompany, compMarket, compSelectedProducts, adminIdentifiersSet]);
 
     // قائمة المنتجات المتاحة للشركة المختارة في المقارنة (مع دمج الكتالوج + المسجل ومنع أي تكرار)
     const availableProducts = useMemo(() => {
@@ -620,24 +694,6 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
         'Uncategorized': 'أصناف أخرى'
     };
 
-    // استخراج التوقيت الزمني للتسجيل بدقة (مللي ثانية)
-    const getRecordTimestamp = (rec: CompetitorPrice): number => {
-        if (rec.timestamp && !isNaN(Number(rec.timestamp)) && Number(rec.timestamp) > 0) {
-            return Number(rec.timestamp);
-        }
-        const raw = (rec.date || '').replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d))).trim();
-        if (!raw) return 0;
-        const isoMatch = raw.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
-        if (isoMatch) {
-            return new Date(Number(isoMatch[1]), Number(isoMatch[2]) - 1, Number(isoMatch[3])).getTime();
-        }
-        const dmyMatch = raw.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
-        if (dmyMatch) {
-            return new Date(Number(dmyMatch[3]), Number(dmyMatch[2]) - 1, Number(dmyMatch[1])).getTime();
-        }
-        const parsed = Date.parse(raw);
-        return isNaN(parsed) ? 0 : parsed;
-    };
 
     const normalizeItemName = (name: string) =>
         (name || '').trim().replace(/\s+/g, ' ');
@@ -691,20 +747,19 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
             { key: 'Facial', label: 'مناديل السحب (Facial)' },
             { key: 'Kitchen', label: 'مناديل المطبخ (Kitchen)' },
             { key: 'Toilet', label: 'تواليت (Toilet)' },
-            { key: 'Dolphin', label: 'دولفن (Dolphin)' },
-            { key: 'Uncategorized', label: 'أصناف أخرى' }
+            { key: 'Dolphin', label: 'دولفن (Dolphin)' }
         ];
         const buckets: Record<string, { name: string; price: number | string; categoryLabel: string }[]> = {
             Facial: [],
             Kitchen: [],
             Toilet: [],
-            Dolphin: [],
-            Uncategorized: []
+            Dolphin: []
         };
         (record.items || []).forEach(item => {
             if (!item || !item.name) return;
             const key = resolveProductCategoryKey(item.category, item.name, record.company);
-            const catLabel = categoriesOrder.find(c => c.key === key)?.label || 'أصناف أخرى';
+            if (!buckets[key]) return;
+            const catLabel = categoriesOrder.find(c => c.key === key)?.label || key;
             buckets[key].push({
                 name: item.name,
                 price: item.price !== undefined && item.price !== null && String(item.price).trim() !== '' ? item.price : 'غير متوفر',
@@ -716,16 +771,16 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
             .filter(c => c.items.length > 0);
     };
 
-    // بناء بيانات التقرير التفصيلي الموحدة (تستخدم في الإكسيل و PDF مع تطبيق قاعدة 4 شهور للشركات و3 شهور للأسعار المفقودة)
+    // بناء بيانات التقرير التفصيلي الموحدة (تستخدم في الإكسيل و PDF مع قاعدة آخر شهرين فقط للأسعار وأولوية الحسابات المسجلة على الأدمن)
     const buildDetailedReportMatrix = (includeUnavailable: boolean = true) => {
         const now = new Date();
         const fourMonthsAgo = new Date(now.getTime());
         fourMonthsAgo.setMonth(fourMonthsAgo.getMonth() - 4);
         const fourMonthsCutoff = fourMonthsAgo.getTime();
 
-        const threeMonthsAgo = new Date(now.getTime());
-        threeMonthsAgo.setMonth(threeMonthsAgo.getMonth() - 3);
-        const threeMonthsCutoff = threeMonthsAgo.getTime();
+        const twoMonthsAgo = new Date(now.getTime());
+        twoMonthsAgo.setMonth(twoMonthsAgo.getMonth() - 2);
+        const twoMonthsCutoff = twoMonthsAgo.getTime();
 
         const sortedFiltered = [...filtered]
             .map(rec => ({ rec, ts: getRecordTimestamp(rec) }))
@@ -735,8 +790,8 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
         const customAdded = (allCompanies || []).filter(c => !baseOrder.includes(c));
         const fullCompaniesOrder = [...baseOrder, ...customAdded];
 
-        const candidateCompanies = selectedCompany
-            ? fullCompaniesOrder.filter(c => c === selectedCompany)
+        const candidateCompanies = selectedCompany.length > 0
+            ? fullCompaniesOrder.filter(c => selectedCompany.includes(c))
             : fullCompaniesOrder;
 
         // استبعاد أي شركة لم يتم تسجيل أسعار لها خلال آخر 4 أشهر
@@ -751,17 +806,11 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
 
         const latestPricesMap = new Map<string, { price: any; date: string; ts: number }>();
         const oldPricesMap = new Map<string, { price: any; date: string; ts: number }>();
-        const latestRecordIdByCompany = new Map<string, string>();
 
-        sortedFiltered.forEach(({ rec, ts }) => {
-            if (!rec.company) return;
+        const collectPricesFromEntry = ({ rec, ts }: { rec: CompetitorPrice; ts: number }) => {
+            if (!rec.company || ts < twoMonthsCutoff) return;
             const hasValidItem = Array.isArray(rec.items) && rec.items.some(i => i && i.name && i.price !== undefined && i.price !== null && String(i.price).trim() !== '');
             if (!hasValidItem) return;
-
-            if (!latestRecordIdByCompany.has(rec.company) && rec.id) {
-                latestRecordIdByCompany.set(rec.company, rec.id);
-            }
-            const isFromCompanyLatestRecord = rec.id ? latestRecordIdByCompany.get(rec.company) === rec.id : false;
 
             (rec.items || []).forEach(item => {
                 if (!item || !item.name) return;
@@ -770,17 +819,18 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
 
                 const normKey = `${rec.company}_${normalizeItemName(item.name)}`;
                 if (!latestPricesMap.has(normKey)) {
-                    // السعر في أحدث تسجيل للشركة مقبول إذا كان في التسجيل الأحدث أو ضمن آخر 3 أشهر
-                    if (isFromCompanyLatestRecord || ts >= threeMonthsCutoff) {
-                        latestPricesMap.set(normKey, { price: item.price, date: rec.date, ts });
-                    }
+                    // يُقبل أحدث سعر مسجل للصنف فقط ضمن آخر شهرين (وليس أقدم)
+                    latestPricesMap.set(normKey, { price: item.price, date: rec.date, ts });
                 } else if (!oldPricesMap.has(normKey)) {
-                    if (ts >= threeMonthsCutoff) {
-                        oldPricesMap.set(normKey, { price: item.price, date: rec.date, ts });
-                    }
+                    oldPricesMap.set(normKey, { price: item.price, date: rec.date, ts });
                 }
             });
-        });
+        };
+
+        // أولوية أولى: أحدث الأسعار المسجلة من حسابات الموظفين المسجلين (غير الأدمن) خلال آخر شهرين فقط
+        sortedFiltered.filter(({ rec, ts }) => ts >= twoMonthsCutoff && !isAdminName(rec.employeeName)).forEach(collectPricesFromEntry);
+        // أولوية ثانية: استكمال أي صنف لم يُسجّل إلا عبر حساب الأدمن خلال آخر شهرين فقط
+        sortedFiltered.filter(({ rec, ts }) => ts >= twoMonthsCutoff && isAdminName(rec.employeeName)).forEach(collectPricesFromEntry);
 
         const getEffectiveCompanyProducts = (comp: string) => {
             const baseList = getCompanyProducts(comp).map(p => ({
@@ -812,8 +862,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
             { key: 'Facial', label: 'Facial' },
             { key: 'Kitchen', label: 'مناديل مطبخ (Kitchen)' },
             { key: 'Toilet', label: 'تواليت (Toilet)' },
-            { key: 'Dolphin', label: 'دولفن (Dolphin)' },
-            { key: 'Uncategorized', label: 'أصناف أخرى' }
+            { key: 'Dolphin', label: 'دولفن (Dolphin)' }
         ];
 
         const categoriesData = categoriesConfig.map(cat => {
@@ -959,7 +1008,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
         };
 
         const todayStr = new Date().toLocaleDateString('ar-EG');
-        const marketLabel = selectedMarket || 'كل الماركتات';
+        const marketLabel = selectedMarket.length === 0 ? 'كل الماركتات' : selectedMarket.join('، ');
         const companiesLabel = activeCompanies.join(' - ');
 
         const sheet1Aoa = generateSheetAOA(
@@ -969,12 +1018,12 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
         );
         const sheet2Aoa = generateSheetAOA(
             oldPricesMap,
-            `أسعار قديمة (ضمن آخر 3 أشهر) | الماركت: ${marketLabel}`,
+            `أسعار قديمة (ضمن آخر شهرين) | الماركت: ${marketLabel}`,
             false
         );
 
-        const marketSlug = selectedMarket ? `_${selectedMarket.replace(/\s+/g, '_')}` : '';
-        const companySlug = selectedCompany ? `_${selectedCompany.replace(/\s+/g, '_')}` : '';
+        const marketSlug = selectedMarket.length === 0 ? '' : `_${selectedMarket.length === 1 ? selectedMarket[0].replace(/\s+/g, '_') : `${selectedMarket.length}_ماركتات`}`;
+        const companySlug = selectedCompany.length === 0 ? '' : `_${selectedCompany.length === 1 ? selectedCompany[0].replace(/\s+/g, '_') : `${selectedCompany.length}_شركات`}`;
 
         exportToExcel([
             { name: "أحدث الأسعار", data: sheet1Aoa, isAoa: true },
@@ -983,14 +1032,41 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
         ], `تقرير_المنافسين_التفصيلي${marketSlug}${companySlug}`);
     };
 
-    const handleExportDetailedPDF = async (includeUnavailable: boolean) => {
+    const handleExportDetailedPDF = async (
+        mode: 'availableOnly' | 'includeUnavailable' | 'unavailableOnly' | 'singlePage'
+    ) => {
         setShowDetailedPdfMenu(false);
-        const { activeCompanies, categoriesData } = buildDetailedReportMatrix(includeUnavailable);
+        const includeUnavailable = mode === 'includeUnavailable' || mode === 'unavailableOnly';
+        const rawMatrix = buildDetailedReportMatrix(includeUnavailable);
+
+        let categoriesData = rawMatrix.categoriesData;
+        if (mode === 'unavailableOnly') {
+            categoriesData = rawMatrix.categoriesData
+                .map(cat => {
+                    const filteredRows: Record<string, { name: string; price: number | string }[]> = {};
+                    let maxRows = 0;
+                    rawMatrix.activeCompanies.forEach(comp => {
+                        const onlyMissing = (cat.companyRows[comp] || []).filter(r => r.price === 'غير متوفر');
+                        filteredRows[comp] = onlyMissing;
+                        if (onlyMissing.length > maxRows) maxRows = onlyMissing.length;
+                    });
+                    return { ...cat, companyRows: filteredRows, maxRows };
+                })
+                .filter(cat => cat.maxRows > 0);
+        }
+
+        // الاحتفاظ فقط بالشركات التي لديها صفوف فعلية في هذا التقرير
+        const activeCompanies = rawMatrix.activeCompanies.filter(comp =>
+            categoriesData.some(cat => (cat.companyRows[comp] || []).length > 0)
+        );
+
         if (activeCompanies.length === 0 || categoriesData.length === 0) {
             appAlert(
-                includeUnavailable
+                mode === 'unavailableOnly'
+                    ? 'لا توجد بيانات غير متوفرة حالياً للتصدير'
+                    : mode === 'includeUnavailable'
                     ? 'لا توجد شركات مسجل لها أسعار خلال آخر 4 أشهر للتصدير'
-                    : 'لا توجد منتجات مسجل لها أسعار حالياً للتصدير'
+                    : 'لا توجد منتجات مسجل لها أسعار خلال آخر شهرين للتصدير'
             );
             return;
         }
@@ -1008,7 +1084,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
             const headRow1 = activeCompanies.map((comp) => ({
                 text: comp,
                 colSpan: 2,
-                bg: '#1e3a8a',
+                bg: mode === 'unavailableOnly' ? '#991b1b' : '#1e3a8a',
                 color: '#ffffff',
                 bold: true,
                 fontSize: activeCompanies.length > 4 ? '10px' : '11.5px',
@@ -1018,44 +1094,47 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                 { text: 'السعر', bg: '#334155', color: '#ffffff', bold: true },
             ]);
 
-            const bodyRows: Array<{ cells: any[]; bg?: string }> = [];
-            categoriesData.forEach((cat) => {
-                const catCells = activeCompanies.map((comp) => {
-                    const hideDolphinHeader = cat.key === 'Dolphin' && comp !== 'Soft Rose';
-                    return {
-                        text: hideDolphinHeader ? '' : `--- ${cat.label} ---`,
-                        colSpan: 2,
-                        bg: hideDolphinHeader ? '#ffffff' : '#dbeafe',
-                        color: '#1e3a8a',
-                        bold: true,
-                        fontSize: activeCompanies.length > 4 ? '10px' : '11px',
-                    };
-                });
-                bodyRows.push({ cells: catCells, bg: '#dbeafe' });
-
-                for (let rIdx = 0; rIdx < cat.maxRows; rIdx++) {
-                    const cells: any[] = [];
-                    activeCompanies.forEach((comp) => {
-                        const cellItem = cat.companyRows[comp]?.[rIdx];
-                        const isUnavailable = Boolean(cellItem && cellItem.price === 'غير متوفر');
-                        const isBlankDolphin = cat.key === 'Dolphin' && comp !== 'Soft Rose';
-
-                        cells.push({
-                            text: cellItem ? cellItem.name : '',
+            const buildBodyRowsForCategories = (cats: typeof categoriesData) => {
+                const rows: Array<{ cells: any[]; bg?: string }> = [];
+                cats.forEach((cat) => {
+                    const catCells = activeCompanies.map((comp) => {
+                        const hideDolphinHeader = cat.key === 'Dolphin' && comp !== 'Soft Rose';
+                        return {
+                            text: hideDolphinHeader ? '' : `--- ${cat.label} ---`,
+                            colSpan: 2,
+                            bg: hideDolphinHeader ? '#ffffff' : (mode === 'unavailableOnly' ? '#fee2e2' : '#dbeafe'),
+                            color: mode === 'unavailableOnly' ? '#991b1b' : '#1e3a8a',
                             bold: true,
-                            align: 'right' as const,
-                            bg: isBlankDolphin ? '#ffffff' : undefined,
-                        });
-                        cells.push({
-                            text: cellItem ? (isUnavailable ? 'غير متوفر' : `${cellItem.price} ج.م`) : '',
-                            bold: true,
-                            color: isUnavailable ? '#dc2626' : '#047857',
-                            bg: isBlankDolphin ? '#ffffff' : isUnavailable ? '#fef2f2' : undefined,
-                        });
+                            fontSize: activeCompanies.length > 4 ? '10px' : '11px',
+                        };
                     });
-                    bodyRows.push({ cells });
-                }
-            });
+                    rows.push({ cells: catCells, bg: mode === 'unavailableOnly' ? '#fee2e2' : '#dbeafe' });
+
+                    for (let rIdx = 0; rIdx < cat.maxRows; rIdx++) {
+                        const cells: any[] = [];
+                        activeCompanies.forEach((comp) => {
+                            const cellItem = cat.companyRows[comp]?.[rIdx];
+                            const isUnavailable = Boolean(cellItem && cellItem.price === 'غير متوفر');
+                            const isBlankDolphin = cat.key === 'Dolphin' && comp !== 'Soft Rose';
+
+                            cells.push({
+                                text: cellItem ? cellItem.name : '',
+                                bold: true,
+                                align: 'right' as const,
+                                bg: isBlankDolphin ? '#ffffff' : undefined,
+                            });
+                            cells.push({
+                                text: cellItem ? (isUnavailable ? 'غير متوفر' : `${cellItem.price} ج.م`) : '',
+                                bold: true,
+                                color: isUnavailable ? '#dc2626' : '#047857',
+                                bg: isBlankDolphin ? '#ffffff' : isUnavailable ? '#fef2f2' : undefined,
+                            });
+                        });
+                        rows.push({ cells });
+                    }
+                });
+                return rows;
+            };
 
             const pairPct = 100 / activeCompanies.length;
             const colWidths = activeCompanies.flatMap(() => [
@@ -1063,33 +1142,125 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                 `${(pairPct * 0.32).toFixed(2)}%`,
             ]);
 
-            const marketSlug = selectedMarket ? `_${selectedMarket.replace(/\s+/g, '_')}` : '_كل_الماركتات';
-            const companySlug = selectedCompany ? `_${selectedCompany.replace(/\s+/g, '_')}` : '';
-            const filterSlug = includeUnavailable ? '' : '_المتوفر_فقط';
+            const marketSlug = selectedMarket.length === 0 ? '_كل_الماركتات' : `_${selectedMarket.length === 1 ? selectedMarket[0].replace(/\s+/g, '_') : `${selectedMarket.length}_ماركتات`}`;
+            const companySlug = selectedCompany.length === 0 ? '' : `_${selectedCompany.length === 1 ? selectedCompany[0].replace(/\s+/g, '_') : `${selectedCompany.length}_شركات`}`;
+            const filterSlug =
+                mode === 'availableOnly'
+                    ? '_المتوفر_فقط'
+                    : mode === 'unavailableOnly'
+                    ? '_غير_المتوفرة'
+                    : mode === 'singlePage'
+                    ? '_ورقة_واحدة'
+                    : '';
+            const marketSubtitle = `الماركت: ${selectedMarket.length === 0 ? 'كل الماركتات' : selectedMarket.join('، ')}`;
+            const baseMetaRight = [`الشركات: ${activeCompanies.join(' • ')}`];
+            const baseMetaLeft = [
+                `تاريخ التصدير: ${exportDateStr}`,
+                `الساعة: ${exportTimeStr}`,
+            ];
 
-            await exportHtmlReportToPdf({
-                filename: `تقرير_اسعار_المنافسين${marketSlug}${companySlug}${filterSlug}.pdf`,
-                orientation,
-                reportLabel: 'تقرير أسعار المنافسين',
-                sections: [
-                    {
-                        title: `التقرير التفصيلي لأسعار المنافسين (${includeUnavailable ? 'شامل غير المتوفر' : 'المنتجات المتوفرة فقط'})`,
-                        subtitle: `الماركت: ${selectedMarket || 'كل الماركتات'}`,
-                        metaRight: [`الشركات: ${activeCompanies.join(' • ')}`],
-                        metaLeft: [
-                            `تاريخ التصدير: ${exportDateStr}`,
-                            `الساعة: ${exportTimeStr}`,
-                        ],
+            if (mode === 'availableOnly') {
+                // الورقة الأولى: Facial + Kitchen، الورقة الثانية: Toilet (+ Dolphin) بنفس الأبعاد والخط دون مدّ الجدول لآخر الورقة الثانية
+                const page1Cats = categoriesData.filter(c => c.key === 'Facial' || c.key === 'Kitchen');
+                const page2Cats = categoriesData.filter(c => c.key === 'Toilet' || c.key === 'Dolphin');
+                const sharedFontSize = activeCompanies.length > 4 ? '9.5px' : '11px';
+                const sharedCellPad = activeCompanies.length > 4 ? '4px 4px' : '5px 6px';
+                const sections: any[] = [];
+
+                if (page1Cats.length > 0) {
+                    sections.push({
+                        title: 'التقرير التفصيلي لأسعار المنافسين (Facial & Kitchen) - المتوفر فقط',
+                        subtitle: marketSubtitle,
+                        metaRight: baseMetaRight,
+                        metaLeft: baseMetaLeft,
                         compactHeader: true,
                         accentColor: '#1e3a8a',
-                        tableFontSize: activeCompanies.length > 4 ? '9.5px' : '11px',
-                        cellPadding: activeCompanies.length > 4 ? '4px 4px' : '5px 6px',
+                        tableFontSize: sharedFontSize,
+                        cellPadding: sharedCellPad,
                         columnWidths: colWidths,
                         headRows: [headRow1, headRow2],
-                        bodyRows,
-                    },
-                ],
-            });
+                        bodyRows: buildBodyRowsForCategories(page1Cats),
+                        fillPage: true,
+                        forceSinglePage: true,
+                    });
+                }
+
+                if (page2Cats.length > 0) {
+                    sections.push({
+                        title: 'التقرير التفصيلي لأسعار المنافسين (Toilet) - المتوفر فقط',
+                        subtitle: marketSubtitle,
+                        metaRight: baseMetaRight,
+                        metaLeft: baseMetaLeft,
+                        compactHeader: true,
+                        accentColor: '#1e3a8a',
+                        tableFontSize: sharedFontSize,
+                        cellPadding: sharedCellPad,
+                        columnWidths: colWidths,
+                        headRows: [headRow1, headRow2],
+                        bodyRows: buildBodyRowsForCategories(page2Cats),
+                        fillPage: false,
+                        forceSinglePage: true,
+                    });
+                }
+
+                await exportHtmlReportToPdf({
+                    filename: `تقرير_اسعار_المنافسين${marketSlug}${companySlug}${filterSlug}.pdf`,
+                    orientation,
+                    reportLabel: 'تقرير أسعار المنافسين (المتوفر فقط)',
+                    compactMargins: true,
+                    sections,
+                });
+            } else if (mode === 'singlePage') {
+                await exportHtmlReportToPdf({
+                    filename: `تقرير_اسعار_المنافسين${marketSlug}${companySlug}${filterSlug}.pdf`,
+                    orientation,
+                    reportLabel: 'تقرير أسعار المنافسين (ورقة واحدة)',
+                    compactMargins: true,
+                    sections: [
+                        {
+                            title: 'التقرير التفصيلي لأسعار المنافسين (ورقة واحدة - أحدث الأسعار)',
+                            subtitle: marketSubtitle,
+                            metaRight: baseMetaRight,
+                            metaLeft: baseMetaLeft,
+                            compactHeader: true,
+                            accentColor: '#1e3a8a',
+                            tableFontSize: activeCompanies.length > 4 ? '9.5px' : '10.5px',
+                            cellPadding: activeCompanies.length > 4 ? '4px 4px' : '4px 5px',
+                            columnWidths: colWidths,
+                            headRows: [headRow1, headRow2],
+                            bodyRows: buildBodyRowsForCategories(categoriesData),
+                            fillPage: true,
+                            forceSinglePage: true,
+                        },
+                    ],
+                });
+            } else {
+                const titleText =
+                    mode === 'unavailableOnly'
+                        ? 'تقرير البيانات غير المتوفرة لأسعار المنافسين'
+                        : 'التقرير التفصيلي لأسعار المنافسين (شامل غير المتوفر)';
+                await exportHtmlReportToPdf({
+                    filename: `تقرير_اسعار_المنافسين${marketSlug}${companySlug}${filterSlug}.pdf`,
+                    orientation,
+                    reportLabel: mode === 'unavailableOnly' ? 'البيانات غير المتوفرة' : 'تقرير أسعار المنافسين',
+                    compactMargins: true,
+                    sections: [
+                        {
+                            title: titleText,
+                            subtitle: marketSubtitle,
+                            metaRight: baseMetaRight,
+                            metaLeft: baseMetaLeft,
+                            compactHeader: true,
+                            accentColor: mode === 'unavailableOnly' ? '#991b1b' : '#1e3a8a',
+                            tableFontSize: activeCompanies.length > 4 ? '9.5px' : '11px',
+                            cellPadding: activeCompanies.length > 4 ? '4px 4px' : '5px 6px',
+                            columnWidths: colWidths,
+                            headRows: [headRow1, headRow2],
+                            bodyRows: buildBodyRowsForCategories(categoriesData),
+                        },
+                    ],
+                });
+            }
         } catch (err) {
             console.error('Error generating detailed PDF:', err);
             appAlert('حدث خطأ أثناء تصدير ملف PDF');
@@ -1357,14 +1528,14 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
 
     // استخراج أحدث أسعار من المبيعات قبل تصفية الأصناف (يُستخدم أيضاً لبناء قائمة "اختر الصنف" المسجل لها أسعار فقط)
     const rawSalesPricesEntries = useMemo(() => {
-        if (!salesPriceBranch) return [];
         const days = periodDaysMap[salesPricePeriod] || 7;
         const cutoff = Date.now() - (days * 24 * 60 * 60 * 1000);
-        const isAllBranches = salesPriceBranch === 'all';
+        const isAllBranches = salesPriceBranch.length === 0;
+        const branchSet = new Set(salesPriceBranch.map(b => b.trim()));
 
         const relevantSales = salesList.filter(s => {
             if (!s.market || typeof s.market !== 'string' || !s.market.trim()) return false;
-            if (!isAllBranches && s.market.trim() !== salesPriceBranch.trim()) return false;
+            if (!isAllBranches && !branchSet.has(s.market.trim())) return false;
             const ts = s.timestamp || (s.date ? new Date(s.date).getTime() : 0);
             return ts >= cutoff;
         }).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
@@ -1420,16 +1591,16 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
 
     const handleExportSalesPricesExcel = () => {
         if (salesPricesResults.length === 0) return appAlert("لا توجد أصناف مسجلة للتصدير");
-        const isAllBranches = salesPriceBranch === 'all';
+        const isAllBranches = salesPriceBranch.length === 0;
         const rows = salesPricesResults.map(r => ({
             ...(isAllBranches ? { "الفرع / الماركت": r.branch } : {}),
             "اسم الصنف": r.name,
             "السعر (ج.م)": r.price,
             "التاريخ المسجل به": r.date,
-            ...(!isAllBranches ? { "الفرع / الماركت": salesPriceBranch } : {}),
+            ...(!isAllBranches ? { "الفرع / الماركت": r.branch } : {}),
             "الفترة": periodLabelsMap[salesPricePeriod] || salesPricePeriod
         }));
-        const branchSlug = isAllBranches ? 'جميع_الفروع' : salesPriceBranch.replace(/\s+/g, '_');
+        const branchSlug = isAllBranches ? 'جميع_الفروع' : (salesPriceBranch.length === 1 ? salesPriceBranch[0].replace(/\s+/g, '_') : `${salesPriceBranch.length}_فروع`);
         exportToExcel([{ name: "أسعار من المبيعات", data: rows }], `اسعار_من_المبيعات_${branchSlug}_${salesPricePeriod}`);
     };
 
@@ -1458,23 +1629,22 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
             return;
         }
 
-        const isAllBranches = salesPriceBranch === 'all';
+        const isAllBranches = salesPriceBranch.length === 0;
         const catOrder = [
             { key: 'Facial', label: 'مناديل السحب (Facial)' },
             { key: 'Kitchen', label: 'مناديل المطبخ (Kitchen)' },
             { key: 'Toilet', label: 'مناديل التواليت (Toilet)' },
-            { key: 'Dolphin', label: 'دولفن (Dolphin)' },
-            { key: 'Uncategorized', label: 'أصناف أخرى' }
+            { key: 'Dolphin', label: 'دولفن (Dolphin)' }
         ];
         const buckets: Record<string, { branch: string; name: string; price: number; date: string }[]> = {
             Facial: [],
             Kitchen: [],
             Toilet: [],
-            Dolphin: [],
-            Uncategorized: []
+            Dolphin: []
         };
         salesPricesResults.forEach(item => {
             const key = resolveSalesItemCategoryKey(item.name);
+            if (!buckets[key]) return;
             buckets[key].push({ branch: item.branch, name: item.name, price: item.price, date: item.date });
         });
         const grouped = catOrder
@@ -1536,7 +1706,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                 ? (includeDate ? ['7%', '23%', '36%', '16%', '18%'] : ['8%', '28%', '44%', '20%'])
                 : (includeDate ? ['9%', '51%', '20%', '20%'] : ['10%', '66%', '24%']);
             const dateSlug = includeDate ? 'بتاريخ_التسجيل' : 'بدون_تاريخ';
-            const branchSlug = isAllBranches ? 'جميع_الفروع' : salesPriceBranch.replace(/\s+/g, '_');
+            const branchSlug = isAllBranches ? 'جميع_الفروع' : (salesPriceBranch.length === 1 ? salesPriceBranch[0].replace(/\s+/g, '_') : `${salesPriceBranch.length}_فروع`);
 
             await exportHtmlReportToPdf({
                 filename: `اسعار_من_المبيعات_${branchSlug}_${dateSlug}.pdf`,
@@ -1545,7 +1715,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                 sections: [
                     {
                         title: 'تقرير أسعار الأصناف من سجل المبيعات',
-                        subtitle: `الفرع / الماركت: ${isAllBranches ? 'جميع الفروع' : salesPriceBranch}  |  الفترة: ${periodLabelsMap[salesPricePeriod] || salesPricePeriod}`,
+                        subtitle: `الفرع / الماركت: ${isAllBranches ? 'جميع الفروع' : salesPriceBranch.join('، ')}  |  الفترة: ${periodLabelsMap[salesPricePeriod] || salesPricePeriod}`,
                         metaLeft: [
                             `تاريخ الطباعة: ${exportDateStr}`,
                             `الساعة: ${exportTimeStr}`,
@@ -1616,7 +1786,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                 sections: [
                     {
                         title: 'مقارنة أحدث الأسعار المسجلة',
-                        subtitle: `الشركة: ${compCompany}  |  الماركت: ${compMarket === 'all' ? 'كل الماركتات' : compMarket}  |  المنتج: ${productSummary}`,
+                        subtitle: `الشركة: ${compCompany}  |  الماركت: ${compMarket.length === 0 ? 'كل الماركتات' : compMarket.join('، ')}  |  المنتج: ${productSummary}`,
                         metaLeft: [
                             `تاريخ التصدير: ${exportDateStr}`,
                             `الساعة: ${exportTimeStr}`,
@@ -1651,9 +1821,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                     {user.role === 'admin' && (
                         <button 
                             onClick={() => {
-                                if (!salesPriceBranch) {
-                                    setSalesPriceBranch('all');
-                                }
+                                setSalesPriceBranch([]);
                                 setSalesPriceSelectedItems('all');
                                 setShowSalesItemsDropdown(false);
                                 setShowSalesPricesModal(true);
@@ -1683,10 +1851,13 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                                 </button>
                             )}
                         </div>
-                        <select className={inputClass} value={selectedMarket} onChange={e => setSelectedMarket(e.target.value)}>
-                            <option value="">كل الماركتات</option>
-                            {markets.map(m => <option key={m} value={m}>{m}</option>)}
-                        </select>
+                        <MultiSelectDropdown
+                            options={markets}
+                            selected={selectedMarket}
+                            onChange={setSelectedMarket}
+                            allLabel="كل الماركتات"
+                            buttonClassName={`${inputClass} min-h-[44px] flex items-center justify-between gap-2 cursor-pointer`}
+                        />
                     </div>
                     <div>
                         <div className="flex justify-between items-center mb-1">
@@ -1697,10 +1868,13 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                                 </button>
                             )}
                         </div>
-                        <select className={inputClass} value={selectedCompany} onChange={e => setSelectedCompany(e.target.value)}>
-                            <option value="">كل الشركات</option>
-                            {allCompanies.map(c => <option key={c} value={c}>{c}</option>)}
-                        </select>
+                        <MultiSelectDropdown
+                            options={allCompanies}
+                            selected={selectedCompany}
+                            onChange={setSelectedCompany}
+                            allLabel="كل الشركات"
+                            buttonClassName={`${inputClass} min-h-[44px] flex items-center justify-between gap-2 cursor-pointer`}
+                        />
                     </div>
                 </div>
                 <div className="grid grid-cols-2 gap-2 relative">
@@ -1729,22 +1903,38 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                                     className="fixed inset-0 z-40"
                                     onClick={() => setShowDetailedPdfMenu(false)}
                                 />
-                                <div className="absolute left-0 right-0 top-full mt-2 z-50 bg-gray-900 border border-blue-500/40 rounded-xl shadow-2xl overflow-hidden flex flex-col divide-y divide-white/10">
+                                <div className="absolute left-0 min-w-[235px] sm:min-w-[270px] top-full mt-2 z-50 bg-gray-900 border border-blue-500/40 rounded-xl shadow-2xl overflow-hidden flex flex-col divide-y divide-white/10">
                                     <button
                                         type="button"
-                                        onClick={() => handleExportDetailedPDF(false)}
+                                        onClick={() => handleExportDetailedPDF('availableOnly')}
                                         className="w-full min-h-[44px] px-3 py-2.5 text-right hover:bg-blue-600/30 text-white transition flex flex-col gap-0.5 cursor-pointer"
                                     >
                                         <span className="text-xs sm:text-sm font-black text-emerald-300">تصدير بدون المنتجات غير المتوفرة</span>
-                                        <span className="text-[10px] sm:text-[11px] text-white/60">إظهار الأصناف المسجل لها سعر فقط</span>
+                                        <span className="text-[10px] sm:text-[11px] text-white/60">الورقة 1: Facial و Kitchen • الورقة 2: Toilet</span>
                                     </button>
                                     <button
                                         type="button"
-                                        onClick={() => handleExportDetailedPDF(true)}
+                                        onClick={() => handleExportDetailedPDF('singlePage')}
+                                        className="w-full min-h-[44px] px-3 py-2.5 text-right hover:bg-blue-600/30 text-white transition flex flex-col gap-0.5 cursor-pointer"
+                                    >
+                                        <span className="text-xs sm:text-sm font-black text-amber-300">تصدير الأسعار في ورقة واحدة</span>
+                                        <span className="text-[10px] sm:text-[11px] text-white/60">ملف PDF من ورقة واحدة فقط</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleExportDetailedPDF('includeUnavailable')}
                                         className="w-full min-h-[44px] px-3 py-2.5 text-right hover:bg-blue-600/30 text-white transition flex flex-col gap-0.5 cursor-pointer"
                                     >
                                         <span className="text-xs sm:text-sm font-black text-blue-300">تصدير بالمنتجات غير المتوفرة</span>
                                         <span className="text-[10px] sm:text-[11px] text-white/60">إظهار جميع الأصناف مع عبارة غير متوفر</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleExportDetailedPDF('unavailableOnly')}
+                                        className="w-full min-h-[44px] px-3 py-2.5 text-right hover:bg-red-600/25 text-white transition flex flex-col gap-0.5 cursor-pointer"
+                                    >
+                                        <span className="text-xs sm:text-sm font-black text-red-300">تصدير البيانات الغير متوفرة</span>
+                                        <span className="text-[10px] sm:text-[11px] text-white/60">الأصناف التي لا يوجد لها سعر خلال آخر شهرين فقط</span>
                                     </button>
                                 </div>
                             </>
@@ -2045,10 +2235,13 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                         <div className="grid grid-cols-2 gap-3 sm:gap-4 mb-6">
                             <div>
                                 <label className="block text-xs font-black opacity-70 mb-1 text-white">الماركت</label>
-                                <select className="w-full min-h-[44px] p-2.5 sm:p-3 rounded-xl bg-[#808080] text-white border border-white/10 text-base font-bold outline-none" value={compMarket} onChange={e => setCompMarket(e.target.value)}>
-                                    <option value="all">كل الماركتات</option>
-                                    {markets.map(m => <option key={m} value={m}>{m}</option>)}
-                                </select>
+                                <MultiSelectDropdown
+                                    options={markets}
+                                    selected={compMarket}
+                                    onChange={setCompMarket}
+                                    allLabel="كل الماركتات"
+                                    buttonClassName="w-full min-h-[44px] p-2.5 sm:p-3 rounded-xl bg-[#808080] text-white border border-white/10 text-base font-bold outline-none flex items-center justify-between gap-2 cursor-pointer"
+                                />
                             </div>
                             <div>
                                 <label className="block text-xs font-black opacity-70 mb-1 text-white">الشركة</label>
@@ -2302,23 +2495,17 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                         <div className="grid grid-cols-2 gap-2 sm:gap-4 mb-4 shrink-0">
                             <div className="min-w-0">
                                 <label className="block text-[11px] sm:text-xs font-bold opacity-70 text-white mb-1 truncate">الفرع / الماركت (الفروع المسجل لها مبيعات)</label>
-                                <select 
-                                    className="w-full min-h-[44px] p-2 sm:p-2.5 rounded-xl bg-gray-800 text-white border border-white/15 text-base sm:text-sm font-bold outline-none cursor-pointer" 
-                                    value={salesPriceBranch} 
-                                    onChange={e => {
-                                        setSalesPriceBranch(e.target.value);
+                                <MultiSelectDropdown
+                                    options={salesBranches}
+                                    selected={salesPriceBranch}
+                                    onChange={(next) => {
+                                        setSalesPriceBranch(next);
                                         setSalesPriceSelectedItems('all');
                                     }}
-                                >
-                                    {salesBranches.length === 0 ? (
-                                        <option value="">لا توجد فروع مسجل لها مبيعات</option>
-                                    ) : (
-                                        <>
-                                            <option value="all">اختيار الكل ({salesBranches.length})</option>
-                                            {salesBranches.map(b => <option key={b} value={b}>{b}</option>)}
-                                        </>
-                                    )}
-                                </select>
+                                    allLabel={salesBranches.length === 0 ? 'لا توجد فروع مسجل لها مبيعات' : `اختيار الكل (${salesBranches.length})`}
+                                    disabled={salesBranches.length === 0}
+                                    buttonClassName="w-full min-h-[44px] p-2 sm:p-2.5 rounded-xl bg-gray-800 text-white border border-white/15 text-base sm:text-sm font-bold outline-none cursor-pointer flex items-center justify-between gap-2"
+                                />
                             </div>
 
                             <div className="min-w-0 relative">
@@ -2402,16 +2589,16 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                                 <table className="w-full table-fixed text-[11px] sm:text-sm text-center">
                                     <thead className="bg-gray-900/95 text-white/80 sticky top-0">
                                         <tr>
-                                            {salesPriceBranch === 'all' && <th className="py-2.5 px-1.5 sm:px-3 text-right w-[26%]">الفرع</th>}
-                                            <th className={`py-2.5 px-1.5 sm:px-3 text-right ${salesPriceBranch === 'all' ? 'w-[34%]' : 'w-[50%]'}`}>اسم الصنف</th>
-                                            <th className={`py-2.5 px-1 sm:px-3 ${salesPriceBranch === 'all' ? 'w-[20%]' : 'w-[25%]'}`}>السعر المسجل</th>
-                                            <th className={`py-2.5 px-1 sm:px-3 ${salesPriceBranch === 'all' ? 'w-[20%]' : 'w-[25%]'}`}>تاريخ التسجيل</th>
+                                            {(salesPriceBranch.length === 0 || salesPriceBranch.length > 1) && <th className="py-2.5 px-1.5 sm:px-3 text-right w-[26%]">الفرع</th>}
+                                            <th className={`py-2.5 px-1.5 sm:px-3 text-right ${(salesPriceBranch.length === 0 || salesPriceBranch.length > 1) ? 'w-[34%]' : 'w-[50%]'}`}>اسم الصنف</th>
+                                            <th className={`py-2.5 px-1 sm:px-3 ${(salesPriceBranch.length === 0 || salesPriceBranch.length > 1) ? 'w-[20%]' : 'w-[25%]'}`}>السعر المسجل</th>
+                                            <th className={`py-2.5 px-1 sm:px-3 ${(salesPriceBranch.length === 0 || salesPriceBranch.length > 1) ? 'w-[20%]' : 'w-[25%]'}`}>تاريخ التسجيل</th>
                                         </tr>
                                     </thead>
                                     <tbody className="divide-y divide-white/5">
                                         {salesPricesResults.map((item, idx) => (
                                             <tr key={`${item.branch}_${item.name}_${idx}`} className="hover:bg-white/5 transition">
-                                                {salesPriceBranch === 'all' && (
+                                                {(salesPriceBranch.length === 0 || salesPriceBranch.length > 1) && (
                                                     <td className="py-2.5 px-1.5 sm:px-3 text-right font-bold text-indigo-300 break-words leading-tight">{item.branch}</td>
                                                 )}
                                                 <td className="py-2.5 px-1.5 sm:px-3 text-right font-bold text-white break-words leading-tight">{item.name}</td>
@@ -2542,7 +2729,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                                             }}>
                                                 <div style={{ textAlign: 'right' }}>
                                                     <div style={{ fontSize: '22px', fontWeight: 900, color: '#1e3a8a', lineHeight: '1.3' }}>
-                                                        شركة سوفت روز للتجارة الحديثة
+                                                        شركة سوفت روز انترناشيونال
                                                     </div>
                                                     <div style={{ fontSize: '16px', fontWeight: 800, color: '#0f172a', marginTop: '4px' }}>
                                                         التقرير التفصيلي لأسعار المنافسين ({detailedPdfPayload.includeUnavailable ? 'شامل غير المتوفر' : 'المنتجات المتوفرة فقط'})
@@ -2711,7 +2898,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                                         fontWeight: 700,
                                         color: '#64748b'
                                     }}>
-                                        <span>شركة سوفت روز للتجارة الحديثة — تقرير أسعار المنافسين</span>
+                                        <span>شركة سوفت روز انترناشيونال — تقرير أسعار المنافسين</span>
                                         <span>صفحة {pageIdx + 1} من {totalPages}</span>
                                     </div>
                                 </div>
@@ -2792,7 +2979,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                                             }}>
                                                 <div style={{ textAlign: 'right' }}>
                                                     <div style={{ fontSize: '22px', fontWeight: 900, color: '#1e3a8a' }}>
-                                                        شركة سوفت روز للتجارة الحديثة
+                                                        شركة سوفت روز انترناشيونال
                                                     </div>
                                                     <div style={{ fontSize: '16px', fontWeight: 800, color: '#0f172a', marginTop: '4px' }}>
                                                         تقرير الأسعار المسجلة (مصنف حسب الفئة)
@@ -2927,7 +3114,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                                         fontWeight: 700,
                                         color: '#64748b'
                                     }}>
-                                        <span>شركة سوفت روز للتجارة الحديثة — تقرير أسعار الموظف</span>
+                                        <span>شركة سوفت روز انترناشيونال — تقرير أسعار الموظف</span>
                                         <span>صفحة {pageIdx + 1} من {totalPages}</span>
                                     </div>
                                 </div>
@@ -3023,7 +3210,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                                             }}>
                                                 <div style={{ textAlign: 'right' }}>
                                                     <div style={{ fontSize: '22px', fontWeight: 900, color: '#1e3a8a' }}>
-                                                        شركة سوفت روز للتجارة الحديثة
+                                                        شركة سوفت روز انترناشيونال
                                                     </div>
                                                     <div style={{ fontSize: '16px', fontWeight: 800, color: '#0f172a', marginTop: '4px' }}>
                                                         تقرير أسعار الأصناف من سجل المبيعات
@@ -3149,7 +3336,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                                         fontWeight: 700,
                                         color: '#64748b'
                                     }}>
-                                        <span>شركة سوفت روز للتجارة الحديثة — أسعار من المبيعات</span>
+                                        <span>شركة سوفت روز انترناشيونال — أسعار من المبيعات</span>
                                         <span>صفحة {pageIdx + 1} من {totalPages}</span>
                                     </div>
                                 </div>
@@ -3263,7 +3450,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                                         }}>
                                             <div style={{ textAlign: 'right' }}>
                                                 <div style={{ fontSize: '21px', fontWeight: 900, color: '#1e3a8a' }}>
-                                                    شركة سوفت روز للتجارة الحديثة
+                                                    شركة سوفت روز انترناشيونال
                                                 </div>
                                                 <div style={{ fontSize: '15.5px', fontWeight: 800, color: '#0f172a', marginTop: '3px' }}>
                                                     مقارنة أحدث الأسعار المسجلة — {comparisonPdfPayload.companyLabel}
@@ -3325,7 +3512,7 @@ const CompetitorReports: React.FC<Props> = ({ user, markets, theme, products = [
                                         fontWeight: 700,
                                         color: '#64748b'
                                     }}>
-                                        <span>شركة سوفت روز للتجارة الحديثة — مقارنة أحدث الأسعار المسجلة</span>
+                                        <span>شركة سوفت روز انترناشيونال — مقارنة أحدث الأسعار المسجلة</span>
                                         <span>إجمالي السجلات: {rows.length} | صفحة 1 من 1</span>
                                     </div>
                                 </div>

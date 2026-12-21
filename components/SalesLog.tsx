@@ -13,6 +13,7 @@ import { Share2, FileDown, FileText } from 'lucide-react';
 import { loadJsPDF, loadHtml2Canvas } from '../utils/pdfExport';
 import { useModalBodyLock } from '../utils/modalLock';
 import { appAlert, appConfirm } from '../utils/dialog';
+import MultiSelectDropdown from './MultiSelectDropdown';
 
 import { normalizeArabicText, isMenaAhmed } from '../utils/textUtils';
 export { normalizeArabicText, isMenaAhmed };
@@ -266,13 +267,13 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
     const [selectedTargetEmployeeToShare, setSelectedTargetEmployeeToShare] = useState<string>('');
     const [filterDate, setFilterDate] = useState('');
     const [filterEndDate, setFilterEndDate] = useState('');
-    const [filterEmployee, setFilterEmployee] = useState('');
-    const [filterMarket, setFilterMarket] = useState('');
+    const [filterEmployee, setFilterEmployee] = useState<string[]>([]);
+    const [filterMarket, setFilterMarket] = useState<string[]>([]);
     
     // Target Management State
     const [showTargetModal, setShowTargetModal] = useState(false);
     const [showArchiveModal, setShowArchiveModal] = useState(false);
-    const [archiveEmployee, setArchiveEmployee] = useState('all');
+    const [archiveEmployee, setArchiveEmployee] = useState<string[]>([]);
     const [archiveSearch, setArchiveSearch] = useState('');
     const [archiveData, setArchiveData] = useState<TargetHistory[]>([]);
     const [expandedArchiveMonths, setExpandedArchiveMonths] = useState<Record<string, boolean>>({});
@@ -280,9 +281,9 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
     // Product Sales Report State
     const [showProductSalesModal, setShowProductSalesModal] = useState(false);
     const [showProductSalesDataModal, setShowProductSalesDataModal] = useState(false);
-    const [reportItem, setReportItem] = useState('all');
-    const [reportMarket, setReportMarket] = useState('all');
-    const [reportEmployee, setReportEmployee] = useState('all');
+    const [reportItem, setReportItem] = useState<string[]>([]);
+    const [reportMarket, setReportMarket] = useState<string[]>([]);
+    const [reportEmployee, setReportEmployee] = useState<string[]>([]);
     const [reportStart, setReportStart] = useState('');
     const [reportEnd, setReportEnd] = useState('');
 
@@ -297,7 +298,7 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
 
     const [targetMarket, setTargetMarket] = useState('');
     const [targetEmployeeKey, setTargetEmployeeKey] = useState('');
-    const [targetPrintEmployee, setTargetPrintEmployee] = useState('');
+    const [targetPrintEmployee, setTargetPrintEmployee] = useState<string[]>([]);
     const [suggestedTarget, setSuggestedTarget] = useState(0);
     const [growthPercent, setGrowthPercent] = useState(0);
     const [finalTarget, setFinalTarget] = useState(0);
@@ -307,8 +308,8 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
     const [showExportModal, setShowExportModal] = useState(false);
     const [exportStart, setExportStart] = useState('');
     const [exportEnd, setExportEnd] = useState('');
-    const [exportMarket, setExportMarket] = useState('');
-    const [exportEmployee, setExportEmployee] = useState('');
+    const [exportMarket, setExportMarket] = useState<string[]>([]);
+    const [exportEmployee, setExportEmployee] = useState<string[]>([]);
 
     const [showCurrentTargetsModal, setShowCurrentTargetsModal] = useState(false);
     const [selectedTargetMonth, setSelectedTargetMonth] = useState<string>('current');
@@ -320,7 +321,7 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
     const [showFaqdDropdown, setShowFaqdDropdown] = useState(false);
     const [showFaqdModal, setShowFaqdModal] = useState(false);
     const [faqdExportTarget, setFaqdExportTarget] = useState<'pdf' | 'excel'>('pdf');
-    const [faqdSelectedEmployee, setFaqdSelectedEmployee] = useState<string>('');
+    const [faqdSelectedEmployee, setFaqdSelectedEmployee] = useState<string[]>([]);
     const [faqdStartDate, setFaqdStartDate] = useState<string>(() => {
         const now = new Date();
         const y = now.getFullYear();
@@ -837,22 +838,25 @@ const SalesLog: React.FC<Props> = ({ user, markets, theme, products, highlightSa
             });
         }
 
-        if (filterEmployee) {
-            const filterIsMena = isMenaAhmed(filterEmployee);
+        if (filterEmployee.length > 0) {
             result = result.filter(s => {
                 const sEmp = (s.employeeName || '').trim().toLowerCase();
                 const sUsr = (s.username || '').trim().toLowerCase();
-                if (filterIsMena && (isMenaAhmed(sEmp) || isMenaAhmed(sUsr))) {
-                    return true;
-                }
-                return (s.employeeName && s.employeeName.includes(filterEmployee)) || 
-                       (s.username && s.username.includes(filterEmployee)) ||
-                       (normalizeArabicText(s.employeeName).includes(normalizeArabicText(filterEmployee))) ||
-                       (normalizeArabicText(s.username).includes(normalizeArabicText(filterEmployee)));
+                const sEmpNorm = normalizeArabicText(s.employeeName);
+                const sUsrNorm = normalizeArabicText(s.username);
+                return filterEmployee.some(fe => {
+                    const feIsMena = isMenaAhmed(fe);
+                    if (feIsMena && (isMenaAhmed(sEmp) || isMenaAhmed(sUsr))) return true;
+                    const feNorm = normalizeArabicText(fe);
+                    return (s.employeeName && s.employeeName.includes(fe)) ||
+                           (s.username && s.username.includes(fe)) ||
+                           sEmpNorm.includes(feNorm) ||
+                           sUsrNorm.includes(feNorm);
+                });
             });
         }
-        if (filterMarket) {
-            result = result.filter(s => s.market === filterMarket);
+        if (filterMarket.length > 0) {
+            result = result.filter(s => filterMarket.includes(s.market));
         }
 
         return result;
@@ -1047,8 +1051,11 @@ const normalizeName = (name: string) => {
         });
 
         let results = sales;
-        if (reportMarket !== 'all') results = results.filter(s => s.market === reportMarket);
-        if (reportEmployee !== 'all') results = results.filter(s => s.employeeName && s.employeeName.trim() === reportEmployee.trim());
+        if (reportMarket.length > 0) results = results.filter(s => reportMarket.includes(s.market));
+        if (reportEmployee.length > 0) {
+            const trimmedEmps = reportEmployee.map(e => e.trim());
+            results = results.filter(s => s.employeeName && trimmedEmps.includes(s.employeeName.trim()));
+        }
         if (reportStart) {
             const startTS = new Date(reportStart).setHours(0,0,0,0);
             results = results.filter(s => s.timestamp >= startTS);
@@ -1068,7 +1075,7 @@ const normalizeName = (name: string) => {
                 const nName = normalizeName(i.name);
                 // إخفاء منتجات Soft Rose باللغة الإنجليزية من التقرير
                 if (/[a-zA-Z]/.test(nName)) return;
-                if (reportItem === 'all' || nName === reportItem) {
+                if (reportItem.length === 0 || reportItem.includes(nName)) {
                     totalQty += i.qty;
                     totalValue += (i.qty * i.price);
                     
@@ -1414,7 +1421,7 @@ const normalizeName = (name: string) => {
         });
 
         return allRecords.filter(h => {
-            const matchesEmployee = archiveEmployee === 'all' || h.userId === archiveEmployee || h.employeeName?.trim().toLowerCase() === archiveEmployee.trim().toLowerCase();
+            const matchesEmployee = archiveEmployee.length === 0 || archiveEmployee.some(ae => h.userId === ae || h.employeeName?.trim().toLowerCase() === ae.trim().toLowerCase());
             const matchesSearch = !archiveSearch || h.month.includes(archiveSearch) || h.employeeName?.toLowerCase().includes(archiveSearch.toLowerCase());
             return matchesEmployee && matchesSearch;
         });
@@ -1527,8 +1534,8 @@ const normalizeName = (name: string) => {
             return hasName && (targetVal > 0 || achievedVal > 0 || suggestedVal > 0);
         });
 
-        if (targetPrintEmployee) {
-            finalTargets = finalTargets.filter(t => t.userId === targetPrintEmployee || t.employeeName === targetPrintEmployee);
+        if (targetPrintEmployee.length > 0) {
+            finalTargets = finalTargets.filter(t => targetPrintEmployee.includes(t.userId) || targetPrintEmployee.includes(t.employeeName));
         }
         const totalTarget = finalTargets.reduce((sum, t) => sum + (Number(t.finalTarget) || 0), 0);
         const totalAchieved = finalTargets.reduce((sum, t) => sum + (Number(t.achieved) || 0), 0);
@@ -1596,7 +1603,7 @@ const normalizeName = (name: string) => {
                 {finalTargets.length > 0 && (
                     <div className="mt-3 p-3 rounded-2xl bg-orange-600/20 border border-orange-500/30 w-full min-w-0">
                         <div className="flex justify-between items-center">
-                            <div className="font-bold text-white text-xs sm:text-base">{targetPrintEmployee ? "الإجمالي المحقق" : "الإجمالي لجميع الحسابات"}</div>
+                            <div className="font-bold text-white text-xs sm:text-base">{targetPrintEmployee.length > 0 ? "الإجمالي المحقق" : "الإجمالي لجميع الحسابات"}</div>
                             <div className="flex items-center gap-2">
                                 <div className="text-left flex flex-col pl-2 border-l border-white/20">
                                     <span className="text-[10px] opacity-70 text-white">متوسط النسبة</span>
@@ -1875,11 +1882,13 @@ const normalizeName = (name: string) => {
 
     const renderPastMonthTargetsList = (mKey: string) => {
         let dataList = getPastMonthTargetsData(mKey);
-        if (targetPrintEmployee) {
-            dataList = dataList.filter(t => 
-                t.userId === targetPrintEmployee || 
-                t.employeeName === targetPrintEmployee || 
-                (t.employeeName && targetPrintEmployee && t.employeeName.trim().toLowerCase() === targetPrintEmployee.trim().toLowerCase())
+        if (targetPrintEmployee.length > 0) {
+            dataList = dataList.filter(t =>
+                targetPrintEmployee.some(te =>
+                    t.userId === te ||
+                    t.employeeName === te ||
+                    (t.employeeName && te && t.employeeName.trim().toLowerCase() === te.trim().toLowerCase())
+                )
             );
         }
 
@@ -1958,7 +1967,7 @@ const normalizeName = (name: string) => {
                 {dataList.length > 0 && (
                     <div className="mt-3 p-3 rounded-2xl bg-orange-600/20 border border-orange-500/30 w-full min-w-0">
                         <div className="flex justify-between items-center">
-                            <div className="font-bold text-white text-xs sm:text-base">{targetPrintEmployee ? "الإجمالي المحقق" : "الإجمالي لجميع الحسابات"}</div>
+                            <div className="font-bold text-white text-xs sm:text-base">{targetPrintEmployee.length > 0 ? "الإجمالي المحقق" : "الإجمالي لجميع الحسابات"}</div>
                             <div className="flex items-center gap-2">
                                 <div className="text-left flex flex-col pl-2 border-l border-white/20">
                                     <span className="text-[10px] opacity-70 text-white">نسبة المحقق</span>
@@ -2027,17 +2036,19 @@ const normalizeName = (name: string) => {
                 return hasName && (t.targetAmount > 0 || t.achievedAmount > 0);
             });
 
-            if (targetPrintEmployee) {
-                finalTargets = finalTargets.filter(t => t.userId === targetPrintEmployee || t.employeeName === targetPrintEmployee);
+            if (targetPrintEmployee.length > 0) {
+                finalTargets = finalTargets.filter(t => targetPrintEmployee.includes(t.userId) || targetPrintEmployee.includes(t.employeeName));
             }
             return finalTargets;
         } else {
             let dataList = getPastMonthTargetsData(selectedTargetMonth);
-            if (targetPrintEmployee) {
-                dataList = dataList.filter(t => 
-                    t.userId === targetPrintEmployee || 
-                    t.employeeName === targetPrintEmployee || 
-                    (t.employeeName && targetPrintEmployee && t.employeeName.trim().toLowerCase() === targetPrintEmployee.trim().toLowerCase())
+            if (targetPrintEmployee.length > 0) {
+                dataList = dataList.filter(t =>
+                    targetPrintEmployee.some(te =>
+                        t.userId === te ||
+                        t.employeeName === te ||
+                        (t.employeeName && te && t.employeeName.trim().toLowerCase() === te.trim().toLowerCase())
+                    )
                 );
             }
             return dataList.map(item => ({
@@ -2113,7 +2124,7 @@ const normalizeName = (name: string) => {
                 const monthStr = selectedTargetMonth === 'current' 
                     ? `تارجت_الشهر_الحالي_${new Date().toISOString().slice(0, 7)}` 
                     : `ارشيف_تارجت_${selectedTargetMonth}`;
-                const empName = targetPrintEmployee ? `_${targetPrintEmployee}` : '';
+                const empName = targetPrintEmployee.length === 1 ? `_${targetPrintEmployee[0]}` : (targetPrintEmployee.length > 1 ? `_${targetPrintEmployee.length}_موظفين` : '');
                 const fileName = `${monthStr}${empName}.pdf`;
                 pdf.save(fileName);
             } else {
@@ -2156,7 +2167,7 @@ const normalizeName = (name: string) => {
                 const monthStr = selectedTargetMonth === 'current' 
                     ? `تارجت_الشهر_الحالي_${new Date().toISOString().slice(0, 7)}` 
                     : `ارشيف_تارجت_${selectedTargetMonth}`;
-                const empName = targetPrintEmployee ? `_${targetPrintEmployee}` : '';
+                const empName = targetPrintEmployee.length === 1 ? `_${targetPrintEmployee[0]}` : (targetPrintEmployee.length > 1 ? `_${targetPrintEmployee.length}_موظفين` : '');
                 const fileName = `${monthStr}${empName}.pdf`;
                 pdf.save(fileName);
             }
@@ -2219,7 +2230,7 @@ const normalizeName = (name: string) => {
                     const monthStr = selectedTargetMonth === 'current' 
                         ? `تارجت_الشهر_الحالي_${new Date().toISOString().slice(0, 7)}` 
                         : `ارشيف_تارجت_${selectedTargetMonth}`;
-                    const empName = targetPrintEmployee ? `_${targetPrintEmployee}` : '';
+                    const empName = targetPrintEmployee.length === 1 ? `_${targetPrintEmployee[0]}` : (targetPrintEmployee.length > 1 ? `_${targetPrintEmployee.length}_موظفين` : '');
                     link.download = `${monthStr}${empName}.png`;
                     link.href = url;
                     link.click();
@@ -2507,24 +2518,25 @@ const normalizeName = (name: string) => {
         let totalLeaveDays = 0;
         const combinedLeaveTypes: Record<string, number> = {};
 
-        if (filterEmployee) {
-            const normFilter = normalizeArabicText(filterEmployee);
+        if (filterEmployee.length === 1) {
+            const singleEmp = filterEmployee[0];
+            const normFilter = normalizeArabicText(singleEmp);
             const empUser = usersList.find(u =>
-                (isMenaAhmed(filterEmployee) && (isMenaAhmed(u.name) || isMenaAhmed(u.username))) ||
+                (isMenaAhmed(singleEmp) && (isMenaAhmed(u.name) || isMenaAhmed(u.username))) ||
                 (u.name && normalizeArabicText(u.name) === normFilter) ||
                 (u.username && normalizeArabicText(u.username) === normFilter)
             );
-            targetAmount = resolveEmpTarget(filterEmployee, empUser);
+            targetAmount = resolveEmpTarget(singleEmp, empUser);
             const empPct = targetAmount > 0 ? Math.round(((achievedAmount / targetAmount) * 100) * 10) / 10 : (achievedAmount > 0 ? 100 : 0);
 
-            const leaveStats = resolveLeaveStats(filterEmployee, empUser);
+            const leaveStats = resolveLeaveStats(singleEmp, empUser);
             totalLeaveDays = leaveStats.days;
             Object.entries(leaveStats.typeCounts).forEach(([k, v]) => {
                 combinedLeaveTypes[k] = (combinedLeaveTypes[k] || 0) + v;
             });
 
             const empKey = empUser?.key || (empUser as any)?.id || '';
-            const savedEntry = !filterMarket && empKey
+            const savedEntry = filterMarket.length === 0 && empKey
                 ? (perEmployeeSavedOverrides[`${endMonthKey}_${empKey}`] || matchingSavedBatch?.entries?.[empKey])
                 : null;
 
@@ -2571,7 +2583,7 @@ const normalizeName = (name: string) => {
                 });
 
                 const empKey = entry.user?.key || (entry.user as any)?.id || '';
-                const savedEntry = !filterMarket && empKey
+                const savedEntry = filterMarket.length === 0 && empKey
                     ? (perEmployeeSavedOverrides[`${endMonthKey}_${empKey}`] || matchingSavedBatch?.entries?.[empKey])
                     : null;
 
@@ -2670,8 +2682,8 @@ const normalizeName = (name: string) => {
                 pdf.addImage(imgData, 'JPEG', offsetX, 0, drawW, drawH);
             }
 
-            const empPart = filterEmployee ? `_${filterEmployee.replace(/\s+/g, '_')}` : '_كل_الموظفين';
-            const marketPart = filterMarket ? `_${filterMarket.replace(/\s+/g, '_')}` : '';
+            const empPart = filterEmployee.length === 1 ? `_${filterEmployee[0].replace(/\s+/g, '_')}` : (filterEmployee.length > 1 ? `_${filterEmployee.length}_موظفين` : '_كل_الموظفين');
+            const marketPart = filterMarket.length === 1 ? `_${filterMarket[0].replace(/\s+/g, '_')}` : (filterMarket.length > 1 ? `_${filterMarket.length}_ماركتات` : '');
             const fileName = `تقرير_اجمالي_مبيعات${empPart}${marketPart}_من_${salesSummaryReportData.startIso}_إلى_${salesSummaryReportData.endIso}.pdf`;
             pdf.save(fileName);
         } catch (err) {
@@ -2694,8 +2706,8 @@ const normalizeName = (name: string) => {
         const periodSales = sales.filter(s => {
             const sDate = getSaleISODate(s);
             const matchesDate = sDate ? (sDate >= start && sDate <= end) : false;
-            const matchesMarket = !exportMarket || s.market === exportMarket;
-            const matchesEmployee = !exportEmployee || s.employeeName === exportEmployee || s.username === exportEmployee;
+            const matchesMarket = exportMarket.length === 0 || exportMarket.includes(s.market);
+            const matchesEmployee = exportEmployee.length === 0 || exportEmployee.includes(s.employeeName || '') || exportEmployee.includes(s.username || '');
             return matchesDate && matchesMarket && matchesEmployee;
         });
         
@@ -2734,8 +2746,8 @@ const normalizeName = (name: string) => {
     };
 
     const handleExportProductSales = () => {
-        const empLabel = reportEmployee !== 'all' ? reportEmployee : 'كل الموظفين';
-        const marketLabel = reportMarket !== 'all' ? reportMarket : 'كل الماركتات';
+        const empLabel = reportEmployee.length > 0 ? reportEmployee.join('، ') : 'كل الموظفين';
+        const marketLabel = reportMarket.length > 0 ? reportMarket.join('، ') : 'كل الماركتات';
         const dataRows = (Object.entries(reportResults.itemsGrouped) as [string, { price: number; qty: number; total: number }][]).map(([name, stats]) => ({
             "اسم الصنف": name,
             "الموظف": empLabel,
@@ -3017,8 +3029,8 @@ const normalizeName = (name: string) => {
         const end = faqdStartDate <= faqdEndDate ? faqdEndDate : faqdStartDate;
 
         let targetEmployees: string[] = [];
-        if (faqdSelectedEmployee && faqdSelectedEmployee.trim() !== '') {
-            targetEmployees = [faqdSelectedEmployee.trim()];
+        if (faqdSelectedEmployee.length > 0) {
+            targetEmployees = faqdSelectedEmployee.map(e => e.trim()).filter(Boolean);
         } else {
             // All accounts with recorded sales
             targetEmployees = [...employeesWithSales];
@@ -3156,7 +3168,7 @@ const normalizeName = (name: string) => {
             "هل مسجل له مبيعات ام لا": r.statusLabel || (r.hasSales ? "نعم" : "لا")
         }));
 
-        const empLabel = faqdSelectedEmployee ? faqdSelectedEmployee.replace(/\s+/g, '_') : 'كل_الأسماء';
+        const empLabel = faqdSelectedEmployee.length === 1 ? faqdSelectedEmployee[0].replace(/\s+/g, '_') : (faqdSelectedEmployee.length > 1 ? `${faqdSelectedEmployee.length}_أسماء` : 'كل_الأسماء');
         const fileName = `تقرير_الفقد_${empLabel}_من_${faqdStartDate}_إلى_${faqdEndDate}`;
         exportToExcel([{ name: "تقرير الفقد", data: excelData }], fileName);
     };
@@ -3207,7 +3219,7 @@ const normalizeName = (name: string) => {
                 }
             }
 
-            const empLabel = faqdSelectedEmployee ? faqdSelectedEmployee.replace(/\s+/g, '_') : 'كل_الأسماء';
+            const empLabel = faqdSelectedEmployee.length === 1 ? faqdSelectedEmployee[0].replace(/\s+/g, '_') : (faqdSelectedEmployee.length > 1 ? `${faqdSelectedEmployee.length}_أسماء` : 'كل_الأسماء');
             const fileName = `تقرير_الفقد_${empLabel}_من_${faqdStartDate}_إلى_${faqdEndDate}.pdf`;
             pdf.save(fileName);
         } catch (err) {
@@ -3973,7 +3985,7 @@ const normalizeName = (name: string) => {
             <body>
                 <div class="header-box">
                     <div>
-                        <div class="company-title">شركة سوفت روز للتجارة الحديثة</div>
+                        <div class="company-title">شركة سوفت روز انترناشيونال</div>
                         <div class="report-sub">تقرير تقييم ومعدل الأداء والمبيعات المعتمد</div>
                     </div>
                     <div class="meta-badges">
@@ -5124,7 +5136,7 @@ const normalizeName = (name: string) => {
             )}
 
             
-            <div className="bg-gray-800/80 p-3 sm:p-4 rounded-2xl border border-white/10 shadow-lg space-y-2 w-full min-w-0 overflow-hidden">
+            <div className="bg-gray-800/80 p-3 sm:p-4 rounded-2xl border border-white/10 shadow-lg space-y-2 w-full min-w-0 overflow-visible">
                 <div className={`grid grid-cols-1 ${user.role === 'admin' ? 'sm:grid-cols-2 lg:grid-cols-4' : 'sm:grid-cols-2'} gap-2 sm:gap-3 w-full min-w-0`}>
                     {/* خانة من يوم وإلى يوم في سطر واحد تماماً مع مراعاة عدم وجود مسطرة تحريك يمين أو يسار */}
                     <div className={`${user.role === 'admin' ? 'lg:col-span-2' : 'col-span-1 sm:col-span-2'} grid grid-cols-2 gap-2 w-full min-w-0`}>
@@ -5170,16 +5182,12 @@ const normalizeName = (name: string) => {
                                 <UserIcon size={13} className="text-purple-400 shrink-0" />
                                 <span>الموظف:</span>
                             </label>
-                            <select 
-                                className="p-2 sm:p-2.5 rounded-xl bg-gray-700 text-white border border-white/10 text-xs font-bold outline-none focus:border-blue-500 w-full"
-                                value={filterEmployee} 
-                                onChange={e => setFilterEmployee(e.target.value)}
-                            >
-                                <option value="">كل الموظفين</option>
-                                {employeesWithSales.map(name => (
-                                    <option key={name} value={name}>{name}</option>
-                                ))}
-                            </select>
+                            <MultiSelectDropdown
+                                options={employeesWithSales}
+                                selected={filterEmployee}
+                                onChange={setFilterEmployee}
+                                allLabel="كل الموظفين"
+                            />
                         </div>
                     ) : null}
                     {user.role === 'admin' ? (
@@ -5188,19 +5196,17 @@ const normalizeName = (name: string) => {
                                 <ShoppingBag size={13} className="text-emerald-400 shrink-0" />
                                 <span>الماركت / الفرع:</span>
                             </label>
-                            <select 
-                                className="p-2 sm:p-2.5 rounded-xl bg-gray-700 text-white border border-white/20 text-xs font-bold outline-none focus:border-blue-500 w-full"
-                                value={filterMarket} 
-                                onChange={e => setFilterMarket(e.target.value)}
-                            >
-                                <option value="">كل الماركتات</option>
-                                {allAvailableFilterMarkets.map(m => <option key={m} value={m}>{m}</option>)}
-                            </select>
+                            <MultiSelectDropdown
+                                options={allAvailableFilterMarkets}
+                                selected={filterMarket}
+                                onChange={setFilterMarket}
+                                allLabel="كل الماركتات"
+                            />
                         </div>
                     ) : null}
                 </div>
 
-                {(filterDate || filterEndDate || filterEmployee || filterMarket) && (
+                {(filterDate || filterEndDate || filterEmployee.length > 0 || filterMarket.length > 0) && (
                     <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-blue-300 bg-blue-950/40 border border-blue-500/20 px-3 py-2 rounded-xl mt-1">
                         <div className="flex flex-wrap items-center gap-2">
                             <span className="font-bold text-white">النتيجة:</span>
@@ -5215,14 +5221,14 @@ const normalizeName = (name: string) => {
                                     }
                                 </span>
                             )}
-                            {filterEmployee && (
+                            {filterEmployee.length > 0 && (
                                 <span className="text-purple-200 bg-purple-900/50 px-2 py-0.5 rounded-lg text-[11px]">
-                                    الموظف: {filterEmployee}
+                                    الموظف: {filterEmployee.join('، ')}
                                 </span>
                             )}
-                            {filterMarket && (
+                            {filterMarket.length > 0 && (
                                 <span className="text-emerald-200 bg-emerald-900/50 px-2 py-0.5 rounded-lg text-[11px]">
-                                    الفرع: {filterMarket}
+                                    الفرع: {filterMarket.join('، ')}
                                 </span>
                             )}
                         </div>
@@ -5231,8 +5237,8 @@ const normalizeName = (name: string) => {
                             onClick={() => {
                                 setFilterDate('');
                                 setFilterEndDate('');
-                                setFilterEmployee('');
-                                setFilterMarket('');
+                                setFilterEmployee([]);
+                                setFilterMarket([]);
                             }}
                             className="text-red-400 hover:text-red-300 font-bold flex items-center gap-1 transition cursor-pointer text-xs"
                         >
@@ -5719,10 +5725,14 @@ const normalizeName = (name: string) => {
                                 <Search className="absolute right-3 top-1/2 -translate-y-1/2 text-white/30" size={16}/>
                                 <input type="text" placeholder="بحث بالشهر أو الاسم..." className="w-full pr-10 p-3 rounded-xl bg-gray-800 text-white border border-white/10 text-base" value={archiveSearch} onChange={e => setArchiveSearch(e.target.value)} />
                             </div>
-                            <select className="p-3 rounded-xl bg-[#808080] text-white border border-white/10 text-base font-bold" value={archiveEmployee} onChange={e => setArchiveEmployee(e.target.value)}>
-                                <option value="all">كل الموظفين</option>
-                                {archiveEmployeesList.map(u => <option key={u.id} value={u.id}>{u.name}</option>)}
-                            </select>
+                            <div className="w-44 sm:w-52 shrink-0">
+                                <MultiSelectDropdown
+                                    options={archiveEmployeesList.map(u => ({ value: u.id, label: u.name }))}
+                                    selected={archiveEmployee}
+                                    onChange={setArchiveEmployee}
+                                    allLabel="كل الموظفين"
+                                />
+                            </div>
                             <button onClick={copyArchiveData} className="bg-blue-600 p-3 rounded-xl text-white hover:bg-blue-500 transition" title="نسخ البيانات">
                                 <Copy size={18}/>
                             </button>
@@ -5848,42 +5858,36 @@ const normalizeName = (name: string) => {
                             <button onClick={() => setShowProductSalesModal(false)} className="text-white/50 hover:text-white"><X size={20}/></button>
                         </div>
 
-                        <div className="grid grid-cols-2 gap-2 sm:gap-4 mb-3 sm:mb-4">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 sm:gap-4 mb-3 sm:mb-4">
                             <div>
                                 <label className="block text-[10px] font-black opacity-40 uppercase mb-1 text-white">الأصناف</label>
-                                <select className="w-full p-2.5 sm:p-3 rounded-xl bg-[#808080] text-white border border-white/10 text-xs font-bold outline-none truncate cursor-pointer" value={reportItem} onChange={e => setReportItem(e.target.value)}>
-                                    <option value="all">كل الأصناف</option>
-                                    {Object.entries(groupedItems).map(([cat, items]) => {
-                                        if (items.length === 0) return null;
-                                        const label = categoryLabels[cat] || cat;
-                                        return (
-                                            <optgroup key={cat} label={label}>
-                                                {items.map(name => <option key={name} value={name}>{name}</option>)}
-                                            </optgroup>
-                                        );
-                                    })}
-                                </select>
+                                <MultiSelectDropdown
+                                    options={Object.values(groupedItems).flat()}
+                                    selected={reportItem}
+                                    onChange={setReportItem}
+                                    allLabel="كل الأصناف"
+                                />
                             </div>
                             <div>
                                 <label className="block text-[10px] font-black opacity-40 uppercase mb-1 text-white">الماركت</label>
-                                <select className="w-full p-2.5 sm:p-3 rounded-xl bg-[#808080] text-white border border-white/10 text-xs font-bold outline-none truncate cursor-pointer" value={reportMarket} onChange={e => setReportMarket(e.target.value)}>
-                                    <option value="all">كل الماركتات المسجلة</option>
-                                    {marketsWithSales.map(m => <option key={m} value={m}>{m}</option>)}
-                                </select>
+                                <MultiSelectDropdown
+                                    options={marketsWithSales}
+                                    selected={reportMarket}
+                                    onChange={setReportMarket}
+                                    allLabel="كل الماركتات المسجلة"
+                                />
                             </div>
                         </div>
 
                         {/* خانة الموظف: تظهر أسفل الأصناف والماركت وتتيح الاستعلام مع أو بدون اختيار موظف */}
                         <div className="mb-2">
                             <label className="block text-[10px] font-black opacity-40 uppercase mb-1 text-white">الموظف (اختياري)</label>
-                            <select 
-                                className="w-full p-2.5 sm:p-3 rounded-xl bg-[#808080] text-white border border-white/10 text-xs font-bold outline-none truncate cursor-pointer" 
-                                value={reportEmployee} 
-                                onChange={e => setReportEmployee(e.target.value)}
-                            >
-                                <option value="all">كل الموظفين (اختياري)</option>
-                                {employeesWithSales.map(m => <option key={m} value={m}>{m}</option>)}
-                            </select>
+                            <MultiSelectDropdown
+                                options={employeesWithSales}
+                                selected={reportEmployee}
+                                onChange={setReportEmployee}
+                                allLabel="كل الموظفين"
+                            />
                         </div>
 
                         <button onClick={() => setShowProductSalesDataModal(true)} className="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-3 rounded-xl transition shadow-lg mt-4 cursor-pointer">اظهر البيانات</button>
@@ -5902,21 +5906,21 @@ const normalizeName = (name: string) => {
                                 <input type="date" className="w-full p-2.5 rounded-lg bg-gray-800 text-white border border-white/10 text-base" value={reportStart} onChange={e => setReportStart(e.target.value)} />
                                 <input type="date" className="w-full p-2.5 rounded-lg bg-gray-800 text-white border border-white/10 text-base" value={reportEnd} onChange={e => setReportEnd(e.target.value)} />
                         </div>
-                        {(reportMarket !== 'all' || reportEmployee !== 'all' || reportItem !== 'all') && (
+                        {(reportMarket.length > 0 || reportEmployee.length > 0 || reportItem.length > 0) && (
                             <div className="flex flex-wrap items-center gap-2 mb-4">
-                                {reportMarket !== 'all' && (
+                                {reportMarket.length > 0 && (
                                     <span className="bg-blue-500/20 text-blue-300 text-xs px-2.5 py-1 rounded-xl border border-blue-500/30 font-bold">
-                                        الفرع: {reportMarket}
+                                        الفرع: {reportMarket.join('، ')}
                                     </span>
                                 )}
-                                {reportEmployee !== 'all' && (
+                                {reportEmployee.length > 0 && (
                                     <span className="bg-purple-500/20 text-purple-300 text-xs px-2.5 py-1 rounded-xl border border-purple-500/30 font-bold">
-                                        الموظف: {reportEmployee}
+                                        الموظف: {reportEmployee.join('، ')}
                                     </span>
                                 )}
-                                {reportItem !== 'all' && (
+                                {reportItem.length > 0 && (
                                     <span className="bg-emerald-500/20 text-emerald-300 text-xs px-2.5 py-1 rounded-xl border border-emerald-500/30 font-bold">
-                                        الصنف: {reportItem}
+                                        الصنف: {reportItem.join('، ')}
                                     </span>
                                 )}
                             </div>
@@ -5998,8 +6002,24 @@ const normalizeName = (name: string) => {
                   <div className="space-y-4">
                     <div><label className="block text-xs font-bold mb-1 opacity-60 text-white">تاريخ البداية</label><input type="date" className="w-full p-3 rounded-xl bg-gray-800 text-white border border-white/10" value={exportStart} onChange={e => setExportStart(e.target.value)} /></div>
                     <div><label className="block text-xs font-bold mb-1 opacity-60 text-white">تاريخ النهاية</label><input type="date" className="w-full p-3 rounded-xl bg-gray-800 text-white border border-white/10" value={exportEnd} onChange={e => setExportEnd(e.target.value)} /></div>
-                    <div><label className="block text-xs font-bold mb-1 opacity-60 text-white">الماركت (اختياري)</label><select className="w-full p-3 rounded-xl bg-gray-800 text-white border border-white/10" value={exportMarket} onChange={e => setExportMarket(e.target.value)}><option value="">كل الماركتات</option>{allAvailableFilterMarkets.map(m => <option key={m} value={m}>{m}</option>)}</select></div>
-                    <div><label className="block text-xs font-bold mb-1 opacity-60 text-white">الموظف (اختياري)</label><select className="w-full p-3 rounded-xl bg-gray-800 text-white border border-white/10" value={exportEmployee} onChange={e => setExportEmployee(e.target.value)}><option value="">كل الموظفين</option>{Array.from(new Set(sales.map(s => s.employeeName || s.username || "System"))).filter(Boolean).map(name => <option key={name} value={name}>{name}</option>)}</select></div>
+                    <div>
+                      <label className="block text-xs font-bold mb-1 opacity-60 text-white">الماركت (اختياري)</label>
+                      <MultiSelectDropdown
+                        options={allAvailableFilterMarkets}
+                        selected={exportMarket}
+                        onChange={setExportMarket}
+                        allLabel="كل الماركتات"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-bold mb-1 opacity-60 text-white">الموظف (اختياري)</label>
+                      <MultiSelectDropdown
+                        options={Array.from(new Set(sales.map(s => s.employeeName || s.username || "System"))).filter(Boolean)}
+                        selected={exportEmployee}
+                        onChange={setExportEmployee}
+                        allLabel="كل الموظفين"
+                      />
+                    </div>
                     <button onClick={handleExportPeriod} className="w-full bg-blue-600 text-white font-bold py-4 rounded-xl shadow-xl transition active:scale-95">بدء التحميل (Excel)</button>
                   
                         </div>
@@ -6008,7 +6028,7 @@ const normalizeName = (name: string) => {
             )}
             {showCurrentTargetsModal && (
                 <div className="fixed top-0 left-0 w-full h-full z-[9999] bg-black/80 backdrop-blur-md flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
-                    <div className="bg-gray-900 border border-white/10 w-full max-w-2xl rounded-3xl p-3.5 sm:p-6 shadow-2xl flex flex-col max-h-[92vh] overflow-hidden">
+                    <div className="bg-gray-900 border border-white/10 w-full max-w-2xl rounded-3xl p-3.5 sm:p-6 shadow-2xl flex flex-col max-h-[92vh] overflow-visible">
                         <div className="flex justify-between items-center mb-3 sm:mb-6 shrink-0">
                             <h3 className="font-bold text-base sm:text-xl text-orange-400 flex items-center gap-2 truncate">
                                 <Target size={20} className="shrink-0"/> 
@@ -6020,12 +6040,12 @@ const normalizeName = (name: string) => {
                         </div>
                         
                         <div className="space-y-2 mb-3 shrink-0">
-                            {/* سطر واحد لاختيار: التارجت السابق + الشهر الحالي + تحديد اسم */}
-                            <div className="grid grid-cols-3 gap-1.5 sm:gap-2 items-end">
+                            {/* التارجت السابق + الشهر الحالي في سطر، وتحديد اسم بعرض كامل */}
+                            <div className="grid grid-cols-2 gap-2 items-end">
                                 <div className="min-w-0">
                                     <label className="block text-[9px] sm:text-[10px] font-black opacity-50 uppercase mb-0.5 sm:mb-1 text-white truncate">التارجت السابق</label>
                                     <select 
-                                        className="w-full p-2 sm:p-2.5 rounded-xl bg-gray-800 text-white border border-white/10 text-[10px] sm:text-xs font-bold outline-none truncate cursor-pointer"
+                                        className="w-full min-h-[44px] p-2 sm:p-2.5 rounded-xl bg-gray-800 text-white border border-white/10 text-base sm:text-xs font-bold outline-none truncate cursor-pointer"
                                         value={selectedTargetMonth === 'current' ? '' : selectedTargetMonth}
                                         onChange={(e) => {
                                             if (e.target.value) {
@@ -6044,29 +6064,25 @@ const normalizeName = (name: string) => {
                                     <label className="block text-[9px] sm:text-[10px] font-black opacity-0 uppercase mb-0.5 sm:mb-1 select-none">الشهر</label>
                                     <button 
                                         onClick={() => setSelectedTargetMonth('current')}
-                                        className={`w-full py-2 sm:py-2.5 px-1 sm:px-3 rounded-xl font-bold text-[10px] sm:text-xs flex items-center justify-center gap-1 transition h-[35px] sm:h-[40px] truncate cursor-pointer ${
+                                        className={`w-full min-h-[44px] py-2 sm:py-2.5 px-2 sm:px-3 rounded-xl font-bold text-xs flex items-center justify-center gap-1.5 transition truncate cursor-pointer ${
                                             selectedTargetMonth === 'current' 
                                                 ? 'bg-orange-600 text-white' 
                                                 : 'bg-gray-700 hover:bg-gray-600 text-white'
                                         }`}
                                     >
-                                        <Target size={13} className="shrink-0" />
+                                        <Target size={14} className="shrink-0" />
                                         <span className="truncate">الشهر الحالي</span>
                                     </button>
                                 </div>
 
-                                <div className="min-w-0">
+                                <div className="col-span-2 min-w-0">
                                     <label className="block text-[9px] sm:text-[10px] font-black opacity-50 uppercase mb-0.5 sm:mb-1 text-white truncate">تحديد اسم</label>
-                                    <select 
-                                        className="w-full p-2 sm:p-2.5 rounded-xl bg-gray-800 text-white border border-white/10 text-[10px] sm:text-xs font-bold outline-none truncate cursor-pointer"
-                                        value={targetPrintEmployee} 
-                                        onChange={e => setTargetPrintEmployee(e.target.value)}
-                                    >
-                                        <option value="">الكل</option>
-                                        {getDropdownEmployees().map(emp => (
-                                            <option key={emp.key} value={emp.key}>{emp.name}</option>
-                                        ))}
-                                    </select>
+                                    <MultiSelectDropdown
+                                        options={getDropdownEmployees().map(emp => ({ value: emp.key, label: emp.name }))}
+                                        selected={targetPrintEmployee}
+                                        onChange={setTargetPrintEmployee}
+                                        allLabel="الكل"
+                                    />
                                 </div>
                             </div>
 
@@ -6310,14 +6326,14 @@ const normalizeName = (name: string) => {
                 <div style={{ textAlign: 'center', marginBottom: '20px', paddingBottom: '16px', borderBottom: '2px solid rgba(255,255,255,0.1)' }}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '10px', marginBottom: '6px' }}>
                         <span style={{ fontSize: '26px' }}>🎯</span>
-                        <h2 style={{ fontSize: '24px', fontWeight: 900, color: '#60a5fa', margin: 0 }}>شركة سوفت روز للتجارة الحديثة</h2>
+                        <h2 style={{ fontSize: '24px', fontWeight: 900, color: '#60a5fa', margin: 0 }}>شركة سوفت روز انترناشيونال</h2>
                     </div>
                     <h3 style={{ fontSize: '18px', fontWeight: 800, color: '#f8fafc', margin: '4px 0 10px 0' }}>
                         {selectedTargetMonth === 'current' ? 'تقرير تارجت ومبيعات الشهر الحالي' : `تقرير أرشيف التارجت والمبيعات - شهر ${selectedTargetMonth}`}
                     </h3>
                     <div style={{ display: 'flex', justifyContent: 'center', alignItems: 'center', gap: '14px', fontSize: '12px', color: '#94a3b8' }}>
                         <span style={{ backgroundColor: 'rgba(255,255,255,0.06)', padding: '4px 12px', borderRadius: '8px', fontWeight: 'bold' }}>
-                            الفلتر: {targetPrintEmployee ? (getDropdownEmployees().find(e => e.key === targetPrintEmployee)?.name || targetPrintEmployee) : 'جميع الموظفين'}
+                            الفلتر: {targetPrintEmployee.length > 0 ? targetPrintEmployee.map(k => getDropdownEmployees().find(e => e.key === k)?.name || k).join('، ') : 'جميع الموظفين'}
                         </span>
                         <span style={{ backgroundColor: 'rgba(255,255,255,0.06)', padding: '4px 12px', borderRadius: '8px', fontWeight: 'bold' }}>
                             تاريخ الاستخراج: {new Date().toLocaleDateString('ar-EG')} - {new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}
@@ -6410,7 +6426,7 @@ const normalizeName = (name: string) => {
                     }}>
                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px' }}>
                             <span style={{ fontSize: '17px', fontWeight: 900, color: '#ffffff' }}>
-                                {targetPrintEmployee ? "الإجمالي المحقق للحساب المختار" : "الإجمالي العام لجميع الحسابات"}
+                                {targetPrintEmployee.length > 0 ? "الإجمالي المحقق للحسابات المختارة" : "الإجمالي العام لجميع الحسابات"}
                             </span>
                             <div style={{ display: 'flex', alignItems: 'center', gap: '8px', backgroundColor: 'rgba(0,0,0,0.35)', padding: '6px 14px', borderRadius: '12px' }}>
                                 <span style={{ fontSize: '12px', color: '#fdba74', fontWeight: 'bold' }}>متوسط نسبة التحقيق:</span>
@@ -6439,7 +6455,7 @@ const normalizeName = (name: string) => {
                 )}
 
                 <div style={{ textAlign: 'center', paddingTop: '10px', paddingBottom: '10px', fontSize: '11px', color: '#64748b', fontWeight: 'bold' }}>
-                    تم استخراج هذا التقرير آلياً بواسطة نظام سوفت روز للتجارة الحديثة
+                    تم استخراج هذا التقرير آلياً بواسطة شركة سوفت روز انترناشيونال
                 </div>
             </div>
             )}
@@ -6447,7 +6463,7 @@ const normalizeName = (name: string) => {
             {/* Faqd Modal (تقرير الفقد) */}
             {showFaqdModal && (
                 <div className="fixed inset-0 z-[9999] bg-black/80 backdrop-blur-md flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
-                    <div className="bg-gray-900 border border-white/20 w-full max-w-2xl rounded-3xl p-4 sm:p-6 shadow-2xl animate-in zoom-in-95 flex flex-col max-h-[92vh] my-auto overflow-hidden">
+                    <div className="bg-gray-900 border border-white/20 w-full max-w-2xl rounded-3xl p-4 sm:p-6 shadow-2xl animate-in zoom-in-95 flex flex-col max-h-[92vh] my-auto overflow-visible">
                         {/* Header */}
                         <div className="flex justify-between items-center pb-3 border-b border-white/10 shrink-0">
                             <div className="flex items-center gap-2 min-w-0">
@@ -6475,18 +6491,12 @@ const normalizeName = (name: string) => {
                                     <UserIcon size={14} className="text-blue-400 shrink-0" />
                                     <span>اسم الموظف المستعلم عنه:</span>
                                 </label>
-                                <select 
-                                    className="w-full p-2.5 sm:p-3 rounded-xl bg-gray-800 text-white border border-white/10 text-xs sm:text-sm font-bold outline-none focus:border-blue-500 cursor-pointer"
-                                    value={faqdSelectedEmployee} 
-                                    onChange={e => {
-                                        setFaqdSelectedEmployee(e.target.value);
-                                    }}
-                                >
-                                    <option value="">كل الأسماء</option>
-                                    {employeesWithSales.map(name => (
-                                        <option key={name} value={name}>{name}</option>
-                                    ))}
-                                </select>
+                                <MultiSelectDropdown
+                                    options={employeesWithSales}
+                                    selected={faqdSelectedEmployee}
+                                    onChange={setFaqdSelectedEmployee}
+                                    allLabel="كل الأسماء"
+                                />
                             </div>
 
                             {/* سطر واحد: من يوم و إلى يوم */}
@@ -6667,7 +6677,7 @@ const normalizeName = (name: string) => {
                                     <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#374151', marginTop: '4px' }}>تقرير الفقد - متابعة تسجيل المبيعات</div>
                                 </div>
                                 <div style={{ textAlign: 'left', fontSize: '12px', color: '#6b7280', lineHeight: '1.6' }}>
-                                    <div><strong>الموظف:</strong> {faqdSelectedEmployee || 'كل الأسماء'}</div>
+                                    <div><strong>الموظف:</strong> {faqdSelectedEmployee.length > 0 ? faqdSelectedEmployee.join('، ') : 'كل الأسماء'}</div>
                                     <div><strong>الفترة:</strong> من {faqdStartDate} إلى {faqdEndDate}</div>
                                     <div><strong>تاريخ الطباعة:</strong> {new Date().toLocaleDateString('ar-EG')} - {new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}</div>
                                     <div><strong>الصفحة:</strong> {pageIdx + 1} من {pagesOfFaqdResults.length}</div>
@@ -6806,7 +6816,7 @@ const normalizeName = (name: string) => {
                                         <div style={{ fontSize: '18px', fontWeight: 'bold', color: '#1f2937', marginTop: '4px' }}>{reportTitle}</div>
                                     </div>
                                     <div style={{ textAlign: 'left', fontSize: '12px', color: '#6b7280', lineHeight: '1.6' }}>
-                                        <div><strong>الموظف:</strong> {targetPrintEmployee || 'جميع الحسابات'}</div>
+                                        <div><strong>الموظف:</strong> {targetPrintEmployee.length > 0 ? targetPrintEmployee.map(k => getDropdownEmployees().find(e => e.key === k)?.name || k).join('، ') : 'جميع الحسابات'}</div>
                                         <div><strong>الشهر:</strong> {selectedTargetMonth === 'current' ? `${new Date().getFullYear()}-${String(new Date().getMonth() + 1).padStart(2, '0')}` : selectedTargetMonth}</div>
                                         <div><strong>تاريخ الطباعة:</strong> {new Date().toLocaleDateString('ar-EG')} - {new Date().toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' })}</div>
                                         <div><strong>الصفحة:</strong> {pageIdx + 1} من {pagesOfTargetResults.length}</div>
@@ -7805,7 +7815,7 @@ const normalizeName = (name: string) => {
                         <div>
                             <div style={{ borderBottom: '3px solid #0f172a', paddingBottom: '12px', marginBottom: '18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                                 <div>
-                                    <h1 style={{ fontSize: '22px', fontWeight: 900, margin: 0, color: '#0f172a' }}>شركة سوفت روز للتجارة الحديثة</h1>
+                                    <h1 style={{ fontSize: '22px', fontWeight: 900, margin: 0, color: '#0f172a' }}>شركة سوفت روز انترناشيونال</h1>
                                     <div style={{ fontSize: '15px', fontWeight: 700, color: '#059669', marginTop: '4px' }}>بيان الحافز الشهري المعتمد</div>
                                 </div>
                                 <div style={{ textAlign: 'left', fontSize: '12px', fontWeight: 700, background: '#f8fafc', padding: '8px 14px', borderRadius: '10px', border: '1px solid #cbd5e1' }}>
@@ -8222,7 +8232,7 @@ const normalizeName = (name: string) => {
                         <div>
                             <div style={{ borderBottom: '3px solid #0f172a', paddingBottom: '12px', marginBottom: '18px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                                 <div>
-                                    <h1 style={{ fontSize: '22px', fontWeight: 900, margin: 0, color: '#0f172a' }}>شركة سوفت روز للتجارة الحديثة</h1>
+                                    <h1 style={{ fontSize: '22px', fontWeight: 900, margin: 0, color: '#0f172a' }}>شركة سوفت روز انترناشيونال</h1>
                                     <div style={{ fontSize: '15px', fontWeight: 700, color: '#059669', marginTop: '4px' }}>بيان الحافز الشهري المعتمد - {batch.shortMonthName}</div>
                                 </div>
                                 <div style={{ textAlign: 'left', fontSize: '12px', fontWeight: 700, background: '#f8fafc', padding: '8px 14px', borderRadius: '10px', border: '1px solid #cbd5e1' }}>
@@ -8442,13 +8452,13 @@ const normalizeName = (name: string) => {
                                     }}>
                                         <div style={{ textAlign: 'right' }}>
                                             <div style={{ fontSize: '23px', fontWeight: 900, color: '#1e3a8a', lineHeight: '1.3' }}>
-                                                شركة سوفت روز للتجارة الحديثة
+                                                شركة سوفت روز انترناشيونال
                                             </div>
                                             <div style={{ fontSize: '16px', fontWeight: 800, color: '#0f172a', marginTop: '3px' }}>
                                                 تقرير إجمالي مبيعات من فترة {formatIncentiveDateDMY(salesSummaryReportData.startIso)} إلى {formatIncentiveDateDMY(salesSummaryReportData.endIso)}
                                             </div>
                                             <div style={{ fontSize: '15px', fontWeight: 900, color: '#1e40af', marginTop: '4px' }}>
-                                                الموظف: {filterEmployee || 'كل الموظفين'} {filterMarket ? ` | الماركت: ${filterMarket}` : ''}
+                                                الموظف: {filterEmployee.length > 0 ? filterEmployee.join('، ') : 'كل الموظفين'} {filterMarket.length > 0 ? ` | الماركت: ${filterMarket.join('، ')}` : ''}
                                             </div>
                                         </div>
                                         <div style={{
@@ -8628,13 +8638,13 @@ const normalizeName = (name: string) => {
                                             }}>
                                                 <div style={{ textAlign: 'right' }}>
                                                     <div style={{ fontSize: '22px', fontWeight: 900, color: '#1e3a8a' }}>
-                                                        شركة سوفت روز للتجارة الحديثة
+                                                        شركة سوفت روز انترناشيونال
                                                     </div>
                                                     <div style={{ fontSize: '16px', fontWeight: 800, color: '#0f172a', marginTop: '4px' }}>
                                                         تقرير مبيعات الأصناف التفصيلي
                                                     </div>
                                                     <div style={{ fontSize: '13.5px', fontWeight: 800, color: '#1d4ed8', marginTop: '4px' }}>
-                                                        الفترة: من {reportStart || 'البداية'} إلى {reportEnd || 'الآن'} | الفرع: {reportMarket === 'all' ? 'كل الماركتات' : reportMarket} | الموظف: {reportEmployee === 'all' ? 'كل الموظفين' : reportEmployee}
+                                                        الفترة: من {reportStart || 'البداية'} إلى {reportEnd || 'الآن'} | الفرع: {reportMarket.length === 0 ? 'كل الماركتات' : reportMarket.join('، ')} | الموظف: {reportEmployee.length === 0 ? 'كل الموظفين' : reportEmployee.join('، ')}
                                                     </div>
                                                 </div>
                                                 <div style={{
@@ -8759,7 +8769,7 @@ const normalizeName = (name: string) => {
                                         fontWeight: 700,
                                         color: '#64748b'
                                     }}>
-                                        <span>شركة سوفت روز للتجارة الحديثة — تقرير مبيعات الأصناف</span>
+                                        <span>شركة سوفت روز انترناشيونال — تقرير مبيعات الأصناف</span>
                                         <span>صفحة {pIdx + 1} من {chunks.length}</span>
                                     </div>
                                 </div>

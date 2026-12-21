@@ -8,6 +8,7 @@ import { exportToCSV } from '../utils';
 import { FileSpreadsheet, Trash2, Edit, Save, X, Calendar, User as UserIcon } from 'lucide-react';
 import { appAlert, appConfirm } from '../utils/dialog';
 import { useModalBodyLock } from '../utils/modalLock';
+import MultiSelectDropdown from './MultiSelectDropdown';
 
 interface Props {
     user: User;
@@ -17,7 +18,7 @@ interface Props {
 
 const InventoryLog: React.FC<Props> = ({ user, markets, theme }) => {
     const [logs, setLogs] = useState<InventoryRecord[]>([]);
-    const [selectedMarket, setSelectedMarket] = useState('');
+    const [selectedMarket, setSelectedMarket] = useState<string[]>([]);
     const [editingLog, setEditingLog] = useState<InventoryRecord | null>(null);
     const [visibleCount, setVisibleCount] = useState(30);
     const loadMoreRef = useRef<HTMLDivElement>(null);
@@ -39,7 +40,7 @@ const InventoryLog: React.FC<Props> = ({ user, markets, theme }) => {
         return () => unsub();
     }, [user]);
 
-    const filteredLogs = useMemo(() => (selectedMarket ? logs.filter(l => l.market === selectedMarket) : logs), [logs, selectedMarket]);
+    const filteredLogs = useMemo(() => (selectedMarket.length > 0 ? logs.filter(l => selectedMarket.includes(l.market)) : logs), [logs, selectedMarket]);
 
     useEffect(() => {
         setVisibleCount(30);
@@ -84,10 +85,14 @@ const InventoryLog: React.FC<Props> = ({ user, markets, theme }) => {
         <div className="space-y-6">
             <h2 className="text-2xl font-bold">سجل المخزون</h2>
             <div className="flex flex-col md:flex-row gap-4 bg-gray-800 p-5 rounded-3xl border border-white/10">
-                <select className="flex-1 p-3 rounded-xl bg-gray-700 text-white" value={selectedMarket} onChange={e => setSelectedMarket(e.target.value)}>
-                    <option value="">كل الماركتات</option>
-                    {markets.map(m => <option key={m} value={m}>{m}</option>)}
-                </select>
+                <MultiSelectDropdown
+                    options={markets}
+                    selected={selectedMarket}
+                    onChange={setSelectedMarket}
+                    allLabel="كل الماركتات"
+                    className="flex-1"
+                    buttonClassName="w-full min-h-[44px] p-3 rounded-xl bg-gray-700 text-white border border-white/10 font-bold text-base sm:text-sm flex items-center justify-between gap-2 cursor-pointer"
+                />
                 <button onClick={() => exportToCSV(filteredLogs.flatMap(l => (l.items || []).map(i => ({ تاريخ: l.date, ماركت: l.market, صنف: i.name, كمية: i.qty }))), 'Inventory_Log')} className="bg-green-600 text-white px-8 py-3 rounded-xl font-bold flex items-center justify-center gap-2 shadow-lg">
                     <FileSpreadsheet size={18} /> تصدير التقرير
                 </button>

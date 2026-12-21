@@ -19,6 +19,7 @@ import {
   formatDurationArabic,
   recordActivityAction
 } from '../utils/activityLogger';
+import MultiSelectDropdown from './MultiSelectDropdown';
 
 interface Props {
     user: User;
@@ -43,7 +44,8 @@ const Settings: React.FC<Props> = ({ user, settings, markets, theme, setTheme })
             showInventoryReg: false,
             showCompetitorReports: false,
             showDailySales: true,
-            showCompetitorPrices: true
+            showCompetitorPrices: true,
+            showUpdates: true
         }
     });
     
@@ -76,7 +78,7 @@ const Settings: React.FC<Props> = ({ user, settings, markets, theme, setTheme })
     const [showConnectedAccountsModal, setShowConnectedAccountsModal] = useState(false);
     const [activityMonths, setActivityMonths] = useState<string[]>(() => [getCurrentMonthKey()]);
     const [selectedActivityMonth, setSelectedActivityMonth] = useState<string>(() => getCurrentMonthKey());
-    const [selectedActivityUserFilter, setSelectedActivityUserFilter] = useState<string>('all');
+    const [selectedActivityUserFilter, setSelectedActivityUserFilter] = useState<string[]>([]);
     const [activitySessions, setActivitySessions] = useState<UserActivitySession[]>([]);
     const [loadingActivityLogs, setLoadingActivityLogs] = useState(false);
     const [statusMap, setStatusMap] = useState<Record<string, any>>({});
@@ -335,7 +337,8 @@ const Settings: React.FC<Props> = ({ user, settings, markets, theme, setTheme })
                 showInventoryReg: false,
                 showCompetitorReports: false,
                 showDailySales: true,
-                showCompetitorPrices: true
+                showCompetitorPrices: true,
+                showUpdates: true
             }
         });
     };
@@ -373,6 +376,7 @@ const Settings: React.FC<Props> = ({ user, settings, markets, theme, setTheme })
             showAttendance: true,
             showBranchNumbers: true,
             showEmployees: false,
+            showUpdates: true,
             showSettings: false
         };
         if (permModal.key === 'admin_root' || permModal.role === 'admin') {
@@ -655,6 +659,7 @@ const Settings: React.FC<Props> = ({ user, settings, markets, theme, setTheme })
         { key: 'showAttendance', label: 'الحضور والانصراف' },
         { key: 'showBranchNumbers', label: 'أرقام الفروع' },
         { key: 'showEmployees', label: 'الموظفين' },
+        { key: 'showUpdates', label: 'التحديثات' },
         { key: 'showSettings', label: 'الإعدادات' },
     ];
 
@@ -673,6 +678,7 @@ const Settings: React.FC<Props> = ({ user, settings, markets, theme, setTheme })
             showAttendance: true,
             showBranchNumbers: true,
             showEmployees: false,
+            showUpdates: true,
             showSettings: false,
             ...(permModal.permissions || {})
         };
@@ -903,6 +909,7 @@ const Settings: React.FC<Props> = ({ user, settings, markets, theme, setTheme })
                 showAttendance: true,
                 showBranchNumbers: true,
                 showEmployees: true,
+                showUpdates: true,
                 showSettings: true
             },
             bottomBarOrder: localSettings.adminBottomBarOrder,
@@ -1628,7 +1635,9 @@ const Settings: React.FC<Props> = ({ user, settings, markets, theme, setTheme })
 
                                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                                         {ALL_SIDE_TABS.map(item => {
-                                            const isEnabled = !!(permModal.permissions as any)?.[item.key];
+                                            const isEnabled = item.key === 'showUpdates'
+                                                ? (permModal.permissions as any)?.showUpdates !== false
+                                                : !!(permModal.permissions as any)?.[item.key];
                                             return (
                                                 <button 
                                                     key={item.key} 
@@ -1813,9 +1822,9 @@ const Settings: React.FC<Props> = ({ user, settings, markets, theme, setTheme })
                 });
                 const uniqueAccountFilters = Array.from(accountFilterMap.entries());
 
-                const userFilteredSessions = selectedActivityUserFilter === 'all'
+                const userFilteredSessions = selectedActivityUserFilter.length === 0
                     ? activitySessions
-                    : activitySessions.filter(s => s.username === selectedActivityUserFilter);
+                    : activitySessions.filter(s => selectedActivityUserFilter.includes(s.username));
 
                 const renderSessionCard = (sess: UserActivitySession) => {
                     const actionsList = Array.isArray(sess.actions) ? sess.actions : [];
@@ -1891,7 +1900,7 @@ const Settings: React.FC<Props> = ({ user, settings, markets, theme, setTheme })
 
                 return (
                     <div className="fixed inset-0 z-[9999] bg-black/85 backdrop-blur-md flex items-center justify-center p-2 sm:p-4 overflow-y-auto overflow-x-hidden">
-                        <div className="bg-gray-900 border border-blue-500/40 shadow-[0_0_30px_rgba(59,130,246,0.3)] w-full max-w-4xl rounded-3xl p-3.5 sm:p-6 text-white flex flex-col max-h-[92vh] my-auto overflow-hidden text-right animate-in zoom-in-95">
+                        <div className="bg-gray-900 border border-blue-500/40 shadow-[0_0_30px_rgba(59,130,246,0.3)] w-full max-w-4xl rounded-3xl p-3.5 sm:p-6 text-white flex flex-col max-h-[92vh] my-auto text-right animate-in zoom-in-95">
                             <div className="flex items-center justify-between gap-2 pb-3 border-b border-white/10 shrink-0">
                                 <div className="flex items-center gap-2 min-w-0">
                                     <History className="text-blue-400 shrink-0" size={22} />
@@ -1938,16 +1947,13 @@ const Settings: React.FC<Props> = ({ user, settings, markets, theme, setTheme })
                                 </div>
                                 <div className="min-w-0">
                                     <label className="block text-[11px] font-bold text-gray-400 mb-1 truncate">الحساب / الموظف</label>
-                                    <select
-                                        value={selectedActivityUserFilter}
-                                        onChange={(e) => setSelectedActivityUserFilter(e.target.value)}
-                                        className="w-full min-h-[44px] p-2.5 rounded-xl bg-gray-800 text-white border border-white/15 text-base sm:text-sm font-bold outline-none cursor-pointer"
-                                    >
-                                        <option key="__all__" value="all">جميع الحسابات ({userFilteredSessions.length})</option>
-                                        {uniqueAccountFilters.map(([uname, label]) => (
-                                            <option key={`acct_${uname}`} value={uname}>{label}</option>
-                                        ))}
-                                    </select>
+                                    <MultiSelectDropdown
+                                        options={uniqueAccountFilters.map(([uname, label]) => ({ value: uname, label }))}
+                                        selected={selectedActivityUserFilter}
+                                        onChange={setSelectedActivityUserFilter}
+                                        allLabel={`جميع الحسابات (${userFilteredSessions.length})`}
+                                        buttonClassName="w-full min-h-[44px] p-2.5 rounded-xl bg-gray-800 text-white border border-white/15 text-base sm:text-sm font-bold outline-none cursor-pointer flex items-center justify-between gap-2"
+                                    />
                                 </div>
                             </div>
 

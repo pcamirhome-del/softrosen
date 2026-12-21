@@ -21,6 +21,7 @@ import { exportToCSV, exportToExcel } from '../utils';
 import { exportHtmlReportToPdf, setPdfProgress } from '../utils/pdfExport';
 import { useModalBodyLock } from '../utils/modalLock';
 import { appAlert, appConfirm } from '../utils/dialog';
+import MultiSelectDropdown from './MultiSelectDropdown';
 
 interface Props {
     user: User;
@@ -410,7 +411,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         }
     }, [openAddLeaveTrigger]);
     const [showHistoryDetailsModal, setShowHistoryDetailsModal] = useState(false);
-    const [historyFilterType, setHistoryFilterType] = useState<string>('all');
+    const [historyFilterType, setHistoryFilterType] = useState<string[]>([]);
     const [showExportModal, setShowExportModal] = useState(false);
     const [showEditBalanceModal, setShowEditBalanceModal] = useState<LeaveBalance | null>(null);
     const [editingRecord, setEditingRecord] = useState<(LeaveRecord & { id: string }) | null>(null);
@@ -420,7 +421,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
     const [editLabel, setEditLabel] = useState('');
     const [editDeductSource, setEditDeductSource] = useState<'annual' | 'casual'>('annual');
     
-    const [selectedEmployeeForExport, setSelectedEmployeeForExport] = useState<string>('all');
+    const [selectedEmployeeForExport, setSelectedEmployeeForExport] = useState<string[]>([]);
     const [exportStartDate, setExportStartDate] = useState<string>('');
     const [exportEndDate, setExportEndDate] = useState<string>('');
     
@@ -456,7 +457,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
     const [isExportingRoutePDF, setIsExportingRoutePDF] = useState(false);
     const [routeExportTarget, setRouteExportTarget] = useState<string>('all');
     const routePrintContainerRef = useRef<HTMLDivElement>(null);
-    const [filterUser, setFilterUser] = useState<string>('all');
+    const [filterUser, setFilterUser] = useState<string[]>([]);
 
     // جدول سير الموظفين الأسبوعي
     const [showScheduleModal, setShowScheduleModal] = useState(false);
@@ -1454,8 +1455,8 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         const weekdaysArabic = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
         
         let usersToExport = usersList.filter(u => !u.isArchived);
-        if (selectedEmployeeForExport !== 'all') {
-            usersToExport = usersList.filter(u => u.key === selectedEmployeeForExport);
+        if (selectedEmployeeForExport.length > 0) {
+            usersToExport = usersToExport.filter(u => u.key && selectedEmployeeForExport.includes(u.key));
         }
 
         if(usersToExport.length === 0) return appAlert("لا توجد بيانات تطابق الاختيارات المختارة");
@@ -1744,8 +1745,8 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         const weekdaysArabic = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
 
         let usersToExport = usersList.filter(u => !u.isArchived);
-        if (selectedEmployeeForExport !== 'all') {
-            usersToExport = usersList.filter(u => u.key === selectedEmployeeForExport);
+        if (selectedEmployeeForExport.length > 0) {
+            usersToExport = usersToExport.filter(u => u.key && selectedEmployeeForExport.includes(u.key));
         }
         if (usersToExport.length === 0) return appAlert("لا توجد بيانات تطابق الاختيارات المختارة");
 
@@ -1996,24 +1997,28 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
         setIsExportingCustomReportPDF(true);
         setPdfProgress(true, 'جاري تجهيز التقرير المخصص...', 25);
         try {
-            const singleName = selectedEmployeeForExport === 'all'
+            const singleName = selectedEmployeeForExport.length === 0
                 ? 'جميع_الموظفين'
-                : (usersToExport[0]?.name || 'الموظف').replace(/\s+/g, '_');
+                : selectedEmployeeForExport.length === 1
+                ? (usersToExport[0]?.name || 'الموظف').replace(/\s+/g, '_')
+                : `الموظفين_المحددين_${selectedEmployeeForExport.length}`;
 
             await exportHtmlReportToPdf({
                 filename: `تقرير_${singleName}.pdf`,
                 orientation: 'p',
+                compactMargins: true,
                 reportLabel: 'تقرير الحضور والإجازات المخصص',
                 sections: employeeSections.map((section) => ({
                     title: section.headerTitle,
                     subtitle: `الفترة: من ${formatToDDMMYYYY(exportStartDate)} إلى ${formatToDDMMYYYY(exportEndDate)}`,
                     compactHeader: true,
+                    fillPage: true,
                     headerBg: '#1e293b',
                     accentColor: '#1e293b',
                     headRows: [['اليوم', 'التاريخ', 'الحضور', 'الانصراف', 'الملاحظات']],
                     columnWidths: ['15%', '17%', '15%', '15%', '38%'],
-                    tableFontSize: '11px',
-                    cellPadding: '5px 6px',
+                    tableFontSize: '12.5px',
+                    cellPadding: '4px 6px',
                     bodyRows: section.rows.map((row) => {
                         let rowBg = '#ffffff';
                         if (row.rowType === 'weekly') rowBg = '#e5e7eb';
@@ -2048,7 +2053,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
 
     const displayedUsers = useMemo(() => (
         user.role === 'admin' 
-            ? (viewArchived ? archivedUsersList : activeUsersList).filter(u => filterUser === 'all' || u.key === filterUser)
+            ? (viewArchived ? archivedUsersList : activeUsersList).filter(u => filterUser.length === 0 || (u.key && filterUser.includes(u.key)))
             : activeUsersList.filter(u => u.name === user.name)
     ), [user.role, user.name, viewArchived, archivedUsersList, activeUsersList, filterUser]);
 
@@ -3490,16 +3495,16 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                 </div>
                 {user.role === 'admin' && (
                     <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full lg:w-auto shrink-0">
-                        <select 
-                            value={filterUser}
-                            onChange={(e) => setFilterUser(e.target.value)}
-                            className="w-full sm:w-auto bg-gray-800 text-white px-3 sm:px-4 py-2 sm:py-2.5 rounded-xl sm:rounded-2xl text-xs sm:text-sm font-bold border border-white/10 shadow-xl outline-none"
-                        >
-                            <option value="all">الكل (عرض جميع الموظفين)</option>
-                            {(viewArchived ? archivedUsersList : activeUsersList).map(u => (
-                                <option key={u.key} value={u.key}>{u.name}</option>
-                            ))}
-                        </select>
+                        <MultiSelectDropdown
+                            options={(viewArchived ? archivedUsersList : activeUsersList)
+                                .filter(u => Boolean(u.key))
+                                .map(u => ({ value: u.key!, label: u.name }))}
+                            selected={filterUser}
+                            onChange={setFilterUser}
+                            allLabel="الكل (عرض جميع الموظفين)"
+                            className="w-full sm:w-56"
+                            buttonClassName="w-full min-h-[44px] bg-gray-800 text-white px-3 sm:px-4 py-2 rounded-xl sm:rounded-2xl text-base sm:text-sm font-bold border border-white/10 shadow-xl outline-none flex items-center justify-between gap-2 cursor-pointer"
+                        />
                         <div className="grid grid-cols-3 gap-1 sm:flex sm:items-center sm:gap-2 w-full sm:w-auto">
                             <button 
                                 onClick={() => setShowExportModal(true)} 
@@ -3694,7 +3699,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                 </div>
             )}
 
-            <div className={`grid grid-cols-1 ${(user.role === 'admin' && filterUser !== 'all') ? '' : 'xl:grid-cols-2'} gap-5 items-start`}>
+            <div className={`grid grid-cols-1 ${(user.role === 'admin' && filterUser.length === 1) ? '' : 'xl:grid-cols-2'} gap-5 items-start`}>
                 {displayedUsers.slice(0, visibleUsersCount).map(u => {
                     const balance = balances[u.key!] || {
                         userId: u.key!,
@@ -3725,7 +3730,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                             onStartEditRecord={handleStartEditRecord}
                             onDeleteRecord={handleDeleteRecord}
                             formatLeaveTitle={formatLeaveTitle}
-                            isFullWidthDesktop={user.role === 'admin' && filterUser !== 'all'}
+                            isFullWidthDesktop={user.role === 'admin' && filterUser.length === 1}
                         />
                     );
                 })}
@@ -3823,23 +3828,25 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                                     return s + d;
                                 }, 0);
 
-                            // تصفية السجلات حسب القائمة المنسدلة المختارة لحظياً
+                            // تصفية السجلات حسب القائمة المنسدلة المختارة لحظياً (تعدد الاختيارات)
                             const filteredRecords = userAllRecords.filter(r => {
-                                if (historyFilterType === 'all') return true;
-                                if (historyFilterType === 'annual') return r.type === 'annual' || (r.deductedFromAnnual && r.deductedFromAnnual > 0);
-                                if (historyFilterType === 'casual') return r.type === 'casual' || (r.deductedFromCasual && r.deductedFromCasual > 0);
-                                if (historyFilterType === 'sick') return r.type === 'sick';
-                                if (historyFilterType === 'summer') return r.type === 'summer';
-                                if (historyFilterType === 'unpaid') return r.type === 'unpaid' || (r.deductedFromUnpaid && r.deductedFromUnpaid > 0) || r.title?.includes('إذن') || r.title?.includes('أذن') || r.title?.includes('اذن');
-                                if (historyFilterType === 'penalty') return r.type === 'penalty';
-                                return true;
+                                if (historyFilterType.length === 0) return true;
+                                return historyFilterType.some(ft => {
+                                    if (ft === 'annual') return r.type === 'annual' || (r.deductedFromAnnual && r.deductedFromAnnual > 0);
+                                    if (ft === 'casual') return r.type === 'casual' || (r.deductedFromCasual && r.deductedFromCasual > 0);
+                                    if (ft === 'sick') return r.type === 'sick';
+                                    if (ft === 'summer') return r.type === 'summer';
+                                    if (ft === 'unpaid') return r.type === 'unpaid' || (r.deductedFromUnpaid && r.deductedFromUnpaid > 0) || r.title?.includes('إذن') || r.title?.includes('أذن') || r.title?.includes('اذن');
+                                    if (ft === 'penalty') return r.type === 'penalty';
+                                    return false;
+                                });
                             });
 
                             const selectedFilteredDays = filteredRecords.reduce((s, r) => {
                                 let d = Number(r.days) || 1;
-                                if (historyFilterType === 'annual' && r.deductedFromAnnual) d = r.deductedFromAnnual;
-                                else if (historyFilterType === 'casual' && r.deductedFromCasual) d = r.deductedFromCasual;
-                                else if (historyFilterType === 'unpaid' && r.deductedFromUnpaid) d = r.deductedFromUnpaid;
+                                if (historyFilterType.length === 1 && historyFilterType[0] === 'annual' && r.deductedFromAnnual) d = r.deductedFromAnnual;
+                                else if (historyFilterType.length === 1 && historyFilterType[0] === 'casual' && r.deductedFromCasual) d = r.deductedFromCasual;
+                                else if (historyFilterType.length === 1 && historyFilterType[0] === 'unpaid' && r.deductedFromUnpaid) d = r.deductedFromUnpaid;
                                 return s + d;
                             }, 0);
 
@@ -3871,23 +3878,25 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
 
                                     {/* شريط القائمة المنسدلة ومجموع الأيام الكلية */}
                                     <div className="bg-black/30 p-2 sm:p-2.5 rounded-2xl border border-white/5 flex flex-wrap items-center justify-between gap-2">
-                                        <div className="flex-1 min-w-[160px] max-w-[220px] sm:max-w-xs">
-                                            <select 
-                                                value={historyFilterType}
-                                                onChange={(e) => setHistoryFilterType(e.target.value)}
-                                                className="w-full bg-gray-800 text-white text-[11px] sm:text-xs font-bold py-1.5 px-2 rounded-xl border border-white/10 outline-none cursor-pointer"
-                                            >
-                                                <option value="all">إظهار الكل</option>
-                                                <option value="annual">إجازات السنوي</option>
-                                                <option value="casual">إجازات العارضة</option>
-                                                <option value="sick">إجازات مرضي</option>
-                                                <option value="summer">إجازات المصيف</option>
-                                                <option value="unpaid">غياب بإذن</option>
-                                                <option value="penalty">الجزاءات</option>
-                                            </select>
+                                        <div className="flex-1 min-w-[170px] max-w-[240px] sm:max-w-xs">
+                                            <MultiSelectDropdown
+                                                options={[
+                                                    { value: 'annual', label: 'إجازات السنوي' },
+                                                    { value: 'casual', label: 'إجازات العارضة' },
+                                                    { value: 'sick', label: 'إجازات مرضي' },
+                                                    { value: 'summer', label: 'إجازات المصيف' },
+                                                    { value: 'unpaid', label: 'غياب بإذن' },
+                                                    { value: 'penalty', label: 'الجزاءات' }
+                                                ]}
+                                                selected={historyFilterType}
+                                                onChange={setHistoryFilterType}
+                                                allLabel="إظهار الكل"
+                                                searchable={false}
+                                                buttonClassName="w-full min-h-[40px] bg-gray-800 text-white text-base sm:text-xs font-bold py-1.5 px-2.5 rounded-xl border border-white/10 outline-none cursor-pointer flex items-center justify-between gap-2"
+                                            />
                                         </div>
                                         <div className="flex items-center gap-2">
-                                            {historyFilterType !== 'all' && (
+                                            {historyFilterType.length > 0 && (
                                                 <div className="text-[10px] sm:text-xs font-bold text-cyan-400 whitespace-nowrap shrink-0">
                                                     الأيام المختارة: <span className="font-black text-xs sm:text-sm text-white bg-cyan-500/20 px-2 py-0.5 rounded-lg border border-cyan-500/30">{selectedFilteredDays} يوم</span>
                                                 </div>
@@ -3979,16 +3988,16 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                         <div className="space-y-4">
                             <div>
                                 <label className="block text-xs font-bold mb-2 opacity-60 text-white uppercase tracking-widest">اختر الموظف</label>
-                                <select 
-                                    className="w-full p-4 rounded-2xl bg-[#808080] text-white border border-white/10 font-bold outline-none"
-                                    value={selectedEmployeeForExport}
-                                    onChange={(e) => setSelectedEmployeeForExport(e.target.value)}
-                                >
-                                    <option value="all">طباعة الكل (تقرير شامل)</option>
-                                    {activeUsersList.map(u => (
-                                        <option key={u.key} value={u.key}>{u.name}</option>
-                                    ))}
-                                </select>
+                                <MultiSelectDropdown
+                                    options={activeUsersList
+                                        .filter(u => Boolean(u.key))
+                                        .map(u => ({ value: u.key!, label: u.name }))}
+                                    selected={selectedEmployeeForExport}
+                                    onChange={setSelectedEmployeeForExport}
+                                    allLabel="طباعة الكل (تقرير شامل)"
+                                    selectAllLabel="تحديد الكل"
+                                    buttonClassName="w-full min-h-[48px] p-3.5 rounded-2xl bg-[#808080] text-white border border-white/10 font-bold text-base outline-none flex items-center justify-between gap-2 cursor-pointer"
+                                />
                             </div>
 
                             <div className="grid grid-cols-2 gap-4">
@@ -4018,7 +4027,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                                     className="w-full bg-blue-600 hover:bg-blue-700 text-white py-3.5 px-3 rounded-2xl font-bold flex items-center justify-center gap-2 transition shadow-xl active:scale-95 text-xs sm:text-sm"
                                 >
                                     <Printer size={18} className="shrink-0"/> 
-                                    <span className="truncate">{selectedEmployeeForExport === 'all' ? 'تحميل التقرير الشامل' : 'طباعة إجازات'}</span>
+                                    <span className="truncate">{selectedEmployeeForExport.length === 0 ? 'تحميل التقرير الشامل' : selectedEmployeeForExport.length === 1 ? 'طباعة إجازات' : `طباعة (${selectedEmployeeForExport.length})`}</span>
                                 </button>
                                 <button 
                                     type="button"
@@ -5436,7 +5445,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                             <div className="border-b-2 border-indigo-700 pb-2 mb-2 flex justify-between items-center shrink-0">
                                 <div className="flex items-center gap-3">
                                     <div className="bg-indigo-700 text-white font-black text-sm px-3 py-1 rounded-lg">
-                                        شركة سوفت روز للتجارة الحديثة
+                                        شركة سوفت روز انترناشيونال
                                     </div>
                                     <h2 className="text-base font-extrabold text-gray-900">
                                         جدول خطوط السير والفروع المسجلة

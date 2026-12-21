@@ -11,6 +11,7 @@ import {
 import { useModalBodyLock } from '../utils/modalLock';
 import { appAlert, appConfirm } from '../utils/dialog';
 import { AttendanceRecordsModal } from './AttendanceRecordsModal';
+import MultiSelectDropdown from './MultiSelectDropdown';
 import { 
     Clock, AlertTriangle, LogIn, LogOut, Users, 
     CheckCircle2, Building2, Search, Calendar, 
@@ -185,8 +186,8 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
     const [loadOlderAttendance, setLoadOlderAttendance] = useState<boolean>(false);
     const autoAbsentProcessedRef = useRef<Set<string>>(new Set());
     const [usersList, setUsersList] = useState<User[]>([]);
-    const [searchQuery, setSearchQuery] = useState('');
-    const [selectedBranch, setSelectedBranch] = useState<string>('all');
+    const [searchQuery, setSearchQuery] = useState<string[]>([]);
+    const [selectedBranch, setSelectedBranch] = useState<string[]>([]);
     const [actionMessage, setActionMessage] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
     const [isSubmitting, setIsSubmitting] = useState(false);
 
@@ -1753,7 +1754,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
         setIsExportingAttendancePDF(true);
         setPdfProgress(true, 'جاري تجهيز سجل الحضور اليومي...', 25);
         try {
-            const branchText = selectedBranch === 'all' ? 'جميع الفروع' : selectedBranch;
+            const branchText = selectedBranch.length === 0 ? 'جميع الفروع' : selectedBranch.join('، ');
             const bodyRows = filteredEmployees.map((emp, idx) => {
                 const statusLabel = emp.checkOutTime
                     ? 'انصرف'
@@ -1789,7 +1790,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
                 };
             });
 
-            const branchLabel = selectedBranch !== 'all' ? `_فرع_${selectedBranch}` : '';
+            const branchLabel = selectedBranch.length > 0 ? `_فرع_${selectedBranch.length === 1 ? selectedBranch[0] : `${selectedBranch.length}_فروع`}` : '';
             await exportHtmlReportToPdf({
                 filename: `سجل_الحضور_اليومي_${activeDayDate}${branchLabel}.pdf`,
                 orientation: 'p',
@@ -1945,17 +1946,17 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
 
     // Filter employees by search & branch
     const filteredEmployees = useMemo(() => {
-        const q = searchQuery.toLowerCase();
+        const selectedNamesLower = searchQuery.map(s => s.toLowerCase());
         return checkedInEmployees.filter((emp) => {
-            const empName = emp.name || emp.username || '';
-            const empUsername = emp.username || '';
-            const matchesSearch = !searchQuery.trim() || 
-                empName.toLowerCase().includes(q) ||
-                empUsername.toLowerCase().includes(q);
-            const matchesBranch = selectedBranch === 'all' || 
-                emp.branch === selectedBranch || 
-                (emp.assignedMarkets && emp.assignedMarkets.includes(selectedBranch)) ||
-                (emp.branchVisits && emp.branchVisits.some(v => v.branchName === selectedBranch));
+            const empName = (emp.name || emp.username || '').toLowerCase();
+            const empUsername = (emp.username || '').toLowerCase();
+            const matchesSearch = selectedNamesLower.length === 0 ||
+                selectedNamesLower.includes(empName) ||
+                selectedNamesLower.includes(empUsername);
+            const matchesBranch = selectedBranch.length === 0 ||
+                selectedBranch.includes(emp.branch || '') ||
+                (emp.assignedMarkets && emp.assignedMarkets.some(m => selectedBranch.includes(m))) ||
+                (emp.branchVisits && emp.branchVisits.some(v => selectedBranch.includes(v.branchName)));
             return matchesSearch && matchesBranch;
         });
     }, [checkedInEmployees, searchQuery, selectedBranch]);
@@ -2633,33 +2634,28 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
                         </div>
 
                         {/* 2. Branch Filter */}
-                        <select
-                            value={selectedBranch}
-                            onChange={e => setSelectedBranch(e.target.value)}
-                            className="bg-gray-800 text-white text-xs font-bold px-3 sm:px-4 py-2 sm:py-2.5 rounded-xl border border-white/10 outline-none cursor-pointer focus:border-blue-500 min-w-[110px]"
-                        >
-                            <option value="all">كل الفروع</option>
-                            {(user.role === 'admin' ? markets : employeeLocationBranches).map((m, idx) => (
-                                <option key={idx} value={m}>{m}</option>
-                            ))}
-                        </select>
+                        <div className="min-w-[160px] flex-1 sm:flex-initial">
+                            <MultiSelectDropdown
+                                options={user.role === 'admin' ? markets : employeeLocationBranches}
+                                selected={selectedBranch}
+                                onChange={setSelectedBranch}
+                                allLabel="كل الفروع"
+                            />
+                        </div>
 
                         {/* 3. Search Select Dropdown with Admin accounts hidden */}
-                        <div className="relative flex-1 min-w-[140px]">
-                            <select
-                                value={searchQuery}
-                                onChange={e => setSearchQuery(e.target.value)}
-                                className="w-full bg-gray-800 text-white text-xs font-bold px-3 py-2 sm:py-2.5 rounded-xl border border-white/10 outline-none focus:border-blue-500 transition cursor-pointer truncate"
-                            >
-                                <option value="">كل الموظفين (بحث بالاسم)</option>
-                                {usersList
+                        <div className="relative flex-1 min-w-[180px]">
+                            <MultiSelectDropdown
+                                options={usersList
                                     .filter(u => u.role !== 'admin' && !u.isArchived && !isEmployeeHidden(u))
-                                    .map(u => (
-                                        <option key={u.key || u.username} value={u.name || u.username}>
-                                            {u.name || u.username}
-                                        </option>
-                                    ))}
-                            </select>
+                                    .map(u => ({
+                                        value: u.name || u.username,
+                                        label: u.name || u.username,
+                                    }))}
+                                selected={searchQuery}
+                                onChange={setSearchQuery}
+                                allLabel="كل الموظفين"
+                            />
                         </div>
 
                         {/* 4. زر تحميل السجلات الأقدم */}
@@ -2923,7 +2919,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
                         </h2>
                         <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', color: '#4b5563', marginTop: '10px' }}>
                             <span><strong>التاريخ:</strong> {activeDayDate}</span>
-                            <span><strong>الفرع:</strong> {selectedBranch === 'all' ? 'جميع الفروع' : selectedBranch}</span>
+                            <span><strong>الفرع:</strong> {selectedBranch.length === 0 ? 'جميع الفروع' : selectedBranch.join('، ')}</span>
                             <span><strong>إجمالي الحضور:</strong> {filteredEmployees.length} موظف</span>
                             <span><strong>وقت التصدير:</strong> {new Date().toLocaleTimeString('ar-EG')}</span>
                         </div>

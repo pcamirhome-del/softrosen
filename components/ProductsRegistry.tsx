@@ -554,7 +554,7 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
                     ? `
                         <div style="border-bottom: 3px solid #1e3a8a; padding-bottom: 12px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center; gap: 16px;">
                             <div style="text-align: right;">
-                                <div style="font-size: 22px; font-weight: 900; color: #1e3a8a;">شركة سوفت روز للتجارة الحديثة</div>
+                                <div style="font-size: 22px; font-weight: 900; color: #1e3a8a;">شركة سوفت روز انترناشيونال</div>
                                 <div style="font-size: 16px; font-weight: 800; color: #0f172a; margin-top: 4px;">سجل المنتجات بالصور</div>
                                 <div style="font-size: 13px; font-weight: 700; color: #1d4ed8; margin-top: 3px;">إجمالي الأصناف: ${filteredItems.length}</div>
                             </div>
@@ -608,7 +608,7 @@ const ProductsRegistry: React.FC<ProductsRegistryProps> = ({ user, theme, produc
                             </table>
                         </div>
                         <div style="margin-top: 14px; padding-top: 8px; border-top: 1px solid #cbd5e1; display: flex; justify-content: space-between; align-items: center; font-size: 11px; font-weight: 700; color: #64748b;">
-                            <span>شركة سوفت روز للتجارة الحديثة — سجل المنتجات بالصور</span>
+                            <span>شركة سوفت روز انترناشيونال — سجل المنتجات بالصور</span>
                             <span>Developed by Amir Lamay</span>
                             <span>صفحة ${pIdx + 1} من ${totalPages}</span>
                         </div>

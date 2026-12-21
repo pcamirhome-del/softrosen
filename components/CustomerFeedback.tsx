@@ -15,6 +15,7 @@ import {
 } from '../utils/pdfExport';
 import { appAlert, appConfirm } from '../utils/dialog';
 import { useModalBodyLock } from '../utils/modalLock';
+import MultiSelectDropdown from './MultiSelectDropdown';
 
 interface Props {
     user: User;
@@ -59,8 +60,8 @@ export const CustomerFeedbackComponent: React.FC<Props> = React.memo(({ user, th
 
     // Filter state
     const [searchQuery, setSearchQuery] = useState('');
-    const [filterBranch, setFilterBranch] = useState('all');
-    const [filterType, setFilterType] = useState('all');
+    const [filterBranch, setFilterBranch] = useState<string[]>([]);
+    const [filterType, setFilterType] = useState<string[]>([]);
     const [visibleCount, setVisibleCount] = useState(30);
     const loadMoreRef = useRef<HTMLDivElement>(null);
 
@@ -312,8 +313,8 @@ export const CustomerFeedbackComponent: React.FC<Props> = React.memo(({ user, th
 
     // Filter feedbacks
     const filteredFeedbacks = useMemo(() => feedbacks.filter(f => {
-        const matchesBranch = filterBranch === 'all' || f.branchName === filterBranch;
-        const matchesType = filterType === 'all' || (f.opinionType || 'شكوى') === filterType;
+        const matchesBranch = filterBranch.length === 0 || filterBranch.includes(f.branchName);
+        const matchesType = filterType.length === 0 || filterType.includes(f.opinionType || 'شكوى');
         const q = searchQuery.toLowerCase();
         const matchesQuery = !searchQuery.trim() || 
             (f.customerName && f.customerName.toLowerCase().includes(q)) ||
@@ -394,30 +395,29 @@ export const CustomerFeedbackComponent: React.FC<Props> = React.memo(({ user, th
 
             {/* Filter and Selection bar (Admin Only) */}
             {user.role === 'admin' && (
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-gray-900/60 p-3.5 sm:p-4 rounded-2xl border border-white/5 overflow-hidden">
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-gray-900/60 p-3.5 sm:p-4 rounded-2xl border border-white/5 overflow-visible">
                     <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 sm:gap-3 flex-1 min-w-0">
                         {/* Branch filter and Opinion Type filter side-by-side in one line on mobile */}
-                        <div className="grid grid-cols-2 gap-2 w-full sm:w-auto shrink-0">
-                            <select
-                                value={filterBranch}
-                                onChange={e => setFilterBranch(e.target.value)}
-                                className="bg-gray-800 text-white text-xs font-bold px-2.5 sm:px-4 py-2.5 rounded-xl border border-white/10 outline-none cursor-pointer truncate"
-                            >
-                                <option value="all">كل الفروع ({branchesWithFeedback.length})</option>
-                                {branchesWithFeedback.map((m, idx) => (
-                                    <option key={idx} value={m}>{m}</option>
-                                ))}
-                            </select>
+                        <div className="grid grid-cols-2 gap-2 w-full sm:w-auto sm:min-w-[300px] shrink-0">
+                            <MultiSelectDropdown
+                                options={branchesWithFeedback}
+                                selected={filterBranch}
+                                onChange={setFilterBranch}
+                                allLabel={`كل الفروع (${branchesWithFeedback.length})`}
+                                buttonClassName="w-full min-h-[44px] bg-gray-800 text-white text-base sm:text-xs font-bold px-2.5 sm:px-3 py-2 rounded-xl border border-white/10 outline-none cursor-pointer flex items-center justify-between gap-2"
+                            />
 
-                            <select
-                                value={filterType}
-                                onChange={e => setFilterType(e.target.value)}
-                                className="bg-gray-800 text-white text-xs font-bold px-2.5 sm:px-4 py-2.5 rounded-xl border border-white/10 outline-none cursor-pointer truncate"
-                            >
-                                <option value="all">كل الأنواع</option>
-                                <option value="شكوى">الشكاوى</option>
-                                <option value="مقترح">المقترحات</option>
-                            </select>
+                            <MultiSelectDropdown
+                                options={[
+                                    { value: 'شكوى', label: 'الشكاوى' },
+                                    { value: 'مقترح', label: 'المقترحات' }
+                                ]}
+                                selected={filterType}
+                                onChange={setFilterType}
+                                allLabel="كل الأنواع"
+                                searchable={false}
+                                buttonClassName="w-full min-h-[44px] bg-gray-800 text-white text-base sm:text-xs font-bold px-2.5 sm:px-3 py-2 rounded-xl border border-white/10 outline-none cursor-pointer flex items-center justify-between gap-2"
+                            />
                         </div>
 
                         {/* Search Input */}
