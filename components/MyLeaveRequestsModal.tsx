@@ -1,0 +1,362 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { ref } from 'firebase/database';
+import { db } from '../firebase';
+import { onCachedValue } from '../firebaseCache';
+import { User, LeaveRequest } from '../types';
+import {
+    X,
+    CalendarCheck,
+    Clock,
+    Calendar,
+    FileText,
+    User as UserIcon
+} from 'lucide-react';
+import {
+    getSafeUserChatKey,
+    formatDayCountArabic,
+    formatDatesRangeSummary,
+    formatRequestStatusArabic,
+    normalizeArabicSimple
+} from '../utils/leaveAssistantUtils';
+import { useModalBodyLock } from '../utils/modalLock';
+
+interface MyLeaveRequestsModalProps {
+    isOpen: boolean;
+    onClose: () => void;
+    user: User;
+}
+
+type StatusFilter = 'all' | 'pending' | 'approved' | 'rejected';
+
+const formatDateTimeArabic = (ts?: number): string => {
+    if (!ts) return '';
+    try {
+        return new Date(ts).toLocaleString('ar-EG', {
+            year: 'numeric',
+            month: 'short',
+            day: 'numeric',
+            hour: '2-digit',
+            minute: '2-digit',
+            hour12: true
+        });
+    } catch {
+        return '';
+    }
+};
+
+const getLeaveTypeBadgeClass = (type: LeaveRequest['leaveType']): string => {
+    switch (type) {
+        case 'annual':
+            return 'bg-blue-500/20 text-blue-300 border-blue-400/40';
+        case 'casual':
+            return 'bg-cyan-500/20 text-cyan-300 border-cyan-400/40';
+        case 'exams':
+            return 'bg-purple-500/20 text-purple-300 border-purple-400/40';
+        case 'sick':
+            return 'bg-amber-500/20 text-amber-300 border-amber-400/40';
+        default:
+            return 'bg-slate-600/30 text-slate-200 border-slate-500/40';
+    }
+};
+
+const getStatusBadgeClass = (status: LeaveRequest['status']): string => {
+    if (status === 'approved') {
+        return 'bg-emerald-500/20 text-emerald-300 border-emerald-400/40';
+    }
+    if (status === 'rejected') {
+        return 'bg-red-500/20 text-red-300 border-red-400/40';
+    }
+    return 'bg-amber-500/20 text-amber-300 border-amber-400/40';
+};
+
+const MyLeaveRequestsModal: React.FC<MyLeaveRequestsModalProps> = ({ isOpen, onClose, user }) => {
+    const [allRequests, setAllRequests] = useState<LeaveRequest[]>([]);
+    const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
+
+    useModalBodyLock(isOpen);
+
+    useEffect(() => {
+        if (typeof window === 'undefined') return;
+        window.dispatchEvent(
+            new CustomEvent('softrose:leave-requests-modal', { detail: { open: isOpen } })
+        );
+        return () => {
+            if (isOpen) {
+                window.dispatchEvent(
+                    new CustomEvent('softrose:leave-requests-modal', { detail: { open: false } })
+                );
+            }
+        };
+    }, [isOpen]);
+
+    useEffect(() => {
+        if (!isOpen) return;
+        const reqsRef = ref(db, 'leave_requests');
+        const unsub = onCachedValue(reqsRef, 'leave_requests', (snapshot) => {
+            if (!snapshot.exists()) {
+                setAllRequests([]);
+                return;
+            }
+            const raw = snapshot.val() || {};
+            const list: LeaveRequest[] = Object.entries(raw)
+                .map(([k, v]: [string, any]) => ({
+                    ...v,
+                    id: v?.id || k
+                }))
+                .filter((r) => r && r.startDate)
+                .sort((a, b) => (Number(b.createdAt) || 0) - (Number(a.createdAt) || 0));
+            setAllRequests(list);
+        });
+        return () => unsub();
+    }, [isOpen]);
+
+    // Strict per-account isolation: show ONLY requests belonging to the logged-in user
+    const myRequests = useMemo(() => {
+        const mySafeKey = getSafeUserChatKey(user);
+        const myKey = user.key || '';
+        const myNormUsername = normalizeArabicSimple(user.username || '');
+
+        return allRequests.filter((r) => {
+            if (mySafeKey && r.userKey === mySafeKey) return true;
+            if (myKey && r.employeeId === myKey) return true;
+            if (myNormUsername && normalizeArabicSimple(r.username || '') === myNormUsername) return true;
+            return false;
+        });
+    }, [allRequests, user.key, user.username]);
+
+    const counts = useMemo(() => {
+        let pending = 0;
+        let approved = 0;
+        let rejected = 0;
+        for (const r of myRequests) {
+            if (r.status === 'approved') approved++;
+            else if (r.status === 'rejected') rejected++;
+            else pending++;
+        }
+        return {
+            all: myRequests.length,
+            pending,
+            approved,
+            rejected
+        };
+    }, [myRequests]);
+
+    const filteredRequests = useMemo(() => {
+        if (statusFilter === 'all') return myRequests;
+        return myRequests.filter((r) => r.status === statusFilter);
+    }, [myRequests, statusFilter]);
+
+    if (!isOpen) return null;
+
+    const filterTabs: { id: StatusFilter; label: string; count: number }[] = [
+        { id: 'all', label: 'الكل', count: counts.all },
+        { id: 'pending', label: 'معلّقة', count: counts.pending },
+        { id: 'approved', label: 'مقبولة', count: counts.approved },
+        { id: 'rejected', label: 'مرفوضة', count: counts.rejected }
+    ];
+
+    return createPortal(
+        <div
+            dir="rtl"
+            className="fixed inset-0 z-[10030] bg-black/75 flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto"
+            onClick={onClose}
+        >
+            <div
+                className="w-full max-w-3xl max-h-[88vh] flex flex-col rounded-2xl bg-slate-950 border border-blue-500/45 shadow-[0_15px_45px_rgba(0,0,0,0.8)] overflow-hidden"
+                onClick={(e) => e.stopPropagation()}
+            >
+                {/* الرأس */}
+                <div className="shrink-0 flex items-center justify-between gap-3 px-4 py-3.5 bg-gradient-to-r from-slate-900 to-blue-950 border-b border-blue-500/30">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-10 h-10 rounded-xl bg-blue-600/25 border border-cyan-400/40 flex items-center justify-center text-cyan-300 shrink-0">
+                            <CalendarCheck size={20} />
+                        </div>
+                        <div className="min-w-0">
+                            <h3 className="text-base sm:text-lg font-black text-white truncate">
+                                طلبات الإجازة
+                            </h3>
+                            <p className="text-[11px] font-bold text-cyan-300 truncate">
+                                خاصة بحساب: {user.name || user.username}
+                            </p>
+                        </div>
+                    </div>
+                    <button
+                        type="button"
+                        onClick={onClose}
+                        aria-label="إغلاق"
+                        className="min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center text-slate-300 hover:text-white hover:bg-white/10 transition cursor-pointer"
+                    >
+                        <X size={20} />
+                    </button>
+                </div>
+
+                {/* أزرار الفلترة مثل حساب الأدمن (الكل / معلّقة / مقبولة / مرفوضة) */}
+                <div className="shrink-0 px-3.5 sm:px-4 pt-3 pb-2 bg-slate-950 border-b border-white/10 space-y-2">
+                    <div className="grid grid-cols-4 gap-1.5">
+                        {filterTabs.map((tab) => {
+                            const isActive = statusFilter === tab.id;
+                            return (
+                                <button
+                                    key={tab.id}
+                                    type="button"
+                                    onClick={() => setStatusFilter(tab.id)}
+                                    className={`min-h-[44px] px-1.5 py-2 rounded-xl border font-bold text-[11px] sm:text-xs leading-tight break-words text-center transition active:scale-95 cursor-pointer flex flex-col sm:flex-row items-center justify-center gap-0.5 sm:gap-1.5 ${
+                                        isActive
+                                            ? 'bg-blue-600 text-white border-cyan-300/60 shadow-[0_0_15px_rgba(59,130,246,0.4)]'
+                                            : 'bg-slate-800/80 text-slate-300 border-white/10 hover:bg-slate-700/80 hover:text-white'
+                                    }`}
+                                >
+                                    <span>{tab.label}</span>
+                                    <span
+                                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-black ${
+                                            isActive
+                                                ? 'bg-white/20 text-white'
+                                                : tab.id === 'pending' && tab.count > 0
+                                                ? 'bg-amber-500 text-slate-950'
+                                                : tab.id === 'approved' && tab.count > 0
+                                                ? 'bg-emerald-600 text-white'
+                                                : tab.id === 'rejected' && tab.count > 0
+                                                ? 'bg-red-600 text-white'
+                                                : 'bg-slate-900/70 text-slate-300'
+                                        }`}
+                                    >
+                                        {tab.count}
+                                    </span>
+                                </button>
+                            );
+                        })}
+                    </div>
+                    {counts.pending > 0 && statusFilter === 'all' && (
+                        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-amber-500/15 border border-amber-400/35 text-amber-200 text-[11px] font-black">
+                            <Clock size={13} className="shrink-0" />
+                            <span>لديك {counts.pending} طلب معلّق بانتظار مراجعة الإدارة</span>
+                        </div>
+                    )}
+                </div>
+
+                {/* المحتوى */}
+                <div className="flex-1 overflow-y-auto overflow-x-hidden p-3.5 sm:p-4">
+                    {filteredRequests.length === 0 ? (
+                        <div className="rounded-2xl bg-slate-900/70 border border-white/10 p-8 text-center space-y-2">
+                            <FileText size={32} className="mx-auto text-slate-500" />
+                            <p className="text-sm font-bold text-slate-200">
+                                {myRequests.length === 0
+                                    ? 'لا توجد طلبات إجازة مرسلة باسمك حتى الآن.'
+                                    : 'لا توجد طلبات إجازة في هذا التصنيف حالياً.'}
+                            </p>
+                            {myRequests.length === 0 && (
+                                <p className="text-xs text-slate-400 font-bold">
+                                    يمكنك تقديم طلب جديد من زر &quot;مساعد الإجازات&quot;.
+                                </p>
+                            )}
+                        </div>
+                    ) : (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            {filteredRequests.map((req) => {
+                                const effectiveDeduction = req.actualDeduction || req.deduction;
+                                const datesText = formatDatesRangeSummary(req.dates || []);
+
+                                return (
+                                    <div
+                                        key={req.id}
+                                        className="rounded-2xl bg-slate-900/90 border border-blue-500/30 hover:border-cyan-400/45 transition p-3.5 flex flex-col gap-2.5 shadow-lg"
+                                    >
+                                        {/* الصف العلوي: الموظف + الحالة + النوع */}
+                                        <div className="flex items-start justify-between gap-2">
+                                            <div className="flex items-center gap-2 min-w-0">
+                                                <div className="w-9 h-9 rounded-xl bg-blue-600/20 border border-blue-400/30 flex items-center justify-center text-blue-300 shrink-0">
+                                                    <UserIcon size={16} />
+                                                </div>
+                                                <div className="min-w-0">
+                                                    <div className="text-sm font-black text-white truncate">
+                                                        {req.employeeName}
+                                                    </div>
+                                                    <div className="text-[11px] text-slate-400 font-bold truncate">
+                                                        @{req.username}
+                                                    </div>
+                                                </div>
+                                            </div>
+                                            <div className="flex flex-col items-end gap-1 shrink-0">
+                                                <span
+                                                    className={`px-2.5 py-1 rounded-full text-[11px] font-black border ${getStatusBadgeClass(
+                                                        req.status
+                                                    )}`}
+                                                >
+                                                    {formatRequestStatusArabic(req.status)}
+                                                </span>
+                                                <span
+                                                    className={`px-2 py-0.5 rounded-lg text-[11px] font-bold border ${getLeaveTypeBadgeClass(
+                                                        req.leaveType
+                                                    )}`}
+                                                >
+                                                    {req.leaveTypeLabel}
+                                                </span>
+                                            </div>
+                                        </div>
+
+                                        {/* تفاصيل الأيام والتواريخ وطريقة الخصم */}
+                                        <div className="rounded-xl bg-slate-950/75 border border-white/10 p-3 space-y-1.5 text-xs">
+                                            <div className="flex items-center gap-1.5 text-cyan-300 font-bold">
+                                                <Calendar size={14} className="shrink-0" />
+                                                <span>المدة: {formatDayCountArabic(req.days)}</span>
+                                            </div>
+                                            <div className="text-slate-200 font-bold leading-relaxed break-words">
+                                                التواريخ: {datesText || `${req.dayName} (${req.startDate})`}
+                                            </div>
+                                            <div
+                                                className={`font-bold leading-relaxed break-words ${
+                                                    effectiveDeduction?.fromUnpaid > 0
+                                                        ? 'text-amber-300'
+                                                        : effectiveDeduction?.isSickReview
+                                                        ? 'text-amber-200'
+                                                        : 'text-emerald-300'
+                                                }`}
+                                            >
+                                                طريقة الخصم{' '}
+                                                {req.status === 'approved' ? '(المعتمدة)' : '(المتوقعة)'}:{' '}
+                                                {effectiveDeduction?.summaryText || 'غير محدد'}
+                                            </div>
+                                            {req.status === 'rejected' && req.rejectionReason && (
+                                                <div className="text-red-300 font-bold pt-1 border-t border-white/10 break-words">
+                                                    سبب الرفض: {req.rejectionReason}
+                                                </div>
+                                            )}
+                                        </div>
+
+                                        {/* وقت التقديم والمراجعة */}
+                                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400 font-bold">
+                                            <span className="flex items-center gap-1">
+                                                <Clock size={12} />
+                                                تقديم: {formatDateTimeArabic(req.createdAt)}
+                                            </span>
+                                            {req.reviewedAt && (
+                                                <span>
+                                                    مراجعة: {req.reviewedBy || 'الإدارة'} ({formatDateTimeArabic(req.reviewedAt)})
+                                                </span>
+                                            )}
+                                        </div>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    )}
+                </div>
+
+                {/* التذييل */}
+                <div className="shrink-0 p-3 bg-slate-900 border-t border-white/10 flex justify-end">
+                    <button
+                        type="button"
+                        onClick={onClose}
+                        className="min-h-[44px] px-6 rounded-xl bg-slate-800 hover:bg-slate-700 border border-white/15 text-white text-sm font-bold cursor-pointer active:scale-95 transition"
+                    >
+                        إغلاق
+                    </button>
+                </div>
+            </div>
+        </div>,
+        document.body
+    );
+};
+
+export default React.memo(MyLeaveRequestsModal);

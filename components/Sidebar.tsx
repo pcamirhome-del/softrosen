@@ -6,7 +6,7 @@ import { ref, onValue, set } from "firebase/database";
 import { User, AppSettings } from '../types';
 import { 
     ShoppingCart, FileText, PackagePlus, ClipboardList, 
-    TrendingUp, BarChart2, Settings as SettingsIcon, CalendarOff,
+    TrendingUp, BarChart2, Settings as SettingsIcon, CalendarOff, CalendarCheck,
     Users, Circle, BookOpen, MessageSquareQuote, UserCheck,
     Move, Save, ChevronUp, ChevronDown, GripVertical, PhoneCall, X, Sparkles
 } from 'lucide-react';
@@ -22,6 +22,7 @@ interface SidebarProps {
     settings: AppSettings;
     onClose?: () => void;
     pendingDeviceRequestsCount?: number;
+    pendingLeaveRequestsCount?: number;
 }
 
 interface UserStatus {
@@ -66,7 +67,7 @@ const formatPresenceDuration = (sinceTs: number, nowTs: number, isOnline: boolea
     return isOnline ? 'متصل الآن' : 'منذ لحظات';
 };
 
-const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, containerClass, settings, onClose, pendingDeviceRequestsCount = 0 }) => {
+const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, containerClass, settings, onClose, pendingDeviceRequestsCount = 0, pendingLeaveRequestsCount = 0 }) => {
     const [statusMap, setStatusMap] = useState<Record<string, any>>({});
     const [registeredUsersMap, setRegisteredUsersMap] = useState<Record<string, User>>({});
     const [usersLoaded, setUsersLoaded] = useState<boolean>(false);
@@ -87,6 +88,7 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, co
         { id: 'productsRegistry', label: 'سجل المنتجات', icon: BookOpen, permissionKey: 'showProductsRegistry' },
         { id: 'customerFeedback', label: 'الشكاوي و المقترحات', icon: MessageSquareQuote, permissionKey: 'showCustomerFeedback' },
         { id: 'leaveBalance', label: 'رصيد الإجازات', icon: CalendarOff, permissionKey: 'showLeaveBalance' },
+        { id: 'leaveRequests', label: 'طلبات الإجازات', icon: CalendarCheck, permissionKey: 'showLeaveRequests' },
         { id: 'attendance', label: 'الحضور والانصراف', icon: UserCheck, permissionKey: 'showAttendance' },
         { id: 'branchNumbers', label: 'أرقام الفروع', icon: PhoneCall, permissionKey: 'showBranchNumbers' },
         { id: 'employees', label: 'الموظفين', icon: Users, permissionKey: 'showEmployees' },
@@ -216,15 +218,22 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, co
         if (!itemsOrder || itemsOrder.length === 0) {
             return defaultItems.map(i => i.id);
         }
-        if (itemsOrder.includes('updates')) {
-            return itemsOrder;
-        }
         const nextOrder = [...itemsOrder];
-        const settingsIdx = nextOrder.indexOf('settings');
-        if (settingsIdx !== -1) {
-            nextOrder.splice(settingsIdx, 0, 'updates');
-        } else {
-            nextOrder.push('updates');
+        if (!nextOrder.includes('leaveRequests')) {
+            const leaveIdx = nextOrder.indexOf('leaveBalance');
+            if (leaveIdx !== -1) {
+                nextOrder.splice(leaveIdx + 1, 0, 'leaveRequests');
+            } else {
+                nextOrder.push('leaveRequests');
+            }
+        }
+        if (!nextOrder.includes('updates')) {
+            const settingsIdx = nextOrder.indexOf('settings');
+            if (settingsIdx !== -1) {
+                nextOrder.splice(settingsIdx, 0, 'updates');
+            } else {
+                nextOrder.push('updates');
+            }
         }
         return nextOrder;
     }, [itemsOrder]);
@@ -238,6 +247,9 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, co
     }), [effectiveItemsOrder]);
 
     const menuItems = useMemo(() => sortedAllItems.filter(item => {
+        if (item.id === 'leaveRequests') {
+            return user.role === 'admin';
+        }
         if (user.role === 'admin') return true;
         const perms = (user.permissions || {}) as any;
         const pKey = item.permissionKey;
@@ -369,6 +381,14 @@ const Sidebar: React.FC<SidebarProps> = ({ currentView, setView, user, theme, co
                         >
                             <item.icon size={20} strokeWidth={2.5} className="shrink-0" />
                             <span className="text-sm truncate">{item.label}</span>
+                            {item.id === 'leaveRequests' && user.role === 'admin' && pendingLeaveRequestsCount > 0 && (
+                                <span
+                                    className="mr-auto px-2 py-0.5 text-[11px] font-black rounded-full bg-red-600 text-white shadow-[0_0_10px_rgba(239,68,68,0.85)] animate-pulse shrink-0"
+                                    title="طلبات إجازات معلقة"
+                                >
+                                    {pendingLeaveRequestsCount}
+                                </span>
+                            )}
                             {item.id === 'settings' && user.role === 'admin' && pendingDeviceRequestsCount > 0 && (
                                 <span
                                     className="mr-auto px-2 py-0.5 text-[11px] font-black rounded-full bg-red-600 text-white shadow-[0_0_10px_rgba(239,68,68,0.85)] animate-pulse shrink-0"

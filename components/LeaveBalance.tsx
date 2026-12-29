@@ -15,13 +15,14 @@ import {
     Trash2, Edit, CalendarPlus, X, Save, History, 
     ChevronRight, ChevronLeft, CheckCircle2, AlertCircle, Calendar as CalendarIcon,
     User as UserIcon, FileSpreadsheet, Printer, Archive, RotateCcw,
-    FileDown, Loader2, Sparkles, ChevronDown, ChevronUp, MapPin
+    FileDown, Loader2, Sparkles, ChevronDown, ChevronUp, MapPin, CalendarCheck
 } from 'lucide-react';
 import { exportToCSV, exportToExcel } from '../utils';
 import { exportHtmlReportToPdf, setPdfProgress } from '../utils/pdfExport';
 import { useModalBodyLock } from '../utils/modalLock';
 import { appAlert, appConfirm } from '../utils/dialog';
 import MultiSelectDropdown from './MultiSelectDropdown';
+import MyLeaveRequestsModal from './MyLeaveRequestsModal';
 
 interface Props {
     user: User;
@@ -500,6 +501,7 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
     // حالات الحافز للحسابات التي ليس لها تارجت بيع (في رصيد الإجازات والغياب)
     const [savedIncentiveBatches, setSavedIncentiveBatches] = useState<any[]>([]);
     const [showCoordIncentiveModal, setShowCoordIncentiveModal] = useState(false);
+    const [showMyLeaveRequestsModal, setShowMyLeaveRequestsModal] = useState(false);
     const [expandedCoordYear, setExpandedCoordYear] = useState<number | null>(null);
     const [expandedCoordMonthKey, setExpandedCoordMonthKey] = useState<string | null>(null);
     const [adminPreviewCoordEmp, setAdminPreviewCoordEmp] = useState<string>('all');
@@ -3451,47 +3453,54 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                         <History className="text-blue-500 shrink-0" />
                         <span>رصيد الإجازات والغياب</span>
                     </h2>
-                    {((user.role === 'admin' && coordIncentiveEmployeeNames.length > 0) || myCoordIncentiveRecords.length > 0 || myRegisteredRouteBranches.length > 0 || hasMyRouteSchedule) && (
-                        <div className="flex flex-wrap md:flex-nowrap items-center gap-2 w-full md:w-auto shrink-0">
-                            {((user.role === 'admin' && coordIncentiveEmployeeNames.length > 0) || myCoordIncentiveRecords.length > 0) && (
-                                <button
-                                    type="button"
-                                    onClick={() => {
-                                        setExpandedCoordYear(null);
-                                        setExpandedCoordMonthKey(null);
-                                        setShowCoordIncentiveModal(true);
-                                    }}
-                                    className="bg-gradient-to-r from-amber-500 to-yellow-600 hover:from-amber-400 hover:to-yellow-500 text-gray-950 font-black px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm shadow-lg transition active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
-                                    title="عرض الحافز الشهري"
-                                >
-                                    <Sparkles size={14} className="shrink-0" />
-                                    <span>الحافز</span>
-                                </button>
-                            )}
-                            {myRegisteredRouteBranches.length > 0 && (
-                                <button
-                                    type="button"
-                                    onClick={() => setShowMyRouteBranchesModal(true)}
-                                    className="bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-black px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm shadow-lg transition active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
-                                    title="عرض الفروع المسجلة في خط السير"
-                                >
-                                    <MapPin size={14} className="shrink-0" />
-                                    <span>خط السير</span>
-                                </button>
-                            )}
-                            {(myRegisteredRouteBranches.length > 0 || hasMyRouteSchedule) && (
-                                <button
-                                    type="button"
-                                    onClick={() => setShowMyRouteScheduleModal(true)}
-                                    className="bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white font-black px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm shadow-lg transition active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
-                                    title="عرض جدول خط السير الأسبوعي"
-                                >
-                                    <CalendarIcon size={14} className="shrink-0" />
-                                    <span>جدول خط السير</span>
-                                </button>
-                            )}
-                        </div>
-                    )}
+                    <div className="flex flex-wrap items-center gap-2 w-full md:w-auto shrink-0">
+                        <button
+                            type="button"
+                            onClick={() => setShowMyLeaveRequestsModal(true)}
+                            className="min-h-[40px] bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 text-white font-black px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm shadow-lg transition active:scale-95 cursor-pointer whitespace-nowrap shrink-0 border border-cyan-300/35"
+                            title="عرض حالة طلبات الإجازة الخاصة بك"
+                        >
+                            <CalendarCheck size={15} className="shrink-0" />
+                            <span>طلبات الإجازة</span>
+                        </button>
+                        {((user.role === 'admin' && coordIncentiveEmployeeNames.length > 0) || myCoordIncentiveRecords.length > 0) && (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setExpandedCoordYear(null);
+                                    setExpandedCoordMonthKey(null);
+                                    setShowCoordIncentiveModal(true);
+                                }}
+                                className="bg-gradient-to-r from-amber-500 to-yellow-600 hover:from-amber-400 hover:to-yellow-500 text-gray-950 font-black px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm shadow-lg transition active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
+                                title="عرض الحافز الشهري"
+                            >
+                                <Sparkles size={14} className="shrink-0" />
+                                <span>الحافز</span>
+                            </button>
+                        )}
+                        {myRegisteredRouteBranches.length > 0 && (
+                            <button
+                                type="button"
+                                onClick={() => setShowMyRouteBranchesModal(true)}
+                                className="bg-gradient-to-r from-cyan-600 to-blue-600 hover:from-cyan-500 hover:to-blue-500 text-white font-black px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm shadow-lg transition active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
+                                title="عرض الفروع المسجلة في خط السير"
+                            >
+                                <MapPin size={14} className="shrink-0" />
+                                <span>خط السير</span>
+                            </button>
+                        )}
+                        {(myRegisteredRouteBranches.length > 0 || hasMyRouteSchedule) && (
+                            <button
+                                type="button"
+                                onClick={() => setShowMyRouteScheduleModal(true)}
+                                className="bg-gradient-to-r from-indigo-600 to-purple-600 hover:from-indigo-500 hover:to-purple-500 text-white font-black px-3 py-1.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm shadow-lg transition active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
+                                title="عرض جدول خط السير الأسبوعي"
+                            >
+                                <CalendarIcon size={14} className="shrink-0" />
+                                <span>جدول خط السير</span>
+                            </button>
+                        )}
+                    </div>
                 </div>
                 {user.role === 'admin' && (
                     <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full lg:w-auto shrink-0">
@@ -6461,6 +6470,11 @@ const LeaveBalanceComponent: React.FC<Props> = ({ user, theme, openAddLeaveTrigg
                     ))}
                 </div>
             )}
+            <MyLeaveRequestsModal
+                isOpen={showMyLeaveRequestsModal}
+                onClose={() => setShowMyLeaveRequestsModal(false)}
+                user={user}
+            />
         </div>
     );
 };

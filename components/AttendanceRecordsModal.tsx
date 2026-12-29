@@ -1302,39 +1302,53 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
             <div className="bg-gray-900 border border-white/15 w-full max-w-6xl rounded-3xl shadow-2xl flex flex-col max-h-[94vh] overflow-hidden my-auto animate-in zoom-in-95 duration-200">
                 
                 {/* Modal Header */}
-                <div className="p-4 sm:p-5 bg-gradient-to-r from-gray-900 via-gray-850 to-gray-900 border-b border-white/10 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
-                    <div className="flex items-center gap-3">
-                        <div className="p-2.5 rounded-2xl bg-blue-600/20 text-blue-400 border border-blue-500/30">
-                            <FileText size={22} />
-                        </div>
-                        <div>
-                            <div className="flex items-center gap-2">
-                                <h2 className="text-lg sm:text-xl font-black text-white">سجل وتقارير الحضور والانصراف</h2>
-                                <span className="text-[10px] bg-blue-500/20 text-blue-400 px-2.5 py-0.5 rounded-full border border-blue-500/30 font-bold">
-                                    {user.role === 'admin' ? 'صلاحيات المدير العام' : 'سجل الموظف الشخصي'}
-                                </span>
+                <div className="p-3.5 sm:p-5 bg-gradient-to-r from-gray-900 via-gray-850 to-gray-900 border-b border-white/10 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 md:gap-4 overflow-x-hidden">
+                    <div className="flex items-start sm:items-center justify-between gap-2 w-full md:w-auto min-w-0">
+                        <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+                            <div className="p-2 sm:p-2.5 rounded-2xl bg-blue-600/20 text-blue-400 border border-blue-500/30 shrink-0">
+                                <FileText size={20} />
                             </div>
-                            <p className="text-xs text-gray-400 mt-0.5">
-                                متابعة دورات العمل من 21 حتى 20، وسجلات الحضور والغياب والتأخيرات المخصومة
-                            </p>
+                            <div className="min-w-0">
+                                <div className="flex items-center gap-2 flex-wrap">
+                                    <h2 className="text-base sm:text-xl font-black text-white leading-tight">سجل وتقارير الحضور والانصراف</h2>
+                                    <span className="text-[10px] bg-blue-500/20 text-blue-400 px-2.5 py-0.5 rounded-full border border-blue-500/30 font-bold shrink-0">
+                                        {user.role === 'admin' ? 'صلاحيات المدير العام' : 'سجل الموظف الشخصي'}
+                                    </span>
+                                </div>
+                                <p className="text-[11px] sm:text-xs text-gray-400 mt-0.5">
+                                    متابعة دورات العمل من 21 حتى 20، وسجلات الحضور والغياب والتأخيرات المخصومة
+                                </p>
+                            </div>
                         </div>
+
+                        <button
+                            onClick={onClose}
+                            className="md:hidden p-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white border border-white/5 transition shrink-0"
+                            title="إغلاق"
+                        >
+                            <X size={20} />
+                        </button>
                     </div>
 
-                    <div className="flex items-center gap-2 self-end md:self-auto w-full md:w-auto justify-end flex-wrap">
+                    <div className={`w-full md:w-auto ${
+                        user.role === 'admin' && !loadAllPeriodsHistory && !showResetConfirm
+                            ? 'grid grid-cols-3 gap-1.5 md:flex md:items-center md:gap-2'
+                            : 'flex items-center justify-end gap-1.5 sm:gap-2 flex-wrap'
+                    }`}>
                         {/* Reset Attendance Button for Admin */}
                         {user.role === 'admin' && (
                             !showResetConfirm ? (
                                 <button
                                     type="button"
                                     onClick={() => setShowResetConfirm(true)}
-                                    className="flex items-center gap-1.5 px-3 py-2 sm:py-2.5 rounded-xl bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 text-xs sm:text-sm font-bold transition active:scale-95 cursor-pointer whitespace-nowrap"
+                                    className="flex items-center justify-center gap-1 px-1.5 sm:px-3 py-2 sm:py-2.5 rounded-xl bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/30 text-[10px] sm:text-xs md:text-sm font-bold leading-tight text-center transition active:scale-95 cursor-pointer min-w-0"
                                     title="تصفير الحضور والانصراف لجميع الموظفين"
                                 >
-                                    <Trash2 size={16} />
-                                    <span>تصفير الحضور والانصراف</span>
+                                    <Trash2 size={14} className="shrink-0" />
+                                    <span className="break-words leading-tight">تصفير الحضور والانصراف</span>
                                 </button>
                             ) : (
-                                <div className="flex items-center gap-1.5 animate-in fade-in">
+                                <div className="flex items-center gap-1.5 animate-in fade-in w-full md:w-auto justify-center">
                                     <button
                                         type="button"
                                         onClick={handleResetAllAttendance}
@@ -1360,11 +1374,11 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                             <button
                                 type="button"
                                 onClick={() => setLoadAllPeriodsHistory(true)}
-                                className="flex items-center gap-1.5 px-3 py-2 sm:py-2.5 rounded-xl bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 text-xs sm:text-sm font-bold transition active:scale-95 cursor-pointer whitespace-nowrap"
+                                className="flex items-center justify-center gap-1 px-1.5 sm:px-3 py-2 sm:py-2.5 rounded-xl bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/30 text-[10px] sm:text-xs md:text-sm font-bold leading-tight text-center transition active:scale-95 cursor-pointer min-w-0"
                                 title="تحميل جميع السجلات التاريخية القديمة"
                             >
-                                <Clock size={15} />
-                                <span>السجلات الأقدم</span>
+                                <Clock size={14} className="shrink-0" />
+                                <span className="break-words leading-tight">السجلات الأقدم</span>
                             </button>
                         )}
 
@@ -1372,24 +1386,24 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                         <button
                             onClick={() => handleDownloadPDF(false)}
                             disabled={isExportingPDF || isLoading}
-                            className="flex-1 md:flex-initial flex items-center justify-center gap-2 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white px-4 py-2.5 rounded-xl font-bold text-xs sm:text-sm shadow-lg shadow-emerald-600/25 transition active:scale-95 disabled:opacity-50 cursor-pointer"
+                            className="flex items-center justify-center gap-1 px-1.5 sm:px-4 py-2 sm:py-2.5 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 text-white font-bold text-[10px] sm:text-xs md:text-sm leading-tight text-center shadow-lg shadow-emerald-600/25 transition active:scale-95 disabled:opacity-50 cursor-pointer min-w-0"
                         >
                             {isExportingPDF ? (
                                 <>
-                                    <Loader2 size={16} className="animate-spin" />
-                                    <span>جاري تجهيز PDF...</span>
+                                    <Loader2 size={14} className="animate-spin shrink-0" />
+                                    <span className="break-words leading-tight">جاري PDF...</span>
                                 </>
                             ) : (
                                 <>
-                                    <Download size={16} />
-                                    <span>تحميل PDF</span>
+                                    <Download size={14} className="shrink-0" />
+                                    <span className="break-words leading-tight">تحميل PDF</span>
                                 </>
                             )}
                         </button>
 
                         <button
                             onClick={onClose}
-                            className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white border border-white/5 transition"
+                            className="hidden md:flex p-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white border border-white/5 transition shrink-0"
                             title="إغلاق"
                         >
                             <X size={20} />
@@ -1516,38 +1530,40 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                         </div>
                     )}
 
-                    {/* شريط اختيار التواريخ المحددة (من تاريخ - إلى تاريخ) */}
-                    <div className="pt-2 border-t border-white/5 flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                            <span className="text-[11px] font-bold text-gray-300 flex items-center gap-1">
+                    {/* شريط اختيار التواريخ المحددة (من تاريخ - إلى تاريخ في سطر واحد) */}
+                    <div className="pt-2 border-t border-white/5 flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2 overflow-x-hidden">
+                        <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2 w-full sm:w-auto min-w-0">
+                            <span className="text-[11px] font-bold text-gray-300 flex items-center gap-1 shrink-0">
                                 <Calendar size={13} className="text-blue-400" />
                                 <span>التواريخ المحددة:</span>
                             </span>
 
-                            <div className="flex items-center gap-1.5 bg-gray-800/90 px-2 py-1 rounded-xl border border-white/10">
-                                <span className="text-[10px] text-gray-400">من:</span>
-                                <input
-                                    type="date"
-                                    value={filterStartDate}
-                                    onChange={(e) => {
-                                        setFilterStartDate(e.target.value);
-                                        setHasCustomDateFilter(true);
-                                    }}
-                                    className="bg-transparent text-white font-mono text-[11px] focus:outline-none"
-                                />
-                            </div>
+                            <div className="grid grid-cols-2 gap-2 w-full sm:w-auto sm:flex sm:items-center">
+                                <div className="flex items-center gap-1.5 bg-gray-800/90 px-2 py-1.5 rounded-xl border border-white/10 min-w-0">
+                                    <span className="text-[10px] text-gray-400 shrink-0">من:</span>
+                                    <input
+                                        type="date"
+                                        value={filterStartDate}
+                                        onChange={(e) => {
+                                            setFilterStartDate(e.target.value);
+                                            setHasCustomDateFilter(true);
+                                        }}
+                                        className="bg-transparent text-white font-mono text-[11px] focus:outline-none w-full min-w-0"
+                                    />
+                                </div>
 
-                            <div className="flex items-center gap-1.5 bg-gray-800/90 px-2 py-1 rounded-xl border border-white/10">
-                                <span className="text-[10px] text-gray-400">إلى:</span>
-                                <input
-                                    type="date"
-                                    value={filterEndDate}
-                                    onChange={(e) => {
-                                        setFilterEndDate(e.target.value);
-                                        setHasCustomDateFilter(true);
-                                    }}
-                                    className="bg-transparent text-white font-mono text-[11px] focus:outline-none"
-                                />
+                                <div className="flex items-center gap-1.5 bg-gray-800/90 px-2 py-1.5 rounded-xl border border-white/10 min-w-0">
+                                    <span className="text-[10px] text-gray-400 shrink-0">إلى:</span>
+                                    <input
+                                        type="date"
+                                        value={filterEndDate}
+                                        onChange={(e) => {
+                                            setFilterEndDate(e.target.value);
+                                            setHasCustomDateFilter(true);
+                                        }}
+                                        className="bg-transparent text-white font-mono text-[11px] focus:outline-none w-full min-w-0"
+                                    />
+                                </div>
                             </div>
 
                             <div className="flex items-center gap-1">
@@ -1579,17 +1595,11 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                         <button
                             type="button"
                             onClick={handleSearchClick}
-                            className="w-full sm:w-auto px-6 py-2 sm:py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-blue-600/30 active:scale-95 transition cursor-pointer"
+                            className="w-full sm:w-auto px-6 py-2 sm:py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-blue-600/30 active:scale-95 transition cursor-pointer shrink-0"
                         >
                             <Search size={16} />
                             <span>{user.role === 'admin' ? 'بحث وتفاصيل الموظف' : 'عرض تفاصيل حضوري وغيابي'}</span>
                         </button>
-                    </div>
-
-                    <div className="text-[11px] text-gray-400 font-semibold pt-1">
-                        <span className="text-blue-300 font-bold">
-                            💡 عند اختيار الفرع أو الوقت أو الموظف يظهر السجل مباشرةً بالأيام والساعة وكافة الفروع المسجل بها خلال اليوم، كما يمكنك الضغط على "بحث وتفاصيل الموظف".
-                        </span>
                     </div>
                 </div>
 
@@ -1994,132 +2004,130 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
             {/* POPUP MODAL: EMPLOYEE DETAILED SUMMARY (شاشة منبثقة تفصيلية للموظف) */}
             {/* ============================================================ */}
             {showEmployeeDetailModal && (
-                <div className="fixed inset-0 z-[140] bg-black/90 backdrop-blur-md flex items-center justify-center p-2 sm:p-5 overflow-y-auto">
-                    <div className="bg-gray-900 border border-blue-500/40 w-full max-w-5xl rounded-3xl shadow-2xl flex flex-col max-h-[92vh] overflow-hidden my-auto animate-in zoom-in-95">
+                <div className="fixed inset-0 z-[140] bg-black/90 backdrop-blur-md flex items-center justify-center p-2 sm:p-4 overflow-y-auto overflow-x-hidden">
+                    <div className="bg-gray-900 border border-blue-500/40 w-full max-w-none md:h-[94vh] rounded-3xl shadow-2xl flex flex-col max-h-[94vh] overflow-hidden my-auto animate-in zoom-in-95">
                         
-                        {/* Popup Header */}
-                        <div className="p-3.5 sm:p-5 bg-gradient-to-r from-blue-950 via-gray-900 to-gray-900 border-b border-white/10 flex flex-wrap items-center justify-between gap-3">
-                            <div className="flex items-center gap-3 min-w-0">
-                                <div className="p-2 sm:p-2.5 rounded-2xl bg-blue-600/30 text-blue-400 border border-blue-400/40 shrink-0">
-                                    <UserIcon size={22} />
-                                </div>
-                                <div className="min-w-0">
-                                    <div className="flex items-center gap-2 flex-wrap">
-                                        <h3 className="text-sm sm:text-lg font-black text-white truncate">
-                                            {modalTargetEmployee 
-                                                ? `سجل حضور وانصراف وتفاصيل: ${modalTargetEmployee.name || modalTargetEmployee.username}`
-                                                : 'سجل وتفاصيل حضور وانصراف الموظفين الشامل'}
-                                        </h3>
-                                        {modalTargetEmployee && (
-                                            <span className="text-[10px] bg-blue-500/20 text-blue-400 px-2 py-0.5 rounded-full border border-blue-500/30 font-bold font-mono">
-                                                @{modalTargetEmployee.username}
-                                            </span>
-                                        )}
+                        {/* Popup Header: عنوان الموظف + القائمة المنسدلة وبجانبها تحميل تقرير PDF */}
+                        <div className="p-3 sm:p-4 bg-gradient-to-r from-blue-950 via-gray-900 to-gray-900 border-b border-white/10 flex flex-col gap-2.5 overflow-x-hidden">
+                            <div className="flex items-center justify-between gap-2 min-w-0">
+                                <div className="flex items-center gap-2.5 min-w-0">
+                                    <div className="p-2 rounded-2xl bg-blue-600/30 text-blue-400 border border-blue-400/40 shrink-0">
+                                        <UserIcon size={20} />
                                     </div>
-                                    <p className="text-[11px] sm:text-xs text-gray-400 mt-0.5">
-                                        عرض جدول الحضور والانصراف، والتأخيرات والغياب في التواريخ المحددة
-                                    </p>
-                                </div>
-                            </div>
-
-                            <div className="flex items-center gap-2 shrink-0">
-                                {user.role === 'admin' && (
-                                    <div className="flex items-center gap-1.5">
-                                        <select
-                                            value={modalTargetEmployee ? (modalTargetEmployee.key || modalTargetEmployee.username) : 'all'}
-                                            onChange={(e) => {
-                                                const val = e.target.value;
-                                                if (val === 'all') {
-                                                    setModalTargetEmployee(null);
-                                                } else {
-                                                    const found = usersList.find(u => u.key === val || u.username === val);
-                                                    setModalTargetEmployee(found || null);
-                                                }
-                                            }}
-                                            className="bg-gray-800 text-white font-bold text-xs px-2.5 sm:px-3 py-1.5 rounded-xl border border-white/15 focus:outline-none focus:border-blue-500 cursor-pointer"
-                                        >
-                                            <option value="all">👥 جميع الموظفين</option>
-                                            {usersList.filter(u => u.role !== 'admin' && !u.isArchived).map(u => (
-                                                <option key={u.key || u.username} value={u.key || u.username}>
-                                                    {u.name || u.username}
-                                                </option>
-                                            ))}
-                                        </select>
+                                    <div className="min-w-0">
+                                        <div className="flex items-center gap-2 flex-wrap">
+                                            <h3 className="text-sm sm:text-lg font-black text-white truncate">
+                                                {modalTargetEmployee 
+                                                    ? `سجل حضور وانصراف وتفاصيل: ${modalTargetEmployee.name || modalTargetEmployee.username}`
+                                                    : 'سجل وتفاصيل حضور وانصراف الموظفين الشامل'}
+                                            </h3>
+                                            {modalTargetEmployee && (
+                                                <span className="text-[10px] bg-blue-500/20 text-blue-400 px-2 py-0.5 rounded-full border border-blue-500/30 font-bold font-mono">
+                                                    @{modalTargetEmployee.username}
+                                                </span>
+                                            )}
+                                        </div>
                                     </div>
-                                )}
+                                </div>
 
                                 <button
                                     onClick={() => setShowEmployeeDetailModal(false)}
-                                    className="p-1.5 sm:p-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white transition cursor-pointer"
+                                    className="p-1.5 sm:p-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white transition cursor-pointer shrink-0"
                                     title="إغلاق"
                                 >
                                     <X size={20} />
                                 </button>
                             </div>
+
+                            {/* سطر القائمة المنسدلة لاسم الموظف وبجانبها زر تحميل تقرير PDF في الأعلى */}
+                            <div className="flex items-center gap-2 w-full">
+                                {user.role === 'admin' && (
+                                    <select
+                                        value={modalTargetEmployee ? (modalTargetEmployee.key || modalTargetEmployee.username) : 'all'}
+                                        onChange={(e) => {
+                                            const val = e.target.value;
+                                            if (val === 'all') {
+                                                setModalTargetEmployee(null);
+                                            } else {
+                                                const found = usersList.find(u => u.key === val || u.username === val);
+                                                setModalTargetEmployee(found || null);
+                                            }
+                                        }}
+                                        className="flex-1 min-w-0 bg-gray-800 text-white font-bold text-xs sm:text-sm px-2.5 sm:px-3 py-2 rounded-xl border border-white/15 focus:outline-none focus:border-blue-500 cursor-pointer"
+                                    >
+                                        <option value="all">👥 جميع الموظفين</option>
+                                        {usersList.filter(u => u.role !== 'admin' && !u.isArchived).map(u => (
+                                            <option key={u.key || u.username} value={u.key || u.username}>
+                                                {u.name || u.username}
+                                            </option>
+                                        ))}
+                                    </select>
+                                )}
+
+                                <button
+                                    onClick={() => handleDownloadPDF(true)}
+                                    disabled={isExportingPDF}
+                                    className="shrink-0 px-3 sm:px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs sm:text-sm flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                                >
+                                    {isExportingPDF ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />}
+                                    <span>تحميل تقرير PDF</span>
+                                </button>
+                            </div>
                         </div>
 
-                        {/* Interactive Date Range Selector inside Modal (التواريخ المحددة) */}
-                        <div className="p-3 bg-gray-950/90 border-b border-white/5 flex flex-wrap items-center justify-between gap-2.5 text-xs">
-                            <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-bold text-blue-300 flex items-center gap-1.5 text-xs">
-                                    <Calendar size={14} className="text-blue-400" />
-                                    <span>التواريخ المحددة:</span>
-                                </span>
-
-                                <div className="flex items-center gap-1 bg-gray-900 px-2 py-1 rounded-xl border border-white/15">
-                                    <span className="text-[10px] text-gray-400">من:</span>
+                        {/* Interactive Date Range Selector inside Modal (من وإلى في سطر واحد) */}
+                        <div className="p-2.5 sm:p-3 bg-gray-950/90 border-b border-white/5 flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2 text-xs overflow-x-hidden">
+                            <div className="grid grid-cols-2 gap-2 w-full sm:w-auto sm:flex sm:items-center">
+                                <div className="flex items-center gap-1.5 bg-gray-900 px-2 py-1.5 rounded-xl border border-white/15 min-w-0">
+                                    <span className="text-[10px] sm:text-xs text-gray-400 shrink-0 font-bold">من:</span>
                                     <input
                                         type="date"
                                         value={filterStartDate}
                                         onChange={(e) => setFilterStartDate(e.target.value)}
-                                        className="bg-transparent text-white font-mono text-xs focus:outline-none font-bold"
+                                        className="bg-transparent text-white font-mono text-[11px] sm:text-xs focus:outline-none font-bold w-full min-w-0"
                                     />
                                 </div>
 
-                                <div className="flex items-center gap-1 bg-gray-900 px-2 py-1 rounded-xl border border-white/15">
-                                    <span className="text-[10px] text-gray-400">إلى:</span>
+                                <div className="flex items-center gap-1.5 bg-gray-900 px-2 py-1.5 rounded-xl border border-white/15 min-w-0">
+                                    <span className="text-[10px] sm:text-xs text-gray-400 shrink-0 font-bold">إلى:</span>
                                     <input
                                         type="date"
                                         value={filterEndDate}
                                         onChange={(e) => setFilterEndDate(e.target.value)}
-                                        className="bg-transparent text-white font-mono text-xs focus:outline-none font-bold"
+                                        className="bg-transparent text-white font-mono text-[11px] sm:text-xs focus:outline-none font-bold w-full min-w-0"
                                     />
-                                </div>
-
-                                <div className="flex items-center gap-1">
-                                    <button
-                                        type="button"
-                                        onClick={() => handleSetPresetDates('cycle')}
-                                        className="px-2.5 py-1 text-[11px] rounded-lg bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/30 font-bold transition"
-                                    >
-                                        دورة الشهر
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={() => handleSetPresetDates('today')}
-                                        className="px-2.5 py-1 text-[11px] rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10 transition"
-                                    >
-                                        اليوم
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={() => handleSetPresetDates('week')}
-                                        className="px-2.5 py-1 text-[11px] rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10 transition"
-                                    >
-                                        آخر 7 أيام
-                                    </button>
-                                    <button
-                                        type="button"
-                                        onClick={() => handleSetPresetDates('month')}
-                                        className="px-2.5 py-1 text-[11px] rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10 transition"
-                                    >
-                                        الشهر الحالي
-                                    </button>
                                 </div>
                             </div>
 
-                            <div className="text-[11px] text-gray-400 font-mono">
-                                الفترة: <span className="text-white font-bold">{filterStartDate}</span> إلى <span className="text-white font-bold">{filterEndDate}</span>
+                            <div className="flex items-center gap-1 flex-wrap">
+                                <button
+                                    type="button"
+                                    onClick={() => handleSetPresetDates('cycle')}
+                                    className="px-2 sm:px-2.5 py-1 text-[10px] sm:text-[11px] rounded-lg bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 border border-blue-500/30 font-bold transition"
+                                >
+                                    دورة الشهر
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => handleSetPresetDates('today')}
+                                    className="px-2 sm:px-2.5 py-1 text-[10px] sm:text-[11px] rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10 transition"
+                                >
+                                    اليوم
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => handleSetPresetDates('week')}
+                                    className="px-2 sm:px-2.5 py-1 text-[10px] sm:text-[11px] rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10 transition"
+                                >
+                                    آخر 7 أيام
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => handleSetPresetDates('month')}
+                                    className="px-2 sm:px-2.5 py-1 text-[10px] sm:text-[11px] rounded-lg bg-white/5 hover:bg-white/10 text-gray-300 border border-white/10 transition"
+                                >
+                                    الشهر الحالي
+                                </button>
                             </div>
                         </div>
 
@@ -2180,17 +2188,8 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                             </div>
                         </div>
 
-                        {/* Detailed Table for Employee Days (جدول الحضور والانصراف والتأخيرات والغياب في التواريخ المحددة) */}
-                        <div className="p-3 sm:p-4 flex-1 overflow-y-auto">
-                            <div className="text-xs font-bold text-gray-300 mb-2.5 flex items-center justify-between">
-                                <span className="text-white flex items-center gap-1.5">
-                                    <FileText size={15} className="text-blue-400" />
-                                    <span>جدول الحضور والانصراف والتأخيرات والغياب ({employeeModalRecords.length} سجل في التواريخ المحددة):</span>
-                                </span>
-                                <span className="text-blue-400 font-mono text-[11px] bg-blue-500/10 px-2 py-0.5 rounded-lg border border-blue-500/20">
-                                    {filterStartDate} ⬅ {filterEndDate}
-                                </span>
-                            </div>
+                        {/* Detailed Table for Employee Days (مباشرة أسفل المربعات الأربعة) */}
+                        <div className="p-2.5 sm:p-4 flex-1 overflow-y-auto overflow-x-hidden">
 
                             {employeeModalRecords.length === 0 ? (
                                 <div className="p-8 sm:p-12 text-center text-gray-400 text-xs sm:text-sm bg-white/5 rounded-2xl border border-white/5 flex flex-col items-center justify-center gap-2">
@@ -2330,19 +2329,19 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                                         ))}
                                     </div>
 
-                                    {/* Desktop Table (عرض الشاشات الكبيرة: جدول تفصيلي بالأعمدة المطلوبة) */}
-                                    <div className="hidden md:block overflow-x-auto rounded-2xl border border-white/10 shadow-lg">
-                                        <table className="w-full text-right border-collapse text-xs">
+                                    {/* Desktop Table (عرض الشاشات الكبيرة: بدون تمرير أفقي) */}
+                                    <div className="hidden md:block overflow-x-hidden rounded-2xl border border-white/10 shadow-lg">
+                                        <table className="w-full table-fixed text-right border-collapse text-xs">
                                             <thead>
                                                 <tr className="bg-gray-800/90 border-b border-white/10 text-gray-300 font-black uppercase text-[11px]">
-                                                    <th className="p-3 w-10 text-center">#</th>
-                                                    <th className="p-3">التاريخ واليوم</th>
-                                                    <th className="p-3">الموظف والفرع / الفروع خلال اليوم</th>
-                                                    <th className="p-3 text-center">الحضور / الساعة</th>
-                                                    <th className="p-3 text-center">الانصراف</th>
-                                                    <th className="p-3 text-center">التأخيرات</th>
-                                                    <th className="p-3 text-center">الغياب</th>
-                                                    <th className="p-3">الملاحظات والجزاء</th>
+                                                    <th className="p-2.5 w-10 text-center">#</th>
+                                                    <th className="p-2.5 w-[13%]">التاريخ واليوم</th>
+                                                    <th className="p-2.5 w-[21%]">الموظف والفرع / الفروع</th>
+                                                    <th className="p-2.5 w-[13%] text-center">الحضور / الساعة</th>
+                                                    <th className="p-2.5 w-[12%] text-center">الانصراف</th>
+                                                    <th className="p-2.5 w-[14%] text-center">التأخيرات</th>
+                                                    <th className="p-2.5 w-[12%] text-center">الغياب</th>
+                                                    <th className="p-2.5">الملاحظات والجزاء</th>
                                                 </tr>
                                             </thead>
                                             <tbody className="divide-y divide-white/5">
@@ -2447,19 +2446,10 @@ export const AttendanceRecordsModal: React.FC<Props> = ({
                         </div>
 
                         {/* Popup Footer Actions */}
-                        <div className="p-3.5 sm:p-4 bg-gray-950 border-t border-white/10 flex items-center justify-between">
-                            <button
-                                onClick={() => handleDownloadPDF(true)}
-                                disabled={isExportingPDF}
-                                className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs flex items-center gap-2 transition cursor-pointer"
-                            >
-                                <Download size={14} />
-                                <span>تحميل تقرير PDF</span>
-                            </button>
-
+                        <div className="p-3 bg-gray-950 border-t border-white/10 flex items-center justify-end">
                             <button
                                 onClick={() => setShowEmployeeDetailModal(false)}
-                                className="px-5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold text-xs transition cursor-pointer"
+                                className="px-6 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white font-bold text-xs transition cursor-pointer"
                             >
                                 إغلاق
                             </button>

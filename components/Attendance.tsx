@@ -282,6 +282,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
     // Detail popup on clicking employee name & Personal History Modal ("السجل")
     const [selectedEmployeeDetailRow, setSelectedEmployeeDetailRow] = useState<any | null>(null);
     const [showPersonalHistoryModal, setShowPersonalHistoryModal] = useState<boolean>(false);
+    const [selectedPersonalMonth, setSelectedPersonalMonth] = useState<string>(() => getAttendanceBusinessDate(new Date()).slice(0, 7));
 
     // Check-in & Check-out Action Modal State
     const [showActionModal, setShowActionModal] = useState(false);
@@ -365,6 +366,13 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
             prevTodayDateRef.current = todayDate;
         }
     }, [todayDate, selectedDayDate]);
+
+    useEffect(() => {
+        if (showPersonalHistoryModal) {
+            setLoadOlderAttendance(true);
+            setSelectedPersonalMonth(todayDate.slice(0, 7));
+        }
+    }, [showPersonalHistoryModal, todayDate]);
 
     // Listen to today's attendance & bounded current-cycle history (no full-node double subscription)
     useEffect(() => {
@@ -765,8 +773,20 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
     const findEmployeeLeaveForDate = useCallback((dateStr: string, empKey: string, empUsername?: string, empName?: string): LeaveRecord | undefined => {
         const normName = normalizeArabicText(empName);
         const normUser = normalizeArabicText(empUsername);
+        const targetMs = new Date(`${dateStr}T12:00:00`).getTime();
         return leaveHistoryList.find(l => {
-            if (l.date !== dateStr) return false;
+            if (!l || l.type === 'penalty' || !l.date) return false;
+            let matchesDate = l.date === dateStr;
+            if (!matchesDate && Number(l.days) > 1) {
+                const startMs = new Date(`${l.date}T12:00:00`).getTime();
+                const endDateObj = new Date(startMs);
+                endDateObj.setDate(endDateObj.getDate() + Math.max(1, Math.round(Number(l.days))) - 1);
+                const endMs = endDateObj.getTime();
+                if (!isNaN(startMs) && !isNaN(endMs) && !isNaN(targetMs) && targetMs >= startMs && targetMs <= endMs) {
+                    matchesDate = true;
+                }
+            }
+            if (!matchesDate) return false;
             if (l.userId && (l.userId === empKey || l.userId === empUsername)) return true;
             const lNameNorm = normalizeArabicText(l.employeeName);
             return (normName && lNameNorm === normName) || (normUser && lNameNorm === normUser);
@@ -1980,37 +2000,86 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
         return () => obs.disconnect();
     }, [hasMoreEmployees, isActive]);
 
-    // Personal Attendance History ("السجل") for current logged-in user across current work cycle
+    // Personal Attendance History ("السجل") — strictly months from start of recording up to current month
     const personalCycleHistory = useMemo(() => {
-        const now = currentTime;
-        const day = now.getDate();
-        let dStart: Date;
-        let dEnd: Date;
-        if (day >= 21) {
-            dStart = new Date(now.getFullYear(), now.getMonth(), 21);
-            dEnd = new Date(now.getFullYear(), now.getMonth() + 1, 20);
-        } else {
-            dStart = new Date(now.getFullYear(), now.getMonth() - 1, 21);
-            dEnd = new Date(now.getFullYear(), now.getMonth(), 20);
-        }
-        const cycleStartStr = getLocalISODate(dStart);
-        const cycleEndStr = getLocalISODate(dEnd);
-        const capEndStr = cycleEndStr > todayDate ? todayDate : cycleEndStr;
+        const currentMonthKey = todayDate.slice(0, 7);
+        const userKeys = [user.key, user.username, userIdentifier].filter(Boolean) as string[];
 
-        // Find earliest date attendance was started/recorded so days before launch aren't counted as unrecorded
-        const recordedDatesSorted = Object.keys(allAttendanceHistory || {})
-            .filter(k => /^\d{4}-\d{2}-\d{2}$/.test(k))
-            .sort();
+        // Gather all dates where attendance recording actually existed (system-wide or personal)
+        const allDatesSet = new Set<string>();
+        const employeeDatesSet = new Set<string>();
+        Object.keys(allAttendanceHistory || {}).forEach(d => {
+            if (/^\d{4}-\d{2}-\d{2}$/.test(d)) {
+                const dayRecs = allAttendanceHistory[d];
+                if (dayRecs && typeof dayRecs === 'object' && Object.keys(dayRecs).length > 0) {
+                    allDatesSet.add(d);
+                    if (userKeys.some(k => !!dayRecs[k])) {
+                        employeeDatesSet.add(d);
+                    }
+                }
+            }
+        });
+        if (todayAttendance && Object.keys(todayAttendance).length > 0) {
+            allDatesSet.add(todayDate);
+            if (userKeys.some(k => !!todayAttendance[k])) {
+                employeeDatesSet.add(todayDate);
+            }
+        }
+
         const startedAtDate = attendanceStartedInfo?.startedAt
             ? getAttendanceBusinessDate(new Date(attendanceStartedInfo.startedAt))
             : null;
-        const effectiveFloorDate = [cycleStartStr, startedAtDate, recordedDatesSorted[0]]
-            .filter((x): x is string => !!x)
-            .sort()[0] || cycleStartStr;
-        const finalStartStr = effectiveFloorDate > cycleStartStr ? effectiveFloorDate : cycleStartStr;
+        if (startedAtDate && /^\d{4}-\d{2}-\d{2}$/.test(startedAtDate)) {
+            allDatesSet.add(startedAtDate);
+        }
+
+        const allRecordedDatesSorted = Array.from(allDatesSet).sort();
+        const employeeDatesSorted = Array.from(employeeDatesSet).sort();
+        const earliestGlobalDate = employeeDatesSorted[0] || allRecordedDatesSorted[0] || todayDate;
+        const earliestRecordedMonth = earliestGlobalDate.slice(0, 7);
+
+        // Build contiguous list of months strictly from earliest recorded month through currentMonthKey
+        const monthsSet = new Set<string>();
+        allRecordedDatesSorted.forEach(d => {
+            const mKey = d.slice(0, 7);
+            if (mKey >= earliestRecordedMonth && mKey <= currentMonthKey) monthsSet.add(mKey);
+        });
+        monthsSet.add(currentMonthKey);
+
+        const availableMonths = Array.from(monthsSet)
+            .filter(m => m >= earliestRecordedMonth && m <= currentMonthKey)
+            .sort();
+
+        const activeMonthKey = availableMonths.includes(selectedPersonalMonth)
+            ? selectedPersonalMonth
+            : currentMonthKey;
+        const activeMonthIdx = availableMonths.indexOf(activeMonthKey);
+        const prevMonthKey = activeMonthIdx > 0 ? availableMonths[activeMonthIdx - 1] : null;
+        const nextMonthKey = activeMonthIdx >= 0 && activeMonthIdx < availableMonths.length - 1
+            ? availableMonths[activeMonthIdx + 1]
+            : null;
+
+        const [myYear, myMonthNum] = activeMonthKey.split('-').map(Number);
+        const monthStartStr = `${activeMonthKey}-01`;
+        const lastDayOfMonth = new Date(myYear, myMonthNum, 0).getDate();
+        const monthEndStr = `${activeMonthKey}-${String(lastDayOfMonth).padStart(2, '0')}`;
+
+        // Start from earliest recorded date when viewing the very first recorded month
+        const finalStartStr = earliestGlobalDate > monthStartStr ? earliestGlobalDate : monthStartStr;
+        const capEndStr = monthEndStr > todayDate ? todayDate : monthEndStr;
+
+        const monthLabel = (() => {
+            try {
+                return new Date(myYear, myMonthNum - 1, 1).toLocaleDateString('ar-EG', {
+                    month: 'long',
+                    year: 'numeric'
+                });
+            } catch {
+                return activeMonthKey;
+            }
+        })();
 
         const myWeeklyDays = getEmployeeWeeklyDays(userIdentifier, user.username, user.name);
-        const userKeys = [user.key, user.username, userIdentifier].filter(Boolean) as string[];
         const rows: Array<{
             date: string;
             dayName: string;
@@ -2021,6 +2090,8 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
             statusLabel: string;
             isPresent: boolean;
             isUnrecorded: boolean;
+            isWeekly: boolean;
+            isLeave: boolean;
         }> = [];
 
         let presentDays = 0;
@@ -2053,7 +2124,11 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
 
                 const hasCheckIn = !!rec?.checkInTime;
                 const isLeaveExcused = !!officialHoliday || (!!dayLeave && dayLeave.type !== 'unpaid' && dayLeave.type !== 'penalty');
-                const isPenaltyLeave = dayLeave?.type === 'penalty';
+                const isPenaltyLeave = leaveHistoryList.some(l => {
+                    if (l.date !== dStr || l.type !== 'penalty') return false;
+                    if (l.userId && (l.userId === userIdentifier || l.userId === user.username)) return true;
+                    return normalizeArabicText(l.employeeName) === normalizeArabicText(user.name);
+                });
                 const hasLatePenalty = !!rec?.isLate || isPenaltyLeave || (Number(rec?.penaltyAmount) || 0) > 0;
 
                 if (hasCheckIn) presentDays++;
@@ -2062,26 +2137,20 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
                 const isUnrecorded = !hasCheckIn && !isWeekly && !isLeaveExcused;
                 if (isUnrecorded) unrecordedDays++;
 
-                const leaveTypeText = dayLeave
-                    ? (dayLeave.type === 'annual' ? 'إجازة سنوية'
-                        : dayLeave.type === 'casual' ? 'إجازة عارضة'
-                        : dayLeave.type === 'sick' ? 'إجازة مرضية'
-                        : dayLeave.type === 'exams' ? 'إجازة امتحانات'
-                        : dayLeave.type === 'unpaid' ? 'غيااااب'
-                        : dayLeave.type === 'official' ? 'إجازة رسمية'
-                        : (dayLeave.customLabel || 'إجازة'))
-                    : (officialHoliday ? 'إجازة رسمية' : '');
+                const isLeaveRow = !hasCheckIn && (!!dayLeave || !!officialHoliday);
 
                 rows.push({
                     date: dStr,
                     dayName: dDayName,
-                    checkInTime: rec?.checkInTime || (isWeekly ? 'إجازة أسبوعية' : leaveTypeText || 'لم يسجل'),
-                    checkOutTime: rec?.checkOutTime || null,
+                    checkInTime: rec?.checkInTime || (isLeaveRow ? 'إجازة' : isWeekly ? 'إجازة' : 'لم يسجل'),
+                    checkOutTime: rec?.checkOutTime || (isLeaveRow ? 'إجازة' : isWeekly ? 'أسبوعية' : null),
                     hasPenalty: hasLatePenalty,
-                    penaltyText: hasLatePenalty ? (rec?.delayPenalty || (isPenaltyLeave ? 'جزاء إداري' : 'خصم ربع يوم')) : 'لا يوجد خصم',
-                    statusLabel: hasCheckIn ? 'حاضر' : isWeekly ? 'إجازة أسبوعية' : leaveTypeText || 'غير مسجل',
+                    penaltyText: hasLatePenalty ? (rec?.delayPenalty || (isPenaltyLeave ? 'جزاء إداري' : 'ربع يوم')) : 'لا يوجد خصم',
+                    statusLabel: hasCheckIn ? 'حاضر' : isLeaveRow ? 'إجازة' : isWeekly ? 'إجازة أسبوعية' : 'غير مسجل',
                     isPresent: hasCheckIn,
-                    isUnrecorded
+                    isUnrecorded,
+                    isWeekly: isWeekly && !hasCheckIn && !isLeaveRow,
+                    isLeave: isLeaveRow
                 });
 
                 cursor.setDate(cursor.getDate() + 1);
@@ -2089,14 +2158,21 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
         }
 
         return {
-            cycleStartStr,
-            cycleEndStr,
-            rows: rows.reverse(),
+            cycleStartStr: finalStartStr,
+            cycleEndStr: capEndStr,
+            activeMonthKey,
+            currentMonthKey,
+            monthLabel,
+            availableMonths,
+            prevMonthKey,
+            nextMonthKey,
+            isCurrentMonth: activeMonthKey === currentMonthKey,
+            rows,
             presentDays,
             unrecordedDays,
             penaltiesCount
         };
-    }, [currentTime, todayDate, allAttendanceHistory, todayAttendance, leaveHistoryList, leaveBalancesMap, user, userIdentifier, attendanceStartedInfo]);
+    }, [todayDate, allAttendanceHistory, todayAttendance, leaveHistoryList, leaveBalancesMap, user, userIdentifier, attendanceStartedInfo, selectedPersonalMonth, findEmployeeLeaveForDate]);
 
     // Phase 3: Stats
     const {
@@ -2244,10 +2320,23 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
                 )}
 
                 <div className="relative z-10 flex flex-col items-center text-center space-y-4">
-                    {/* Live Indicator Badge */}
-                    <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs font-bold shadow-sm">
-                        <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
-                        <span>الوقت الحالي لحظياً (Live Clock)</span>
+                    {/* Live Indicator Badge (+ mobile Record button beside it for employees) */}
+                    <div className="flex items-center justify-center gap-2 flex-nowrap max-w-full">
+                        <div className="inline-flex items-center gap-2 px-3 sm:px-3.5 py-1.5 rounded-full bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-[11px] sm:text-xs font-bold shadow-sm whitespace-nowrap shrink-0">
+                            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping shrink-0" />
+                            <span>الوقت الحالي لحظياً (Live Clock)</span>
+                        </div>
+
+                        {!effectiveSystemSuspended && !isSuspensionExpired && user.role !== 'admin' && (
+                            <button
+                                type="button"
+                                onClick={() => setShowPersonalHistoryModal(true)}
+                                className="sm:hidden px-3 py-1.5 rounded-full bg-gradient-to-r from-blue-600/95 to-indigo-600/95 hover:from-blue-500 hover:to-indigo-500 text-white font-black text-[11px] border border-blue-400/35 shadow-lg shadow-blue-600/25 flex items-center gap-1.5 transition active:scale-95 cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                                <BookOpen size={13} />
+                                <span>السجل</span>
+                            </button>
+                        )}
                     </div>
 
                     {/* Digital Live Clock Display - 12-Hour System (isolated 1s component) */}
@@ -2318,8 +2407,8 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
                         </div>
                     ) : (
                         <>
-                            {/* زر السجل الشخصي أعلى ملاحظة هامة للموظفين */}
-                            <div className="w-full max-w-3xl mt-2 flex justify-center sm:justify-start">
+                            {/* زر السجل الشخصي أعلى ملاحظة هامة للموظفين (Desktop) */}
+                            <div className="hidden sm:flex w-full max-w-3xl mt-2 justify-start">
                                 <button
                                     type="button"
                                     onClick={() => setShowPersonalHistoryModal(true)}
@@ -2684,203 +2773,249 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
                     </div>
                 )}
 
-                {/* Employees Table / List - Responsive without horizontal scroll on mobile */}
-                <div className="bg-gray-900/60 rounded-2xl border border-white/10 overflow-hidden shadow-xl">
+                {/* Employees Table / List - Glowing borders, single row per employee, ZERO horizontal scroll on mobile */}
+                <div className="bg-gray-900/65 rounded-2xl border border-blue-500/40 hover:border-cyan-400/70 transition-all shadow-[0_0_20px_rgba(59,130,246,0.2)] hover:shadow-[0_0_24px_rgba(34,211,238,0.3)] overflow-hidden">
                     <div className="overflow-x-hidden w-full">
-                        <table className="w-full text-right text-xs">
-                            <thead className="bg-gray-800/80 text-gray-400 uppercase text-[10px] sm:text-[11px] font-bold border-b border-white/10">
+                        {/* Mobile View: single row per employee, 4 crisp columns, zero horizontal scroll */}
+                        <table className="sm:hidden w-full table-fixed text-right text-[11px] border-collapse">
+                            <thead className="bg-slate-800/95 text-cyan-300 text-[10.5px] font-black border-b border-blue-500/40">
                                 <tr>
-                                    <th className="p-1.5 sm:p-3.5 text-center w-7 sm:w-10">#</th>
-                                    <th className="p-1.5 sm:p-3.5">الاسم</th>
-                                    <th className="p-1.5 sm:p-3.5">الفرع</th>
-                                    <th className="p-1.5 sm:p-3.5 text-center">الحضور</th>
-                                    <th className="p-1.5 sm:p-3.5 text-center">الانصراف</th>
-                                    <th className="p-1.5 sm:p-3.5 text-center">تأخيرات</th>
-                                    {user.role === 'admin' && <th className="p-1.5 sm:p-3.5 text-center w-8">حذف</th>}
+                                    <th className="py-2.5 px-1.5 w-[35%] border-l border-blue-500/20">اسم الموظف</th>
+                                    <th className="py-2.5 px-1 w-[22%] text-center border-l border-blue-500/20">الحضور</th>
+                                    <th className="py-2.5 px-1 w-[22%] text-center border-l border-blue-500/20">الانصراف</th>
+                                    <th className="py-2.5 px-1 w-[21%] text-center">تأخير</th>
                                 </tr>
                             </thead>
-                            <tbody className="divide-y divide-white/5">
+                            <tbody>
                                 {filteredEmployees.length === 0 ? (
                                     <tr>
-                                        <td colSpan={user.role === 'admin' ? 7 : 6} className="p-8 text-center text-gray-500 font-bold">
+                                        <td colSpan={4} className="p-6 text-center text-gray-400 font-bold text-xs">
+                                            لا يوجد موظفون مسجلون في تاريخ ({activeDayDate})
+                                        </td>
+                                    </tr>
+                                ) : (
+                                    visibleEmployees.map((emp) => {
+                                        const isCurrentUser = emp.key === userIdentifier || emp.username === user.username;
+                                        const canOpenDetails = user.role === 'admin';
+                                        const isLatePenalty = !!emp.isLate || (Number(emp.penaltyAmount) || 0) > 0;
+                                        const hasRegisteredLeave = !!emp.dayLeave;
+                                        const isWeeklyOffOnly = !!emp.isWeeklyOff && !hasRegisteredLeave && !emp.checkInTime;
+                                        const compactTime = (t: string | null) =>
+                                            t ? t.replace(/:(\d{2})\s/, ' ').replace(/:(\d{2})$/, '').trim() : '';
+
+                                        return (
+                                            <tr
+                                                key={emp.key}
+                                                onClick={() => {
+                                                    if (canOpenDetails) setSelectedEmployeeDetailRow(emp);
+                                                }}
+                                                className={`border-b border-blue-500/20 transition-all hover:bg-blue-500/15 hover:shadow-[inset_0_0_12px_rgba(34,211,238,0.45)] active:bg-blue-500/20 ${
+                                                    canOpenDetails ? 'cursor-pointer' : ''
+                                                } ${
+                                                    isCurrentUser ? 'bg-blue-950/35' : isWeeklyOffOnly ? 'bg-sky-950/20' : hasRegisteredLeave ? 'bg-purple-950/20' : ''
+                                                }`}
+                                            >
+                                                <td className="py-2.5 px-1.5 border-l border-blue-500/15 truncate">
+                                                    <span className={`font-bold whitespace-nowrap truncate block ${
+                                                        canOpenDetails ? 'text-white underline decoration-cyan-400/50 underline-offset-2' : 'text-white'
+                                                    }`}>
+                                                        {emp.name || emp.username || 'موظف'}
+                                                    </span>
+                                                </td>
+                                                <td className="py-2.5 px-0.5 text-center border-l border-blue-500/15 whitespace-nowrap">
+                                                    {hasRegisteredLeave ? (
+                                                        <span className="text-[10.5px] font-black text-purple-300">إجازة</span>
+                                                    ) : isWeeklyOffOnly ? (
+                                                        <span className="text-[10.5px] font-black text-sky-300">إجازة</span>
+                                                    ) : emp.checkInTime ? (
+                                                        <span
+                                                            dir="ltr"
+                                                            className={`font-mono font-bold text-[10px] ${
+                                                                isLatePenalty ? 'text-rose-300' : 'text-emerald-300'
+                                                            }`}
+                                                        >
+                                                            {compactTime(emp.checkInTime)}
+                                                        </span>
+                                                    ) : (
+                                                        <span className="text-gray-500 text-[10px]">-</span>
+                                                    )}
+                                                </td>
+                                                <td className="py-2.5 px-0.5 text-center border-l border-blue-500/15 whitespace-nowrap">
+                                                    {hasRegisteredLeave ? (
+                                                        <span className="text-[10.5px] font-black text-purple-300">إجازة</span>
+                                                    ) : isWeeklyOffOnly ? (
+                                                        <span className="text-[10.5px] font-black text-sky-300">أسبوعية</span>
+                                                    ) : emp.checkOutTime ? (
+                                                        <span dir="ltr" className="font-mono font-bold text-[10px] text-purple-200">
+                                                            {compactTime(emp.checkOutTime)}
+                                                        </span>
+                                                    ) : (
+                                                        <span className="text-gray-500 text-[10px]">-</span>
+                                                    )}
+                                                </td>
+                                                <td className="py-2.5 px-0.5 text-center whitespace-nowrap">
+                                                    {hasRegisteredLeave || isWeeklyOffOnly ? (
+                                                        <span className="text-gray-500 text-[10px]">-</span>
+                                                    ) : isLatePenalty ? (
+                                                        <span className="px-1.5 py-0.5 rounded-md bg-red-600/90 text-white font-black text-[9.5px] border border-red-400/60">
+                                                            ربع يوم
+                                                        </span>
+                                                    ) : (
+                                                        <span className="text-emerald-400/80 font-bold text-[10px]">-</span>
+                                                    )}
+                                                </td>
+                                            </tr>
+                                        );
+                                    })
+                                )}
+                            </tbody>
+                        </table>
+
+                        {/* Desktop View: full table with glowing hover borders & admin-only branch/break popup */}
+                        <table className="hidden sm:table w-full text-right text-xs border-collapse">
+                            <thead className="bg-gray-800/90 text-cyan-300 uppercase text-[11px] font-black border-b border-blue-500/40">
+                                <tr>
+                                    <th className="p-3.5 text-center w-10 border-l border-blue-500/15">#</th>
+                                    <th className="p-3.5 border-l border-blue-500/15">اسم الموظف</th>
+                                    {user.role === 'admin' && <th className="p-3.5 border-l border-blue-500/15">الفرع</th>}
+                                    <th className="p-3.5 text-center border-l border-blue-500/15">الحضور</th>
+                                    <th className="p-3.5 text-center border-l border-blue-500/15">الانصراف</th>
+                                    <th className="p-3.5 text-center border-l border-blue-500/15">تأخير</th>
+                                    {user.role === 'admin' && <th className="p-3.5 text-center w-12">حذف</th>}
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {filteredEmployees.length === 0 ? (
+                                    <tr>
+                                        <td colSpan={user.role === 'admin' ? 7 : 5} className="p-8 text-center text-gray-500 font-bold">
                                             لا يوجد موظفون قاموا بتسجيل الحضور في تاريخ ({activeDayDate})
                                         </td>
                                     </tr>
                                 ) : (
                                     visibleEmployees.map((emp, index) => {
                                         const isCurrentUser = emp.key === userIdentifier || emp.username === user.username;
-                                        const canViewPenalty = user.role === 'admin' || isCurrentUser;
-                                        const canOpenDetails = user.role === 'admin' || isCurrentUser;
-                                        const hasQuarterDayDeduction = !!emp.isLate && canViewPenalty;
-                                        const leaveType = emp.dayLeave?.type;
-                                        const isAnnualOrCasual = leaveType === 'annual' || leaveType === 'casual';
-                                        const isUnpaidAbsence = leaveType === 'unpaid';
-                                        const isWeeklyOffOnly = !!emp.isWeeklyOff && !emp.dayLeave && !emp.checkInTime;
+                                        const canOpenDetails = user.role === 'admin';
+                                        const hasQuarterDayDeduction = !!emp.isLate || (Number(emp.penaltyAmount) || 0) > 0;
+                                        const hasRegisteredLeave = !!emp.dayLeave;
+                                        const isWeeklyOffOnly = !!emp.isWeeklyOff && !hasRegisteredLeave && !emp.checkInTime;
 
                                         return (
                                             <tr
                                                 key={emp.key}
-                                                className={`transition-colors hover:bg-white/5 ${
-                                                    isCurrentUser ? 'bg-blue-950/25' : isWeeklyOffOnly ? 'bg-sky-950/15' : ''
+                                                onClick={() => {
+                                                    if (canOpenDetails) setSelectedEmployeeDetailRow(emp);
+                                                }}
+                                                className={`border-b border-blue-500/20 transition-all hover:bg-blue-500/10 hover:shadow-[inset_0_0_14px_rgba(34,211,238,0.45)] ${
+                                                    canOpenDetails ? 'cursor-pointer' : ''
+                                                } ${
+                                                    isCurrentUser ? 'bg-blue-950/25' : isWeeklyOffOnly ? 'bg-sky-950/15' : hasRegisteredLeave ? 'bg-purple-950/15' : ''
                                                 }`}
                                             >
-                                                <td className="p-1.5 sm:p-3.5 font-bold text-gray-400 font-mono text-center text-[10px] sm:text-xs">{index + 1}</td>
-                                                <td className="p-1.5 sm:p-3.5">
-                                                    <div className="flex items-center gap-1 sm:gap-2">
-                                                        <div className={`w-6 h-6 sm:w-7 sm:h-7 rounded-lg flex items-center justify-center text-[10px] sm:text-xs font-bold shrink-0 ${
+                                                <td className="p-3.5 font-bold text-gray-400 font-mono text-center text-xs border-l border-blue-500/15">{index + 1}</td>
+                                                <td className="p-3.5 border-l border-blue-500/15">
+                                                    <div className="flex items-center gap-2 min-w-0">
+                                                        <div className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs font-bold shrink-0 ${
                                                             emp.checkInTime 
                                                                 ? hasQuarterDayDeduction
                                                                     ? 'bg-red-600 text-white shadow-sm'
                                                                     : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30' 
                                                                 : isWeeklyOffOnly
                                                                 ? 'bg-sky-500/20 text-sky-300 border border-sky-500/30'
-                                                                : emp.dayLeave
+                                                                : hasRegisteredLeave
                                                                 ? 'bg-purple-500/20 text-purple-300 border border-purple-500/30'
                                                                 : 'bg-gray-800 text-gray-400 border border-white/10'
                                                         }`}>
                                                             {(emp.name || emp.username || '?').charAt(0)}
                                                         </div>
-                                                        <div className="min-w-0">
-                                                            <div className="font-bold text-white flex items-center gap-1 flex-wrap">
-                                                                {canOpenDetails ? (
-                                                                    <button
-                                                                        type="button"
-                                                                        onClick={() => setSelectedEmployeeDetailRow(emp)}
-                                                                        className="text-[11px] sm:text-xs text-white hover:text-blue-300 underline decoration-blue-400/50 underline-offset-2 truncate max-w-[85px] sm:max-w-none cursor-pointer text-right font-bold"
-                                                                        title="اضغط لعرض تفاصيل البريك والخصومات والفروع"
-                                                                    >
-                                                                        {emp.name || emp.username || 'موظف'}
-                                                                    </button>
-                                                                ) : (
-                                                                    <span className="text-[11px] sm:text-xs truncate max-w-[85px] sm:max-w-none">{emp.name || emp.username || 'موظف'}</span>
-                                                                )}
-                                                                {isCurrentUser && (
-                                                                    <span className="text-[8px] sm:text-[10px] bg-blue-600/30 text-blue-400 px-1 py-0.2 rounded border border-blue-500/30 font-bold shrink-0">
-                                                                        أنت
-                                                                    </span>
-                                                                )}
-                                                                {emp.isWeeklyOff && (
-                                                                    <span className="text-[8px] sm:text-[10px] bg-sky-500/20 text-sky-300 px-1.5 py-0.5 rounded border border-sky-400/30 font-bold shrink-0">
-                                                                        إجازة أسبوعية
-                                                                    </span>
-                                                                )}
-                                                            </div>
-                                                            <span className="text-[9px] sm:text-[10px] text-gray-500 font-mono hidden sm:block truncate">@{emp.username || emp.key}</span>
+                                                        <div className="flex items-center gap-1.5 min-w-0">
+                                                            <span className={`text-xs font-bold truncate ${
+                                                                canOpenDetails ? 'text-white underline decoration-cyan-400/50 underline-offset-2' : 'text-white'
+                                                            }`}>
+                                                                {emp.name || emp.username || 'موظف'}
+                                                            </span>
+                                                            {isCurrentUser && (
+                                                                <span className="text-[10px] bg-blue-600/30 text-blue-400 px-1.5 py-0.5 rounded border border-blue-500/30 font-bold shrink-0">
+                                                                    أنت
+                                                                </span>
+                                                            )}
                                                         </div>
                                                     </div>
                                                 </td>
-                                                <td className="p-1.5 sm:p-3.5 text-gray-300 font-medium">
-                                                    <div className="flex items-center gap-1">
-                                                        <Building2 size={12} className="text-gray-400 shrink-0 hidden sm:inline" />
-                                                        <span className="text-[10px] sm:text-xs truncate max-w-[60px] sm:max-w-none">{emp.branch}</span>
-                                                    </div>
-                                                </td>
-                                                <td className="p-1.5 sm:p-3.5 text-center">
-                                                    {isAnnualOrCasual ? (
-                                                        <span className="px-2 py-0.5 rounded-lg text-[10px] sm:text-xs font-black bg-purple-500/20 text-purple-300 border border-purple-500/30 whitespace-nowrap">
+                                                {user.role === 'admin' && (
+                                                    <td className="p-3.5 text-gray-300 font-medium border-l border-blue-500/15">
+                                                        <div className="flex items-center gap-1">
+                                                            <Building2 size={12} className="text-gray-400 shrink-0" />
+                                                            <span className="text-xs truncate">{emp.branch}</span>
+                                                        </div>
+                                                    </td>
+                                                )}
+                                                <td className="p-3.5 text-center border-l border-blue-500/15 whitespace-nowrap">
+                                                    {hasRegisteredLeave ? (
+                                                        <span className="px-2.5 py-1 rounded-lg text-xs font-black bg-purple-500/20 text-purple-300 border border-purple-500/30">
                                                             إجازة
                                                         </span>
-                                                    ) : isUnpaidAbsence ? (
-                                                        <span className="px-2 py-0.5 rounded-lg text-[10px] sm:text-xs font-black bg-rose-500/20 text-rose-300 border border-rose-500/30 whitespace-nowrap">
-                                                            {user.role === 'admin' ? 'مخصوم من الراتب' : 'غيااااب'}
-                                                        </span>
                                                     ) : isWeeklyOffOnly ? (
-                                                        <span className="px-2 py-0.5 rounded-lg text-[10px] sm:text-xs font-black bg-sky-500/20 text-sky-300 border border-sky-500/30 whitespace-nowrap">
-                                                            إجازة أسبوعية
+                                                        <span className="px-2.5 py-1 rounded-lg text-xs font-black bg-sky-500/20 text-sky-300 border border-sky-500/30">
+                                                            إجازة
                                                         </span>
                                                     ) : emp.checkInTime ? (
-                                                        <div className={`inline-flex items-center justify-center gap-1 px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-md sm:rounded-lg font-mono font-bold text-[10px] sm:text-xs ${
+                                                        <div className={`inline-flex items-center justify-center gap-1 px-2.5 py-1 rounded-lg font-mono font-bold text-xs ${
                                                             hasQuarterDayDeduction 
                                                                 ? 'bg-red-600 text-white shadow-sm border border-red-500' 
                                                                 : 'bg-emerald-500/10 text-emerald-300 border border-emerald-500/20'
-                                                        }`} dir="ltr" title={hasQuarterDayDeduction ? 'تأخير! تم خصم ربع يوم' : ''}>
-                                                            <Clock size={11} className="hidden sm:inline" />
+                                                        }`} dir="ltr">
+                                                            <Clock size={11} />
                                                             <span>{emp.checkInTime}</span>
                                                         </div>
-                                                    ) : emp.dayLeave ? (
-                                                        <span className="px-2 py-0.5 rounded-lg text-[10px] sm:text-xs font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30 whitespace-nowrap">
-                                                            إجازة
-                                                        </span>
                                                     ) : (
-                                                        <span className="text-gray-500 text-[10px] sm:text-xs italic">لم يسجل</span>
+                                                        <span className="text-gray-500 text-xs italic">لم يسجل</span>
                                                     )}
                                                 </td>
-                                                <td className="p-1.5 sm:p-3.5 text-center">
-                                                    {isAnnualOrCasual ? (
-                                                        <span className="px-2 py-0.5 rounded-lg text-[10px] sm:text-xs font-black bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 whitespace-nowrap">
-                                                            {leaveType === 'annual' ? 'سنوي' : 'عارضة'}
-                                                        </span>
-                                                    ) : isUnpaidAbsence ? (
-                                                        <span className="px-2 py-0.5 rounded-lg text-[10px] sm:text-xs font-bold bg-rose-500/15 text-rose-300 border border-rose-500/30 whitespace-nowrap">
-                                                            {user.role === 'admin' ? 'غياب بإذن' : 'غيااااب'}
+                                                <td className="p-3.5 text-center border-l border-blue-500/15 whitespace-nowrap">
+                                                    {hasRegisteredLeave ? (
+                                                        <span className="px-2.5 py-1 rounded-lg text-xs font-black bg-purple-500/20 text-purple-300 border border-purple-500/30">
+                                                            إجازة
                                                         </span>
                                                     ) : isWeeklyOffOnly ? (
-                                                        <span className="text-sky-300/70 text-[10px] sm:text-xs">-</span>
+                                                        <span className="px-2.5 py-1 rounded-lg text-xs font-black bg-sky-500/20 text-sky-300 border border-sky-500/30">
+                                                            أسبوعية
+                                                        </span>
                                                     ) : emp.checkOutTime ? (
-                                                        <div className="inline-flex items-center justify-center gap-1 px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-md sm:rounded-lg bg-rose-500/10 text-rose-300 border border-rose-500/20 font-mono font-bold text-[10px] sm:text-xs" dir="ltr">
-                                                            <Clock size={11} className="hidden sm:inline" />
+                                                        <div className="inline-flex items-center justify-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/10 text-rose-300 border border-rose-500/20 font-mono font-bold text-xs" dir="ltr">
+                                                            <Clock size={11} />
                                                             <span>{emp.checkOutTime}</span>
                                                         </div>
                                                     ) : emp.checkInTime ? (
-                                                        <span className="text-amber-400/80 font-medium text-[10px] sm:text-xs">قيد العمل</span>
+                                                        <span className="text-amber-400/80 font-medium text-xs">قيد العمل</span>
                                                     ) : (
-                                                        <span className="text-gray-500 text-[10px] sm:text-xs">-</span>
+                                                        <span className="text-gray-500 text-xs">-</span>
                                                     )}
                                                 </td>
-                                                <td className="p-1.5 sm:p-3.5 text-center">
-                                                    {isAnnualOrCasual ? (
-                                                        <span className="px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-full text-[9px] sm:text-[10px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30 whitespace-nowrap">
-                                                            {leaveType === 'annual' ? 'سنوي' : 'عارضة'}
-                                                        </span>
-                                                    ) : isUnpaidAbsence ? (
-                                                        <span className="px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-full text-[9px] sm:text-[10px] font-black bg-rose-600/25 text-rose-300 border border-rose-500/40 whitespace-nowrap">
-                                                            {user.role === 'admin' ? 'مخصوم من الراتب' : 'غيااااب'}
-                                                        </span>
-                                                    ) : isWeeklyOffOnly ? (
-                                                        <span className="px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-full text-[9px] sm:text-[10px] font-bold bg-sky-500/20 text-sky-300 border border-sky-500/30 whitespace-nowrap">
-                                                            إجازة أسبوعية
+                                                <td className="p-3.5 text-center border-l border-blue-500/15 whitespace-nowrap">
+                                                    {hasRegisteredLeave || isWeeklyOffOnly ? (
+                                                        <span className="text-gray-500 text-xs">-</span>
+                                                    ) : hasQuarterDayDeduction ? (
+                                                        <span className="px-2.5 py-1 rounded-full text-[11px] font-black bg-red-600 text-white shadow-sm border border-red-400/60">
+                                                            ربع يوم
                                                         </span>
                                                     ) : emp.checkOutTime ? (
-                                                        hasQuarterDayDeduction ? (
-                                                            <div className="inline-flex flex-col sm:flex-row items-center gap-1">
-                                                                <span className="px-1.5 py-0.5 sm:px-2 sm:py-0.5 rounded-full text-[9px] sm:text-[10px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30 whitespace-nowrap">
-                                                                    انصرف
-                                                                </span>
-                                                                <span className="px-1.5 py-0.5 sm:px-2 sm:py-0.5 rounded-full text-[9px] sm:text-[10px] font-black bg-red-600 text-white border border-red-500 whitespace-nowrap">
-                                                                    ربع يوم
-                                                                </span>
-                                                            </div>
-                                                        ) : (
-                                                            <span className="px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-full text-[9px] sm:text-[10px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30 whitespace-nowrap">
-                                                                انصرف
-                                                            </span>
-                                                        )
+                                                        <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-purple-500/20 text-purple-300 border border-purple-500/30">
+                                                            انصرف
+                                                        </span>
                                                     ) : emp.checkInTime ? (
-                                                        hasQuarterDayDeduction ? (
-                                                            <span className="px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-full text-[9px] sm:text-[10px] font-black bg-red-600 text-white shadow-sm border border-red-500 whitespace-nowrap">
-                                                                خصم ربع يوم
-                                                            </span>
-                                                        ) : (
-                                                            <span className="px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-full text-[9px] sm:text-[10px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 whitespace-nowrap">
-                                                                حاضر
-                                                            </span>
-                                                        )
-                                                    ) : emp.status === 'absent' || emp.autoAbsent ? (
-                                                        <span className="px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-full text-[9px] sm:text-[10px] font-bold bg-gray-800 text-rose-400 border border-rose-500/30 whitespace-nowrap">
-                                                            {emp.autoAbsent ? 'غياب تلقائي' : 'غياب'}
+                                                        <span className="px-2.5 py-1 rounded-full text-[11px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                                                            حاضر
                                                         </span>
                                                     ) : (
-                                                        <span className="px-1.5 py-0.5 sm:px-2.5 sm:py-1 rounded-full text-[9px] sm:text-[10px] font-bold bg-gray-800 text-gray-400 border border-white/5 whitespace-nowrap">
-                                                            -
-                                                        </span>
+                                                        <span className="text-gray-500 text-xs">-</span>
                                                     )}
                                                 </td>
                                                 {user.role === 'admin' && (
-                                                    <td className="p-1.5 sm:p-3.5 text-center">
+                                                    <td className="p-3.5 text-center" onClick={(e) => e.stopPropagation()}>
                                                         <button
                                                             type="button"
                                                             onClick={() => handleDeleteSingleAttendance(emp.key, emp.name)}
-                                                            className="p-1 sm:p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/30 text-rose-400 hover:text-rose-200 transition cursor-pointer"
+                                                            className="p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/30 text-rose-400 hover:text-rose-200 transition cursor-pointer"
                                                             title={`حذف تسجيل ${emp.name}`}
                                                         >
                                                             <Trash2 size={13} />
@@ -3993,9 +4128,9 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
             {/* ========================================================= */}
             {/* Employee Daily Details Modal (Break + Penalties + Branches)*/}
             {/* ========================================================= */}
-            {selectedEmployeeDetailRow && (user.role === 'admin' || selectedEmployeeDetailRow.key === userIdentifier || selectedEmployeeDetailRow.username === user.username) && (
+            {selectedEmployeeDetailRow && user.role === 'admin' && (
                 <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-black/85 backdrop-blur-md animate-in fade-in">
-                    <div className="w-full max-w-lg bg-gray-900 text-white rounded-3xl border border-blue-500/30 shadow-2xl overflow-hidden animate-in zoom-in-95 flex flex-col max-h-[90vh]">
+                    <div className="w-full max-w-lg bg-gray-900 text-white rounded-3xl border border-cyan-400/50 shadow-[0_0_30px_rgba(34,211,238,0.25)] overflow-hidden animate-in zoom-in-95 flex flex-col max-h-[90vh]">
                         <div className="p-4 sm:p-5 bg-gradient-to-r from-blue-950 via-gray-900 to-gray-900 border-b border-white/10 flex items-center justify-between gap-3">
                             <div className="min-w-0">
                                 <h3 className="text-base sm:text-lg font-black text-white truncate">
@@ -4015,32 +4150,45 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
                         </div>
 
                         <div className="p-4 sm:p-5 space-y-4 overflow-y-auto text-xs">
-                            {/* الحضور الصباحي والخصم */}
+                            {/* فرع الحضور وفرع الانصراف والخصم */}
                             <div className="grid grid-cols-2 gap-2.5">
-                                <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/25">
-                                    <span className="text-[11px] text-emerald-300 font-bold block mb-1">الحضور الصباحي</span>
+                                <div className="p-3 rounded-2xl bg-emerald-500/10 border border-emerald-500/30">
+                                    <span className="text-[11px] text-emerald-300 font-bold block mb-1">فرع ووقت الحضور</span>
                                     <span className="font-mono font-black text-sm text-white block" dir="ltr">
                                         {selectedEmployeeDetailRow.checkInTime || '-'}
                                     </span>
-                                    <span className="text-[11px] text-gray-300 block mt-0.5">{selectedEmployeeDetailRow.branch}</span>
-                                </div>
-                                <div className={`p-3 rounded-2xl border ${
-                                    selectedEmployeeDetailRow.isLate
-                                        ? 'bg-rose-500/15 border-rose-500/35'
-                                        : 'bg-white/5 border-white/10'
-                                }`}>
-                                    <span className="text-[11px] text-gray-300 font-bold block mb-1">التأخيرات والخصومات</span>
-                                    <span className={`font-black text-sm block ${selectedEmployeeDetailRow.isLate ? 'text-rose-300' : 'text-emerald-300'}`}>
-                                        {selectedEmployeeDetailRow.isLate
-                                            ? (selectedEmployeeDetailRow.delayPenalty || 'خصم ربع يوم')
-                                            : 'لا يوجد خصومات'}
+                                    <span className="text-[11px] text-emerald-200 font-bold block mt-1 break-words">
+                                        {selectedEmployeeDetailRow.checkInTime ? selectedEmployeeDetailRow.branch : 'لم يسجل حضور'}
                                     </span>
-                                    {selectedEmployeeDetailRow.checkOutTime && (
-                                        <span className="text-[11px] text-purple-300 font-mono block mt-1" dir="ltr">
-                                            انصراف: {selectedEmployeeDetailRow.checkOutTime}
-                                        </span>
-                                    )}
                                 </div>
+                                <div className="p-3 rounded-2xl bg-purple-500/10 border border-purple-500/30">
+                                    <span className="text-[11px] text-purple-300 font-bold block mb-1">فرع ووقت الانصراف</span>
+                                    <span className="font-mono font-black text-sm text-white block" dir="ltr">
+                                        {selectedEmployeeDetailRow.checkOutTime || '-'}
+                                    </span>
+                                    <span className="text-[11px] text-purple-200 font-bold block mt-1 break-words">
+                                        {selectedEmployeeDetailRow.checkOutTime
+                                            ? (selectedEmployeeDetailRow.checkOutBranch ||
+                                                (Array.isArray(selectedEmployeeDetailRow.branchVisits)
+                                                    ? [...selectedEmployeeDetailRow.branchVisits].reverse().find((v: AttendanceBranchVisit) => v.type === 'check_out')?.branchName
+                                                    : null) ||
+                                                selectedEmployeeDetailRow.branch)
+                                            : 'لم يسجل انصراف بعد'}
+                                    </span>
+                                </div>
+                            </div>
+
+                            <div className={`p-3 rounded-2xl border flex items-center justify-between gap-2 ${
+                                selectedEmployeeDetailRow.isLate
+                                    ? 'bg-rose-500/15 border-rose-500/35'
+                                    : 'bg-white/5 border-white/10'
+                            }`}>
+                                <span className="text-xs text-gray-200 font-bold">التأخيرات والخصومات</span>
+                                <span className={`font-black text-xs sm:text-sm ${selectedEmployeeDetailRow.isLate ? 'text-rose-300' : 'text-emerald-300'}`}>
+                                    {selectedEmployeeDetailRow.isLate
+                                        ? (selectedEmployeeDetailRow.delayPenalty || 'ربع يوم')
+                                        : 'لا يوجد خصومات'}
+                                </span>
                             </div>
 
                             {selectedEmployeeDetailRow.isOutOfRange && (
@@ -4145,8 +4293,8 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
                                     <BookOpen size={18} className="text-blue-400" />
                                     <span>سجل الحضور والانصراف الشخصي: {getFirstName(user.name || user.username)}</span>
                                 </h3>
-                                <p className="text-[11px] text-gray-400 mt-0.5 font-mono">
-                                    الدورة الحالية: من {personalCycleHistory.cycleStartStr} إلى {personalCycleHistory.cycleEndStr}
+                                <p className="text-[11px] text-cyan-300 mt-0.5 font-bold">
+                                    شهر العرض: {personalCycleHistory.monthLabel} ({personalCycleHistory.cycleStartStr} ← {personalCycleHistory.cycleEndStr})
                                 </p>
                             </div>
                             <button
@@ -4155,6 +4303,38 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
                                 className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-gray-400 hover:text-white transition cursor-pointer"
                             >
                                 <X size={18} />
+                            </button>
+                        </div>
+
+                        {/* أزرار التنقل بين الأشهر المسجلة فقط (الشهر السابق / الشهر الحالي) */}
+                        <div className="grid grid-cols-2 gap-2 px-3 sm:px-4 pt-3 bg-gray-950/70">
+                            <button
+                                type="button"
+                                disabled={!personalCycleHistory.prevMonthKey}
+                                onClick={() => {
+                                    if (personalCycleHistory.prevMonthKey) {
+                                        setSelectedPersonalMonth(personalCycleHistory.prevMonthKey);
+                                    }
+                                }}
+                                className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-black flex items-center justify-center gap-1.5 transition ${
+                                    personalCycleHistory.prevMonthKey
+                                        ? 'bg-slate-800 hover:bg-slate-700 text-white border-blue-400/40 hover:border-cyan-400 cursor-pointer active:scale-95'
+                                        : 'bg-slate-900/50 text-slate-600 border-white/5 cursor-not-allowed opacity-50'
+                                }`}
+                                title={personalCycleHistory.prevMonthKey ? 'الانتقال إلى الشهر السابق المسجل' : 'لا توجد أشهر سابقة مسجلة'}
+                            >
+                                <span>الشهر السابق</span>
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setSelectedPersonalMonth(personalCycleHistory.currentMonthKey)}
+                                className={`min-h-[44px] px-3 py-2 rounded-xl border text-xs font-black flex items-center justify-center gap-1.5 transition cursor-pointer active:scale-95 ${
+                                    personalCycleHistory.isCurrentMonth
+                                        ? 'bg-blue-600 text-white border-cyan-300/60 shadow-[0_0_14px_rgba(59,130,246,0.45)]'
+                                        : 'bg-slate-800 hover:bg-slate-700 text-blue-200 border-blue-400/40 hover:border-cyan-400'
+                                }`}
+                            >
+                                <span>الشهر الحالي</span>
                             </button>
                         </div>
 
@@ -4167,7 +4347,7 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
                                 </span>
                             </div>
                             <div className="p-2.5 sm:p-3 rounded-2xl bg-amber-500/15 border border-amber-500/30 text-center">
-                                <span className="text-[10px] sm:text-xs font-bold text-amber-300 block">أيام غير مسجل بها حضور</span>
+                                <span className="text-[10px] sm:text-xs font-bold text-amber-300 block">أيام غير مسجل بها</span>
                                 <span className="text-xl sm:text-2xl font-black text-white font-mono mt-0.5 block">
                                     {personalCycleHistory.unrecordedDays}
                                 </span>
@@ -4184,39 +4364,50 @@ export const Attendance: React.FC<Props> = ({ user, theme, markets, isActive = t
                         <div className="p-3 sm:p-4 overflow-y-auto overflow-x-hidden flex-1">
                             {personalCycleHistory.rows.length === 0 ? (
                                 <div className="p-8 text-center text-gray-400 text-xs font-bold">
-                                    لا توجد بيانات مسجلة في الدورة الحالية حتى الآن.
+                                    لا توجد بيانات مسجلة في هذا الشهر حتى الآن.
                                 </div>
                             ) : (
-                                <table className="w-full text-right text-[11px] sm:text-xs border-collapse">
+                                <table className="w-full table-fixed text-right text-[10.5px] sm:text-xs border-collapse border border-blue-500/30 rounded-xl overflow-hidden">
                                     <thead>
-                                        <tr className="bg-gray-800/90 text-gray-300 border-b border-white/10">
-                                            <th className="p-2">اليوم</th>
-                                            <th className="p-2 text-center">التاريخ</th>
-                                            <th className="p-2 text-center">الحضور</th>
-                                            <th className="p-2 text-center">الانصراف</th>
-                                            <th className="p-2 text-center">الخصومات</th>
+                                        <tr className="bg-gray-800/95 text-cyan-300 border-b border-blue-500/40">
+                                            <th className="p-1.5 sm:p-2 w-[18%] border-l border-blue-500/15">اليوم</th>
+                                            <th className="p-1.5 sm:p-2 w-[23%] text-center border-l border-blue-500/15">التاريخ</th>
+                                            <th className="p-1.5 sm:p-2 w-[20%] text-center border-l border-blue-500/15">الحضور</th>
+                                            <th className="p-1.5 sm:p-2 w-[20%] text-center border-l border-blue-500/15">الانصراف</th>
+                                            <th className="p-1.5 sm:p-2 w-[19%] text-center">الخصم</th>
                                         </tr>
                                     </thead>
-                                    <tbody className="divide-y divide-white/5">
+                                    <tbody>
                                         {personalCycleHistory.rows.map((r) => (
-                                            <tr key={r.date} className={r.isUnrecorded ? 'bg-amber-500/5' : ''}>
-                                                <td className="p-2 font-bold text-white">{r.dayName}</td>
-                                                <td className="p-2 text-center font-mono text-gray-300" dir="ltr">{r.date}</td>
-                                                <td className="p-2 text-center font-mono">
-                                                    <span className={r.isPresent ? 'text-emerald-300 font-bold' : r.isUnrecorded ? 'text-amber-300 font-bold' : 'text-sky-300 font-bold'}>
+                                            <tr
+                                                key={r.date}
+                                                className={`border-b border-blue-500/20 transition-all hover:bg-blue-500/10 hover:shadow-[inset_0_0_10px_rgba(34,211,238,0.4)] ${
+                                                    r.isUnrecorded ? 'bg-amber-500/5' : r.isLeave ? 'bg-purple-950/15' : r.isWeekly ? 'bg-sky-950/15' : ''
+                                                }`}
+                                            >
+                                                <td className="p-1.5 sm:p-2 font-bold text-white truncate border-l border-blue-500/15">{r.dayName}</td>
+                                                <td className="p-1.5 sm:p-2 text-center font-mono text-gray-300 whitespace-nowrap border-l border-blue-500/15" dir="ltr">{r.date}</td>
+                                                <td className="p-1.5 sm:p-2 text-center font-mono whitespace-nowrap border-l border-blue-500/15">
+                                                    <span className={
+                                                        r.isLeave ? 'text-purple-300 font-black' : r.isWeekly ? 'text-sky-300 font-black' : r.isPresent ? 'text-emerald-300 font-bold' : r.isUnrecorded ? 'text-amber-300 font-bold' : 'text-gray-400 font-bold'
+                                                    }>
                                                         {r.checkInTime}
                                                     </span>
                                                 </td>
-                                                <td className="p-2 text-center font-mono text-purple-300">
-                                                    {r.checkOutTime || '-'}
+                                                <td className="p-1.5 sm:p-2 text-center font-mono whitespace-nowrap border-l border-blue-500/15">
+                                                    <span className={
+                                                        r.isLeave ? 'text-purple-300 font-black' : r.isWeekly ? 'text-sky-300 font-black' : 'text-purple-200 font-bold'
+                                                    }>
+                                                        {r.checkOutTime || '-'}
+                                                    </span>
                                                 </td>
-                                                <td className="p-2 text-center">
-                                                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap ${
+                                                <td className="p-1.5 sm:p-2 text-center whitespace-nowrap">
+                                                    <span className={`px-1.5 py-0.5 rounded-full text-[9.5px] sm:text-[10px] font-bold ${
                                                         r.hasPenalty
-                                                            ? 'bg-rose-500/20 text-rose-300 border border-rose-500/30'
-                                                            : 'bg-emerald-500/10 text-emerald-300'
+                                                            ? 'bg-rose-600/85 text-white border border-rose-400/50'
+                                                            : 'text-emerald-300/80'
                                                     }`}>
-                                                        {r.penaltyText}
+                                                        {r.hasPenalty ? r.penaltyText : '-'}
                                                     </span>
                                                 </td>
                                             </tr>

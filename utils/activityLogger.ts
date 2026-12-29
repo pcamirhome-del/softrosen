@@ -278,7 +278,8 @@ export const mapFirebaseWriteToActivityLabel = (path: string, opType: string): s
         clean.startsWith('status/') ||
         clean.startsWith('user_activity_logs/') ||
         clean.startsWith('user_activity_months/') ||
-        clean.startsWith('trusted_admin_devices/')
+        clean.startsWith('trusted_admin_devices/') ||
+        clean.startsWith('leave_chat_sessions/')
     ) {
         return null;
     }
@@ -305,6 +306,9 @@ export const mapFirebaseWriteToActivityLabel = (path: string, opType: string): s
     if (clean.startsWith('targets/')) {
         if (opType === 'transaction_inc') return null; // Already captured alongside 'تسجيل مبيعات'
         return 'تحديث بيانات التارجت';
+    }
+    if (clean.startsWith('leave_requests/')) {
+        return opType === 'update' ? 'مراجعة طلب إجازة' : 'تقديم طلب إجازة';
     }
     if (clean.startsWith('device_requests/')) {
         return 'مراجعة طلب إضافة هاتف';

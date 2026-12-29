@@ -749,63 +749,66 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                 </div>
             )}
 
-            {/* Admin Filter: Select Employee to view their specific branches */}
-            {user.role === 'admin' && usersList.length > 0 && (
-                <div className="bg-gray-900/70 border border-purple-500/20 p-4 rounded-3xl flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-                    <div className="flex items-center gap-2 text-xs font-bold text-purple-300">
-                        <Shield size={16} />
-                        <span>تصفية الفروع حسب الموظف المسجل له (اختياري للإدارة):</span>
-                    </div>
-                    <select
-                        value={adminSelectedEmployee}
-                        onChange={e => setAdminSelectedEmployee(e.target.value)}
-                        className="bg-gray-800 text-white border border-white/10 rounded-xl p-2.5 text-xs font-bold outline-none focus:border-purple-500"
-                    >
-                        <option value="all">عرض كل الفروع المسجلة لجميع الموظفين</option>
-                        {usersList.map(u => (
-                            <option key={u.key || u.username} value={u.key || u.username}>
-                                فروع الموظف: {u.name} ({u.username})
-                            </option>
-                        ))}
-                    </select>
-                </div>
-            )}
-
             {/* Main Interactive Form Card: Branch Selection & Contact Registration */}
             <div className="bg-gray-900/90 border border-white/10 p-4 sm:p-6 rounded-3xl shadow-2xl space-y-6">
-                {/* Top Section: اختر الفرع + زر أضف فرع */}
-                <div className="flex flex-col sm:flex-row items-stretch sm:items-end justify-between gap-3 pb-4 border-b border-white/10">
-                    <div className="flex-1 min-w-0">
-                        <label className="block text-xs sm:text-sm font-bold text-gray-300 mb-2 flex items-center gap-1.5">
-                            <Building2 size={16} className="text-blue-400" />
-                            <span>اختر الفرع:</span>
-                        </label>
-                        <select
-                            value={selectedBranch}
-                            onChange={e => setSelectedBranch(e.target.value)}
-                            className="w-full bg-gray-800 text-white border border-white/20 p-3 sm:p-3.5 rounded-2xl text-sm font-bold outline-none focus:border-blue-500 transition shadow-inner"
-                        >
-                            {employeeRegisteredBranches.length === 0 ? (
-                                <option value="">لا توجد فروع مسجلة لك حالياً</option>
-                            ) : (
-                                employeeRegisteredBranches.map(branch => (
-                                    <option key={branch} value={branch}>
-                                        {branch}
-                                    </option>
-                                ))
-                            )}
-                        </select>
+                {/* Top Section: تصفية الموظف (للمدير فقط بالاسم الإنجليزي) + اختر الفرع في سطر واحد، وأسفلهما زر أضف فرع للمدير فقط */}
+                <div className="space-y-3 pb-4 border-b border-white/10">
+                    <div className={user.role === 'admin' && usersList.length > 0 ? 'grid grid-cols-2 gap-2 sm:gap-3 items-end' : 'w-full'}>
+                        {user.role === 'admin' && usersList.length > 0 && (
+                            <div className="min-w-0">
+                                <label className="block text-[11px] sm:text-xs font-bold text-purple-300 mb-1.5 flex items-center gap-1 truncate">
+                                    <Shield size={13} className="shrink-0" />
+                                    <span className="truncate">تصفية بالموظف:</span>
+                                </label>
+                                <select
+                                    value={adminSelectedEmployee}
+                                    onChange={e => setAdminSelectedEmployee(e.target.value)}
+                                    className="w-full min-w-0 bg-gray-800 text-white border border-purple-500/30 px-2.5 sm:px-3 py-3 sm:py-3.5 rounded-2xl text-xs sm:text-sm font-bold outline-none focus:border-purple-500 transition shadow-inner dir-ltr text-right"
+                                >
+                                    <option value="all">كل الموظفين</option>
+                                    {usersList.map(u => (
+                                        <option key={u.key || u.username} value={u.key || u.username}>
+                                            {u.username}
+                                        </option>
+                                    ))}
+                                </select>
+                            </div>
+                        )}
+
+                        <div className="min-w-0">
+                            <label className="block text-[11px] sm:text-xs font-bold text-gray-300 mb-1.5 flex items-center gap-1 truncate">
+                                <Building2 size={14} className="text-blue-400 shrink-0" />
+                                <span className="truncate">اختر الفرع:</span>
+                            </label>
+                            <select
+                                value={selectedBranch}
+                                onChange={e => setSelectedBranch(e.target.value)}
+                                className="w-full min-w-0 bg-gray-800 text-white border border-white/20 px-2.5 sm:px-3.5 py-3 sm:py-3.5 rounded-2xl text-xs sm:text-sm font-bold outline-none focus:border-blue-500 transition shadow-inner"
+                            >
+                                {employeeRegisteredBranches.length === 0 ? (
+                                    <option value="">لا توجد فروع مسجلة</option>
+                                ) : (
+                                    employeeRegisteredBranches.map(branch => (
+                                        <option key={branch} value={branch}>
+                                            {branch}
+                                        </option>
+                                    ))
+                                )}
+                            </select>
+                        </div>
                     </div>
 
-                    {/* زر أضف فرع بجانب القائمة المنسدلة كما هو مطلوب */}
-                    <button
-                        type="button"
-                        onClick={() => setShowAddBranchModal(true)}
-                        className="bg-blue-600 hover:bg-blue-500 text-white px-4 py-3 sm:py-3.5 rounded-2xl font-bold flex items-center justify-center gap-2 transition text-sm shadow-xl active:scale-95 cursor-pointer shrink-0"
-                    >
-                        <Plus size={18} />
-                        <span>أضف فرع</span>
-                    </button>
+                    {/* زر أضف فرع أسفل القوائم المنسدلة (للمدير Admin فقط ولا يظهر للموظفين) */}
+                    {user.role === 'admin' && (
+                        <button
+                            type="button"
+                            onClick={() => setShowAddBranchModal(true)}
+                            className="w-full sm:w-auto bg-blue-600 hover:bg-blue-500 text-white px-5 py-2.5 sm:py-3 rounded-2xl font-bold flex items-center justify-center gap-2 transition text-xs sm:text-sm shadow-xl active:scale-95 cursor-pointer"
+                        >
+                            <Plus size={17} />
+                            <span>أضف فرع</span>
+                        </button>
+                    )}
                 </div>
 
                 {selectedBranch ? (
@@ -839,7 +842,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                         key={sup.id} 
                                         className="bg-gray-900/70 p-2.5 sm:p-4 rounded-2xl border border-white/5 space-y-2 transition hover:border-blue-500/30"
                                     >
-                                        <div className="grid grid-cols-2 gap-2 sm:gap-3 items-center">
+                                        <div className="grid grid-cols-2 gap-2 sm:gap-3 items-end">
                                             {/* اسم المشرف */}
                                             <div className="min-w-0">
                                                 <label className="block text-[10px] sm:text-xs font-bold text-gray-300 mb-1 truncate">
@@ -850,53 +853,22 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                                     value={sup.name}
                                                     onChange={e => handleUpdateSupervisorField(sup.id, 'name', e.target.value)}
                                                     placeholder="اسم المشرف..."
-                                                    className="w-full bg-gray-800 text-white border border-white/10 px-2 sm:px-3 py-2 sm:py-2.5 rounded-xl text-xs sm:text-sm font-bold outline-none focus:border-blue-500 transition"
+                                                    className="w-full min-w-0 bg-gray-800 text-white border border-white/10 px-2 sm:px-3 py-2 sm:py-2.5 rounded-xl text-xs sm:text-sm font-bold outline-none focus:border-blue-500 transition"
                                                 />
                                             </div>
 
-                                            {/* رقم المشرف بجانبه تماماً في الهاتف */}
+                                            {/* رقم المشرف بجانبه بكامل عرضه */}
                                             <div className="min-w-0">
                                                 <label className="block text-[10px] sm:text-xs font-bold text-gray-300 mb-1 truncate">
                                                     رقم المشرف {supervisors.length > 1 ? `(${idx + 1})` : ''}
                                                 </label>
-                                                <div className="flex items-center gap-1">
-                                                    <input
-                                                        type="tel"
-                                                        value={sup.phone}
-                                                        onChange={e => handleUpdateSupervisorField(sup.id, 'phone', e.target.value)}
-                                                        placeholder="01012345678"
-                                                        className="w-full min-w-0 bg-gray-800 text-white border border-white/10 px-2 sm:px-2.5 py-2 sm:py-2.5 rounded-xl text-xs sm:text-sm font-mono font-bold outline-none focus:border-blue-500 transition dir-ltr text-right"
-                                                    />
-                                                    {sup.phone && (
-                                                        <a
-                                                            href={`tel:${sup.phone}`}
-                                                            className="p-2 sm:p-2.5 bg-blue-600/30 hover:bg-blue-600 text-blue-300 hover:text-white rounded-xl transition shrink-0"
-                                                            title="اتصال مباشر"
-                                                        >
-                                                            <Phone size={14} />
-                                                        </a>
-                                                    )}
-                                                    {sup.phone && (
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => handleCopyPhone(sup.phone)}
-                                                            className="p-2 sm:p-2.5 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white rounded-xl border border-white/10 transition shrink-0"
-                                                            title="نسخ الرقم"
-                                                        >
-                                                            {copiedPhone === sup.phone ? <Check size={14} className="text-emerald-400" /> : <Copy size={14} />}
-                                                        </button>
-                                                    )}
-                                                    {supervisors.length > 1 && (
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => handleRemoveSupervisorRow(sup.id)}
-                                                            className="p-2 sm:p-2.5 text-rose-400 hover:bg-rose-500/20 rounded-xl transition shrink-0"
-                                                            title="حذف هذا المشرف"
-                                                        >
-                                                            <Trash2 size={14} />
-                                                        </button>
-                                                    )}
-                                                </div>
+                                                <input
+                                                    type="tel"
+                                                    value={sup.phone}
+                                                    onChange={e => handleUpdateSupervisorField(sup.id, 'phone', e.target.value)}
+                                                    placeholder="01012345678"
+                                                    className="w-full min-w-0 bg-gray-800 text-white border border-white/10 px-2 sm:px-2.5 py-2 sm:py-2.5 rounded-xl text-xs sm:text-sm font-mono font-bold outline-none focus:border-blue-500 transition dir-ltr text-right"
+                                                />
                                             </div>
                                         </div>
                                     </div>
@@ -933,7 +905,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                         key={man.id} 
                                         className="bg-gray-900/70 p-2.5 sm:p-4 rounded-2xl border border-white/5 space-y-2 transition hover:border-emerald-500/30"
                                     >
-                                        <div className="grid grid-cols-2 gap-2 sm:gap-3 items-center">
+                                        <div className="grid grid-cols-2 gap-2 sm:gap-3 items-end">
                                             {/* اسم مدير الفرع */}
                                             <div className="min-w-0">
                                                 <label className="block text-[10px] sm:text-xs font-bold text-gray-300 mb-1 truncate">
@@ -944,53 +916,22 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                                     value={man.name}
                                                     onChange={e => handleUpdateManagerField(man.id, 'name', e.target.value)}
                                                     placeholder="اسم مدير الفرع..."
-                                                    className="w-full bg-gray-800 text-white border border-white/10 px-2 sm:px-3 py-2 sm:py-2.5 rounded-xl text-xs sm:text-sm font-bold outline-none focus:border-emerald-500 transition"
+                                                    className="w-full min-w-0 bg-gray-800 text-white border border-white/10 px-2 sm:px-3 py-2 sm:py-2.5 rounded-xl text-xs sm:text-sm font-bold outline-none focus:border-emerald-500 transition"
                                                 />
                                             </div>
 
-                                            {/* رقم مدير الفرع بجانبه تماماً في الهاتف */}
+                                            {/* رقم مدير الفرع بجانبه بكامل عرضه */}
                                             <div className="min-w-0">
                                                 <label className="block text-[10px] sm:text-xs font-bold text-gray-300 mb-1 truncate">
                                                     رقم مدير الفرع {managers.length > 1 ? `(${idx + 1})` : ''}
                                                 </label>
-                                                <div className="flex items-center gap-1">
-                                                    <input
-                                                        type="tel"
-                                                        value={man.phone}
-                                                        onChange={e => handleUpdateManagerField(man.id, 'phone', e.target.value)}
-                                                        placeholder="01012345678"
-                                                        className="w-full min-w-0 bg-gray-800 text-white border border-white/10 px-2 sm:px-2.5 py-2 sm:py-2.5 rounded-xl text-xs sm:text-sm font-mono font-bold outline-none focus:border-emerald-500 transition dir-ltr text-right"
-                                                    />
-                                                    {man.phone && (
-                                                        <a
-                                                            href={`tel:${man.phone}`}
-                                                            className="p-2 sm:p-2.5 bg-emerald-600/30 hover:bg-emerald-600 text-emerald-300 hover:text-white rounded-xl transition shrink-0"
-                                                            title="اتصال مباشر"
-                                                        >
-                                                            <Phone size={14} />
-                                                        </a>
-                                                    )}
-                                                    {man.phone && (
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => handleCopyPhone(man.phone)}
-                                                            className="p-2 sm:p-2.5 bg-gray-800 hover:bg-gray-700 text-gray-300 hover:text-white rounded-xl border border-white/10 transition shrink-0"
-                                                            title="نسخ الرقم"
-                                                        >
-                                                            {copiedPhone === man.phone ? <Check size={14} className="text-emerald-400" /> : <Copy size={14} />}
-                                                        </button>
-                                                    )}
-                                                    {managers.length > 1 && (
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => handleRemoveManagerRow(man.id)}
-                                                            className="p-2 sm:p-2.5 text-rose-400 hover:bg-rose-500/20 rounded-xl transition shrink-0"
-                                                            title="حذف هذا المدير"
-                                                        >
-                                                            <Trash2 size={14} />
-                                                        </button>
-                                                    )}
-                                                </div>
+                                                <input
+                                                    type="tel"
+                                                    value={man.phone}
+                                                    onChange={e => handleUpdateManagerField(man.id, 'phone', e.target.value)}
+                                                    placeholder="01012345678"
+                                                    className="w-full min-w-0 bg-gray-800 text-white border border-white/10 px-2 sm:px-2.5 py-2 sm:py-2.5 rounded-xl text-xs sm:text-sm font-mono font-bold outline-none focus:border-emerald-500 transition dir-ltr text-right"
+                                                />
                                             </div>
                                         </div>
                                     </div>
@@ -1184,7 +1125,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                                                 <span className="font-bold text-white truncate max-w-[80px] sm:max-w-[110px]">{s.name || 'مشرف'}</span>
                                                                 <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
                                                                     <span className="font-mono text-gray-300 font-bold dir-ltr text-[9px] sm:text-xs">{s.phone || '-'}</span>
-                                                                    {s.phone && (
+                                                                    {user.role === 'admin' && s.phone && (
                                                                         <button 
                                                                             type="button"
                                                                             onClick={(e) => { e.stopPropagation(); handleCopyPhone(s.phone); }}
@@ -1219,7 +1160,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                                                 <span className="font-bold text-white truncate max-w-[80px] sm:max-w-[110px]">{m.name || 'مدير'}</span>
                                                                 <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
                                                                     <span className="font-mono text-gray-300 font-bold dir-ltr text-[9px] sm:text-xs">{m.phone || '-'}</span>
-                                                                    {m.phone && (
+                                                                    {user.role === 'admin' && m.phone && (
                                                                         <button 
                                                                             type="button"
                                                                             onClick={(e) => { e.stopPropagation(); handleCopyPhone(m.phone); }}
@@ -1243,7 +1184,7 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                         </div>
                                     </div>
 
-                                    {/* Footer with Edit and Delete options */}
+                                    {/* Footer with Edit option (Delete removed from directory for all users) */}
                                     <div className="pt-2.5 mt-2 border-t border-white/10 flex items-center justify-between gap-1" onClick={e => e.stopPropagation()}>
                                         <button
                                             type="button"
@@ -1251,21 +1192,10 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                                 e.stopPropagation();
                                                 handleOpenEditBranch(branchName);
                                             }}
-                                            className="flex-1 bg-gray-800 hover:bg-gray-700 text-blue-400 hover:text-white py-1 sm:py-1.5 px-2 rounded-xl text-[10px] sm:text-xs font-bold border border-white/5 flex items-center justify-center gap-1 transition"
+                                            className="w-full bg-gray-800 hover:bg-gray-700 text-blue-400 hover:text-white py-1 sm:py-1.5 px-2 rounded-xl text-[10px] sm:text-xs font-bold border border-white/5 flex items-center justify-center gap-1 transition"
                                         >
                                             <Edit2 size={11} />
                                             <span>تعديل</span>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={(e) => {
-                                                e.stopPropagation();
-                                                handleDeleteBranch(branchName);
-                                            }}
-                                            className="bg-gray-800 hover:bg-rose-900/40 text-rose-400 py-1 sm:py-1.5 px-2 rounded-xl text-[10px] sm:text-xs font-bold border border-white/5 flex items-center justify-center transition"
-                                            title="حذف الفرع"
-                                        >
-                                            <Trash2 size={11} />
                                         </button>
                                     </div>
                                 </div>
@@ -1379,15 +1309,6 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                     <span>تعديل</span>
                                 </button>
                                 <button
-                                    type="button"
-                                    onClick={() => handleDeleteBranch(activeDetailBranch)}
-                                    className="bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white px-2.5 py-1.5 rounded-xl text-xs font-bold border border-rose-500/40 flex items-center gap-1 transition cursor-pointer"
-                                    title="حذف هذا الفرع"
-                                >
-                                    <Trash2 size={13} />
-                                    <span className="hidden sm:inline">حذف</span>
-                                </button>
-                                <button
                                     onClick={() => setActiveDetailBranch(null)}
                                     className="text-gray-400 hover:text-white p-1.5 rounded-xl hover:bg-white/5 transition"
                                 >
@@ -1423,8 +1344,8 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                                             <div className="text-xs font-mono font-bold text-blue-300 dir-ltr text-right mt-0.5">{s.phone || '-'}</div>
                                                         </div>
 
-                                                        <div className="flex items-center gap-2">
-                                                            {s.phone && (
+                                                        {user.role === 'admin' && s.phone && (
+                                                            <div className="flex items-center gap-2">
                                                                 <button
                                                                     type="button"
                                                                     onClick={() => handleCopyPhone(s.phone)}
@@ -1437,8 +1358,6 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                                                     {copiedPhone === s.phone ? <Check size={14} className="text-white" /> : <Copy size={14} />}
                                                                     <span>{copiedPhone === s.phone ? 'تم النسخ!' : 'نسخ الرقم'}</span>
                                                                 </button>
-                                                            )}
-                                                            {s.phone && (
                                                                 <a
                                                                     href={`tel:${s.phone}`}
                                                                     className="bg-blue-600 hover:bg-blue-500 text-white px-3 py-1.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition"
@@ -1446,8 +1365,8 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                                                     <Phone size={14} />
                                                                     <span>اتصال</span>
                                                                 </a>
-                                                            )}
-                                                        </div>
+                                                            </div>
+                                                        )}
                                                     </div>
                                                 ))}
                                             </div>
@@ -1472,8 +1391,8 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                                             <div className="text-xs font-mono font-bold text-emerald-300 dir-ltr text-right mt-0.5">{m.phone || '-'}</div>
                                                         </div>
 
-                                                        <div className="flex items-center gap-2">
-                                                            {m.phone && (
+                                                        {user.role === 'admin' && m.phone && (
+                                                            <div className="flex items-center gap-2">
                                                                 <button
                                                                     type="button"
                                                                     onClick={() => handleCopyPhone(m.phone)}
@@ -1486,8 +1405,6 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                                                     {copiedPhone === m.phone ? <Check size={14} className="text-white" /> : <Copy size={14} />}
                                                                     <span>{copiedPhone === m.phone ? 'تم النسخ!' : 'نسخ الرقم'}</span>
                                                                 </button>
-                                                            )}
-                                                            {m.phone && (
                                                                 <a
                                                                     href={`tel:${m.phone}`}
                                                                     className="bg-emerald-600 hover:bg-emerald-500 text-white px-3 py-1.5 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition"
@@ -1495,8 +1412,8 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                                                     <Phone size={14} />
                                                                     <span>اتصال</span>
                                                                 </a>
-                                                            )}
-                                                        </div>
+                                                            </div>
+                                                        )}
                                                     </div>
                                                 ))}
                                             </div>
@@ -1581,43 +1498,44 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                                 />
                                             </div>
 
-                                            {/* الرقم بجانبه في الهاتف */}
+                                            {/* الرقم بجانبه بكامل عرضه */}
                                             <div className="min-w-0">
                                                 <label className="block text-[10px] font-bold text-gray-400 mb-0.5 truncate">
                                                     رقم المشرف {editingBranchData.supervisors.length > 1 ? `(${idx + 1})` : ''}
                                                 </label>
-                                                <div className="flex items-center gap-1">
-                                                    <input
-                                                        type="tel"
-                                                        value={s.phone}
-                                                        onChange={e => {
-                                                            const val = e.target.value;
-                                                            setEditingBranchData(prev => prev ? ({
-                                                                ...prev,
-                                                                supervisors: prev.supervisors.map(item => item.id === s.id ? { ...item, phone: val } : item)
-                                                            }) : null);
-                                                        }}
-                                                        placeholder="01012345678"
-                                                        className="w-full min-w-0 bg-gray-800 text-white border border-white/10 px-2 py-1.5 rounded-lg text-xs font-mono font-bold outline-none focus:border-blue-500 dir-ltr text-right"
-                                                    />
-                                                    {editingBranchData.supervisors.length > 1 && (
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => {
-                                                                setEditingBranchData(prev => prev ? ({
-                                                                    ...prev,
-                                                                    supervisors: prev.supervisors.filter(item => item.id !== s.id)
-                                                                }) : null);
-                                                            }}
-                                                            className="p-1.5 text-rose-400 hover:bg-rose-500/20 rounded-lg shrink-0"
-                                                            title="حذف هذا المشرف"
-                                                        >
-                                                            <Trash2 size={13} />
-                                                        </button>
-                                                    )}
-                                                </div>
+                                                <input
+                                                    type="tel"
+                                                    value={s.phone}
+                                                    onChange={e => {
+                                                        const val = e.target.value;
+                                                        setEditingBranchData(prev => prev ? ({
+                                                            ...prev,
+                                                            supervisors: prev.supervisors.map(item => item.id === s.id ? { ...item, phone: val } : item)
+                                                        }) : null);
+                                                    }}
+                                                    placeholder="01012345678"
+                                                    className="w-full min-w-0 bg-gray-800 text-white border border-white/10 px-2 py-1.5 rounded-lg text-xs font-mono font-bold outline-none focus:border-blue-500 dir-ltr text-right"
+                                                />
                                             </div>
                                         </div>
+                                        {user.role === 'admin' && editingBranchData.supervisors.length > 1 && (
+                                            <div className="flex justify-end pt-1 border-t border-white/5">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setEditingBranchData(prev => prev ? ({
+                                                            ...prev,
+                                                            supervisors: prev.supervisors.filter(item => item.id !== s.id)
+                                                        }) : null);
+                                                    }}
+                                                    className="px-2 py-1 text-rose-400 hover:bg-rose-500/20 rounded-lg shrink-0 flex items-center gap-1 text-[10px] font-bold"
+                                                    title="حذف هذا المشرف"
+                                                >
+                                                    <Trash2 size={12} />
+                                                    <span>حذف</span>
+                                                </button>
+                                            </div>
+                                        )}
                                     </div>
                                 ))}
                             </div>
@@ -1669,43 +1587,44 @@ export const BranchNumbers: React.FC<Props> = ({ user, theme, markets = [] }) =>
                                                 />
                                             </div>
 
-                                            {/* الرقم بجانبه في الهاتف */}
+                                            {/* الرقم بجانبه بكامل عرضه */}
                                             <div className="min-w-0">
                                                 <label className="block text-[10px] font-bold text-gray-400 mb-0.5 truncate">
                                                     رقم مدير الفرع {editingBranchData.managers.length > 1 ? `(${idx + 1})` : ''}
                                                 </label>
-                                                <div className="flex items-center gap-1">
-                                                    <input
-                                                        type="tel"
-                                                        value={m.phone}
-                                                        onChange={e => {
-                                                            const val = e.target.value;
-                                                            setEditingBranchData(prev => prev ? ({
-                                                                ...prev,
-                                                                managers: prev.managers.map(item => item.id === m.id ? { ...item, phone: val } : item)
-                                                            }) : null);
-                                                        }}
-                                                        placeholder="01012345678"
-                                                        className="w-full min-w-0 bg-gray-800 text-white border border-white/10 px-2 py-1.5 rounded-lg text-xs font-mono font-bold outline-none focus:border-emerald-500 dir-ltr text-right"
-                                                    />
-                                                    {editingBranchData.managers.length > 1 && (
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => {
-                                                                setEditingBranchData(prev => prev ? ({
-                                                                    ...prev,
-                                                                    managers: prev.managers.filter(item => item.id !== m.id)
-                                                                }) : null);
-                                                            }}
-                                                            className="p-1.5 text-rose-400 hover:bg-rose-500/20 rounded-lg shrink-0"
-                                                            title="حذف هذا المدير"
-                                                        >
-                                                            <Trash2 size={13} />
-                                                        </button>
-                                                    )}
-                                                </div>
+                                                <input
+                                                    type="tel"
+                                                    value={m.phone}
+                                                    onChange={e => {
+                                                        const val = e.target.value;
+                                                        setEditingBranchData(prev => prev ? ({
+                                                            ...prev,
+                                                            managers: prev.managers.map(item => item.id === m.id ? { ...item, phone: val } : item)
+                                                        }) : null);
+                                                    }}
+                                                    placeholder="01012345678"
+                                                    className="w-full min-w-0 bg-gray-800 text-white border border-white/10 px-2 py-1.5 rounded-lg text-xs font-mono font-bold outline-none focus:border-emerald-500 dir-ltr text-right"
+                                                />
                                             </div>
                                         </div>
+                                        {user.role === 'admin' && editingBranchData.managers.length > 1 && (
+                                            <div className="flex justify-end pt-1 border-t border-white/5">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setEditingBranchData(prev => prev ? ({
+                                                            ...prev,
+                                                            managers: prev.managers.filter(item => item.id !== m.id)
+                                                        }) : null);
+                                                    }}
+                                                    className="px-2 py-1 text-rose-400 hover:bg-rose-500/20 rounded-lg shrink-0 flex items-center gap-1 text-[10px] font-bold"
+                                                    title="حذف هذا المدير"
+                                                >
+                                                    <Trash2 size={12} />
+                                                    <span>حذف</span>
+                                                </button>
+                                            </div>
+                                        )}
                                     </div>
                                 ))}
                             </div>

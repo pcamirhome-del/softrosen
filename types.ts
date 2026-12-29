@@ -127,6 +127,7 @@ export interface AppSettings {
     permissions: UserPermissions;
     adminBottomBarOrder?: string[];
     adminBottomBarHidden?: string[];
+    showLeaveAssistant?: boolean;
 }
 
 export interface LeaveBalance {
@@ -156,6 +157,58 @@ export interface LeaveRecord {
     deductedFromUnpaid?: number;
     deductedFromAnnualFlag?: boolean;
     notes?: string;
+}
+
+export type LeaveRequestType = 'annual' | 'casual' | 'exams' | 'sick';
+
+export interface LeaveRequestDeductionBreakdown {
+    deductSource: 'annual' | 'casual' | 'none';
+    fromAnnual: number;
+    fromCasual: number;
+    fromUnpaid: number;
+    isSickReview: boolean;
+    annualBefore: number;
+    casualBefore: number;
+    annualAfter: number;
+    casualAfter: number;
+    summaryText: string;
+}
+
+export interface LeaveRequestDateEntry {
+    date: string; // YYYY-MM-DD
+    dayName: string; // Arabic weekday name
+}
+
+export interface LeaveRequest {
+    id?: string;
+    userKey: string; // sanitized key for /leave_chat_sessions/{userKey}
+    employeeId: string; // matched Firebase users/{key} & leave_balances/{employeeId}
+    username: string;
+    employeeName: string;
+    leaveType: LeaveRequestType;
+    leaveTypeLabel: string;
+    startDate: string; // YYYY-MM-DD
+    endDate: string; // YYYY-MM-DD
+    dayName: string; // start weekday in Arabic
+    dates: LeaveRequestDateEntry[];
+    days: number;
+    deduction: LeaveRequestDeductionBreakdown;
+    status: 'pending' | 'approved' | 'rejected';
+    createdAt: number;
+    reviewedAt?: number;
+    reviewedBy?: string;
+    rejectionReason?: string;
+    appliedLeaveHistoryId?: string;
+    actualDeduction?: LeaveRequestDeductionBreakdown;
+}
+
+export interface LeaveChatMessage {
+    id: string;
+    sender: 'user' | 'assistant' | 'system';
+    text: string;
+    timestamp: number;
+    metaType?: 'info' | 'warning' | 'success' | 'error' | 'status_update';
+    requestId?: string;
 }
 
 export interface AppNotification {

@@ -1149,6 +1149,32 @@ const Settings: React.FC<Props> = ({ user, settings, markets, theme, setTheme })
                             </button>
                         </div>
                     </div>
+                    <div className="col-span-2 text-white min-w-0">
+                        <div className="flex items-center justify-between gap-2 bg-gray-900/50 border border-white/10 rounded-xl p-2.5 sm:p-3">
+                            <span className="text-xs sm:text-sm font-bold opacity-90 truncate">زر مساعد الإجازات (مساعد)</span>
+                            <button
+                                type="button"
+                                onClick={async () => {
+                                    const nextVal = localSettings.showLeaveAssistant === false ? true : false;
+                                    setLocalSettings(prev => ({ ...prev, showLeaveAssistant: nextVal }));
+                                    try {
+                                        await update(ref(db, 'settings/app'), { showLeaveAssistant: nextVal });
+                                        recordActivityAction(nextVal ? 'إظهار زر مساعد الإجازات' : 'إخفاء زر مساعد الإجازات');
+                                    } catch {
+                                        appAlert('خطأ في حفظ إعداد زر مساعد الإجازات');
+                                    }
+                                }}
+                                className={`px-3 sm:px-4 py-1.5 sm:py-2 rounded-lg flex items-center gap-1.5 font-bold text-xs sm:text-sm shrink-0 transition cursor-pointer ${
+                                    localSettings.showLeaveAssistant !== false
+                                        ? 'bg-green-600 hover:bg-green-500 text-white'
+                                        : 'bg-gray-300 hover:bg-gray-200 text-gray-800'
+                                }`}
+                            >
+                                {localSettings.showLeaveAssistant !== false ? <ToggleRight size={18} /> : <ToggleLeft size={18} />}
+                                <span>{localSettings.showLeaveAssistant !== false ? 'ظاهر' : 'مخفي'}</span>
+                            </button>
+                        </div>
+                    </div>
                 </div>
                 <button onClick={saveAppSettings} className="mt-5 w-full bg-blue-600 hover:bg-blue-700 text-white py-3 rounded-xl font-bold flex items-center justify-center gap-2 shadow-lg transition transform active:scale-95">
                     <Save size={20} /> حفظ الإعدادات العامة

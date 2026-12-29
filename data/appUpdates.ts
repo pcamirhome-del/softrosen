@@ -13,10 +13,32 @@ export interface AppUpdateRelease {
   items: AppUpdateItem[];
 }
 
-export const CURRENT_APP_VERSION = 'v 10.1.4';
+export const CURRENT_APP_VERSION = 'v 10.1.5';
 export const SEEN_APP_VERSION_STORAGE_KEY = 'soft_rose_seen_app_version';
 
 export const APP_UPDATES: AppUpdateRelease[] = [
+  {
+    version: 'v 10.1.5',
+    title: 'تحسينات مساعد الإجازات والحضور والانصراف وأرقام الفروع',
+    date: 'تحديث النظام',
+    items: [
+      {
+        id: '10_1_5_update_popup',
+        text: 'تفعيل نافذة "يوجد تحديث" المنبثقة عند دخول المستخدم لظهور التعديلات الجديدة مباشرة فور الضغط على "حدث الآن".',
+        audience: 'all'
+      },
+      {
+        id: '10_1_5_assistant_toggle',
+        text: 'إضافة خيار إظهار أو إخفاء زر مساعد الإجازات (مساعد) داخل الإعدادات العامة للمنصة.',
+        audience: 'admin'
+      },
+      {
+        id: '10_1_5_attendance_branches_ui',
+        text: 'تحسين ترتيب سجل الحضور الشخصي وشاشة تقارير وتفاصيل الموظف، وتنظيم أرقام الفروع وصلاحياتها على الهاتف.',
+        audience: 'all'
+      }
+    ]
+  },
   {
     version: 'v 10.1.4',
     title: 'نظام إشعارات التحديثات وسجل الإصدارات',

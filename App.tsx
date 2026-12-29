@@ -15,6 +15,8 @@ import CompetitorReports from './components/CompetitorReports';
 import ProductsRegistry from './components/ProductsRegistry';
 import { CustomerFeedbackComponent } from './components/CustomerFeedback';
 import LeaveBalanceComponent from './components/LeaveBalance';
+import LeaveRequests from './components/LeaveRequests';
+import LeaveAssistantChat from './components/LeaveAssistantChat';
 import Attendance from './components/Attendance';
 import BranchNumbers from './components/BranchNumbers';
 import Employees from './components/Employees';
@@ -119,6 +121,18 @@ const App: React.FC = () => {
   const [openComparisonTrigger, setOpenComparisonTrigger] = useState<number>(0);
   const [userHasSalesOrTarget, setUserHasSalesOrTarget] = useState<boolean>(false);
   const [pendingDeviceRequestsCount, setPendingDeviceRequestsCount] = useState<number>(0);
+  const [pendingLeaveRequestsCount, setPendingLeaveRequestsCount] = useState<number>(0);
+  const [isLeaveRequestsModalOpen, setIsLeaveRequestsModalOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const open = Boolean((e as CustomEvent<{ open?: boolean }>)?.detail?.open);
+      setIsLeaveRequestsModalOpen(open);
+      if (open) setIsSidebarOpen(false);
+    };
+    window.addEventListener('softrose:leave-requests-modal', handler);
+    return () => window.removeEventListener('softrose:leave-requests-modal', handler);
+  }, []);
 
   const mainRef = useRef<HTMLElement>(null);
   const [showScrollTop, setShowScrollTop] = useState(false);
@@ -236,17 +250,37 @@ const App: React.FC = () => {
       // Non-fatal
     }
 
-    if (typeof window !== 'undefined' && 'serviceWorker' in navigator && import.meta.env.PROD && navigator.onLine) {
-      navigator.serviceWorker.getRegistration()
-        .then((reg) => {
-          if (!reg) return;
-          if (reg.waiting && navigator.serviceWorker.controller) {
-            waitingSwWorkerRef.current = reg.waiting;
-            setSwUpdateBanner((prev) => (prev === 'reloading' ? 'reloading' : 'available'));
-          }
-          reg.update().catch(() => {});
-        })
-        .catch(() => {});
+    if (typeof window !== 'undefined' && import.meta.env.PROD && navigator.onLine) {
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.getRegistration()
+          .then((reg) => {
+            if (!reg) return;
+            if (reg.waiting && navigator.serviceWorker.controller) {
+              waitingSwWorkerRef.current = reg.waiting;
+              setSwUpdateBanner((prev) => (prev === 'reloading' ? 'reloading' : 'available'));
+            }
+            reg.update().catch(() => {});
+          })
+          .catch(() => {});
+      }
+
+      // Check live deployed entry script hash so the update modal appears immediately on login when a new build is live
+      const currentScript = Array.from(document.querySelectorAll('script[type="module"][src]'))
+        .map((s) => s.getAttribute('src') || '')
+        .find((src) => src.includes('/assets/') || src.includes('index'));
+      if (currentScript) {
+        fetch(`/?_v=${Date.now()}`, { cache: 'no-store' })
+          .then((res) => (res.ok ? res.text() : ''))
+          .then((html) => {
+            if (!html || hasReloadedForUpdateRef.current) return;
+            const match = html.match(/<script[^>]*type=["']module["'][^>]*src=["']([^"']+)["']/i);
+            const latestScript = match?.[1] || '';
+            if (latestScript && latestScript !== currentScript) {
+              setSwUpdateBanner((prev) => (prev === 'reloading' ? 'reloading' : 'available'));
+            }
+          })
+          .catch(() => {});
+      }
     }
   }, [user?.username]);
 
@@ -761,6 +795,25 @@ const App: React.FC = () => {
     return () => unsub();
   }, [user?.role]);
 
+  // عداد طلبات الإجازات المعلقة للظهور في شارة القائمة الجانبية للأدمن فقط
+  useEffect(() => {
+    if (!user || user.role !== 'admin') {
+      setPendingLeaveRequestsCount(0);
+      return;
+    }
+    const reqsRef = ref(db, 'leave_requests');
+    const unsub = onCachedValue(reqsRef, 'leave_requests', (snapshot) => {
+      if (!snapshot.exists()) {
+        setPendingLeaveRequestsCount(0);
+        return;
+      }
+      const data = snapshot.val() || {};
+      const pendingCount = Object.values(data).filter((r: any) => r && r.status === 'pending').length;
+      setPendingLeaveRequestsCount(pendingCount);
+    });
+    return () => unsub();
+  }, [user?.role]);
+
   // التحقق مما إذا كان الحساب له مبيعات أو تارجت مسجل باسمه
   useEffect(() => {
     if (!user || user.role === 'admin') return;
@@ -1107,9 +1160,9 @@ const App: React.FC = () => {
         <div className="flex items-center gap-1.5 sm:gap-2 md:gap-4 shrink-0">
             <button onClick={() => setIsSidebarOpen(!isSidebarOpen)} className="relative md:hidden p-1.5 sm:p-2 rounded-xl hover:bg-blue-500/20 text-white transition-all duration-300 border border-transparent hover:border-blue-500/40 shrink-0">
                 {isSidebarOpen ? <X size={22} className="sm:w-6 sm:h-6" /> : <Menu size={22} className="sm:w-6 sm:h-6" />}
-                {!isSidebarOpen && user.role === 'admin' && pendingDeviceRequestsCount > 0 && (
+                {!isSidebarOpen && user.role === 'admin' && (pendingDeviceRequestsCount + pendingLeaveRequestsCount) > 0 && (
                     <span className="absolute -top-0.5 -right-0.5 bg-red-600 text-white text-[9px] font-black min-w-[16px] h-4 px-1 flex items-center justify-center rounded-full shadow-[0_0_8px_rgba(239,68,68,0.9)]">
-                        {pendingDeviceRequestsCount}
+                        {pendingDeviceRequestsCount + pendingLeaveRequestsCount}
                     </span>
                 )}
             </button>
@@ -1374,7 +1427,7 @@ const App: React.FC = () => {
                 onClick={() => setIsSidebarOpen(false)}
             />
         )}
-        <div className={`fixed md:relative top-0 bottom-0 right-0 z-[90] h-full transition-transform duration-300 md:transform-none ${isSidebarOpen ? 'translate-x-0' : 'translate-x-full md:translate-x-0'}`}>
+        <div className={`${isLeaveRequestsModalOpen ? 'hidden' : ''} fixed md:relative top-0 bottom-0 right-0 z-[90] h-full transition-transform duration-300 md:transform-none ${isSidebarOpen ? 'translate-x-0' : 'translate-x-full md:translate-x-0'}`}>
             <Sidebar 
                 currentView={activeTabHighlight} 
                 setView={sidebarSetView} 
@@ -1383,6 +1436,7 @@ const App: React.FC = () => {
                 settings={settings} 
                 onClose={handleCloseSidebar}
                 pendingDeviceRequestsCount={pendingDeviceRequestsCount}
+                pendingLeaveRequestsCount={pendingLeaveRequestsCount}
                 containerClass="backdrop-blur-xl bg-slate-900/65 border-l border-blue-500/40 shadow-[0_0_20px_rgba(59,130,246,0.35)] h-full transition-all duration-300" 
             />
         </div>
@@ -1453,6 +1507,13 @@ const App: React.FC = () => {
                     <div className={currentView === 'leaveBalance' ? 'block' : 'hidden'} aria-hidden={currentView !== 'leaveBalance'}>
                         <SectionErrorBoundary sectionName="رصيد الإجازات">
                             <LeaveBalanceComponent user={user} theme={theme} openAddLeaveTrigger={openAddLeaveTrigger} />
+                        </SectionErrorBoundary>
+                    </div>
+                )}
+                {user.role === 'admin' && mountedViews.includes('leaveRequests') && (
+                    <div className={currentView === 'leaveRequests' ? 'block' : 'hidden'} aria-hidden={currentView !== 'leaveRequests'}>
+                        <SectionErrorBoundary sectionName="طلبات الإجازات">
+                            <LeaveRequests user={user} theme={theme} />
                         </SectionErrorBoundary>
                     </div>
                 )}
@@ -1545,6 +1606,11 @@ const App: React.FC = () => {
       <footer className="hidden md:block py-2.5 px-4 text-center text-[10px] font-bold text-white/60 backdrop-blur-xl bg-slate-900/65 border-t border-blue-500/40 shadow-[0_0_20px_rgba(59,130,246,0.35)] transition-all duration-300 z-10">
           مع تحيات المطور Amir Lamay
       </footer>
+
+      {/* شات مساعد الإجازات — يظهر في شاشة الحضور والانصراف للموظفين، وفي كل الصفحات للإدارة */}
+      {settings.showLeaveAssistant !== false && (user.role === 'admin' || currentView === 'attendance') && (
+        <LeaveAssistantChat user={user} />
+      )}
     </div>
     )}
 
